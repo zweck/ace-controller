@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 240 240">
+ <rect width="240" height="240" rx="52" fill="#15151b"/>
+ <defs>
+  <linearGradient id="light" x2="0" y2="1">
+   <stop stop-color="#ff473e" stop-opacity=".6"/><stop offset=".115" stop-color="#ff863c"/>
+   <stop offset=".22" stop-color="#ffe479"/><stop offset=".34" stop-color="#68f8ff"/>
+   <stop offset=".46" stop-color="#21648c" stop-opacity=".36"/><stop offset=".5" stop-color="#16233f" stop-opacity=".06"/>
+   <stop offset=".54" stop-color="#21648c" stop-opacity=".36"/><stop offset=".66" stop-color="#68f8ff"/>
+   <stop offset=".78" stop-color="#ffe479"/><stop offset=".885" stop-color="#ff863c"/>
+   <stop offset="1" stop-color="#ff473e" stop-opacity=".6"/>
+  </linearGradient>
+  <filter id="mist" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="14"/></filter>
+  <filter id="haze" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="4.5"/></filter>
+  <filter id="veil"><feGaussianBlur stdDeviation="1.2"/></filter>
+  <rect id="pane" width="22" height="170" y="35" rx="11" fill="url(#light)"/>
+  <g id="glass">
+   <use xlink:href="#pane" x="44" opacity=".1"/><use xlink:href="#pane" x="54" opacity=".17"/>
+   <use xlink:href="#pane" x="65" opacity=".25"/><use xlink:href="#pane" x="76" opacity=".4"/>
+   <use xlink:href="#pane" x="87" opacity=".56"/><use xlink:href="#pane" x="98" opacity=".8"/>
+   <use xlink:href="#pane" x="109"/><use xlink:href="#pane" x="120" opacity=".8"/>
+   <use xlink:href="#pane" x="131" opacity=".56"/><use xlink:href="#pane" x="142" opacity=".4"/>
+   <use xlink:href="#pane" x="153" opacity=".25"/><use xlink:href="#pane" x="164" opacity=".17"/>
+   <use xlink:href="#pane" x="174" opacity=".1"/>
+  </g>
+  <radialGradient id="shine"><stop stop-color="#fffad0"/><stop offset=".44" stop-color="#e4fff1" stop-opacity=".52"/><stop offset="1" stop-color="#c1faff" stop-opacity="0"/></radialGradient>
+ </defs>
+ <use xlink:href="#glass" filter="url(#mist)" transform="translate(-18,-6) scale(1.15,1.05)" opacity=".9"/>
+ <use xlink:href="#glass" filter="url(#haze)" opacity=".76"/>
+ <use xlink:href="#glass" filter="url(#veil)" opacity=".65"/>
+ <use xlink:href="#glass" opacity=".51"/>
+ <ellipse cx="120" cy="81" rx="47" ry="22" fill="url(#shine)"/>
+ <ellipse cx="120" cy="159" rx="47" ry="22" fill="url(#shine)"/>
+</svg>

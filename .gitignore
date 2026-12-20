@@ -1,0 +1,20 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+.ace/
+*.db
+*.db-wal
+*.db-shm
+*.wav
+.env
+android/build/
+android/ace-controller.apk
+android/*.apk.idsig
+# Local captures include a pairing link or host address.
+/docs/screenshots/ace-host-qr.png
+/docs/screenshots/ace-pairing.png
+ios/Resources/ui/
+ios/Resources/Assets.xcassets/AppIcon.appiconset/icon.png
+ios/AceController.xcodeproj/
+ios/build/

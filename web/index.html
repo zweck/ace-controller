@@ -1,0 +1,1787 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f7fa" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>ACE — Agent Control Environment</title>
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="icon" type="image/png" href="/icon.png" />
+    <link rel="apple-touch-icon" href="/icon.png" />
+    <link rel="stylesheet" href="/vendor/xterm.css" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="top-bar chat-glass">
+        <button
+          class="icon-button"
+          id="historyButton"
+          type="button"
+          aria-label="Workspaces and contexts"
+          aria-controls="history"
+          aria-expanded="false"
+          title="Workspaces and contexts (⌘\)"
+          data-icon="panelLeft"
+        ></button>
+        <div class="brand" id="brand">
+          <img src="/prism.jpg" alt="" />
+          <span class="brand-title">ACE</span>
+        </div>
+        <button id="tasksButton" type="button" hidden aria-haspopup="dialog" aria-controls="taskDialog">
+          <span data-icon="agents"></span><span id="taskCount"></span>
+          <span data-icon="calendar" hidden></span><span id="pendingScheduleCount" hidden></span>
+          <span id="taskLabel"></span>
+        </button>
+        <button
+          id="moveHint"
+          class="ghost-pill"
+          type="button"
+          hidden
+          aria-haspopup="dialog"
+          aria-controls="workspaceDialog"
+          aria-label="Move this Scratch chat to a workspace"
+          title="Move this Scratch chat to a workspace"
+        >
+          Move<span>…</span>
+        </button>
+        <div class="telemetry-pills">
+          <button
+            hidden
+            id="phoneSetup"
+            type="button"
+            class="chip ghost-chip"
+            aria-label="Set up your phone"
+            title="Set up your phone"
+          >
+            <span data-icon="phone"></span><span>Set up phone</span>
+          </button>
+          <button id="connection" type="button" disabled>
+            <span class="dot offline" id="connDot"></span><span id="connLabel" role="status">Connecting</span>
+          </button>
+          <button
+            class="icon-button panel-trigger"
+            id="terminalButton"
+            type="button"
+            aria-label="Workspace terminal"
+            title="Open terminal in workspace (⌘J)"
+          >
+            <span data-icon="terminal"></span>
+            <span id="termActiveDot" class="term-active-dot" hidden></span>
+          </button>
+          <button
+            class="icon-button panel-trigger"
+            id="panelButton"
+            type="button"
+            aria-label="Controls and settings"
+            aria-controls="controlPanel"
+            aria-expanded="false"
+            title="Controls and settings (⌘,)"
+          >
+            <span data-icon="settings"></span>
+            <span id="activityBadge" class="activity-badge" hidden></span>
+          </button>
+          <button
+            class="icon-button"
+            id="newButton"
+            type="button"
+            aria-label="New context"
+            title="New context"
+            data-icon="new"
+          ></button>
+        </div>
+      </header>
+
+      <button id="permissionBanner" type="button" aria-haspopup="dialog" aria-controls="permissionDialog" hidden>
+        <span data-icon="shield"></span><span id="permissionCount" role="status"></span>
+        <strong>Review</strong><span data-icon="chevronRight"></span>
+      </button>
+      <main class="views">
+        <section class="view prism-view active" id="view-prism">
+          <button id="scrim" type="button" aria-label="Close contexts" inert></button>
+          <aside id="history" class="frosted-glass" aria-label="Contexts" inert>
+            <div class="sidebar-scroll">
+              <section id="schedules" aria-label="Scheduled tasks" hidden>
+                <div class="sidebar-head">
+                  <button type="button" id="scheduleToggle" aria-expanded="true" aria-controls="scheduleList">
+                    <span data-icon="calendar"></span>Scheduled <span id="scheduleCount"></span><span data-icon="down"></span>
+                  </button>
+                  <button type="button" class="icon-button" id="addSchedule" data-icon="plus"
+                    aria-label="New schedule" title="New schedule" aria-haspopup="dialog"></button>
+                </div>
+                <div id="scheduleList"></div>
+              </section>
+              <div class="sidebar-head">
+                Workspaces<button
+                  class="icon-button"
+                  id="addSpace"
+                  type="button"
+                  data-icon="plus"
+                  aria-label="Add workspace"
+                  title="Add workspace"
+                ></button>
+              </div>
+              <div id="spaces"></div>
+              <details id="archive" hidden>
+                <summary>Archived</summary>
+                <div id="archivedSpaces"></div>
+              </details>
+              <template id="contextGroupTemplate">
+                <div class="context-group" role="group" hidden>
+                  <div class="sidebar-head section-line">
+                    <span>Contexts</span>
+                    <div class="section-actions">
+                      <button type="button" class="icon-button side-term-new" aria-label="New terminal in workspace"
+                        title="New terminal in workspace"></button>
+                      <button type="button" class="icon-button side-new" aria-label="New context"
+                        title="New context"></button>
+                    </div>
+                  </div>
+                  <div class="workspace-term-list" hidden></div>
+                  <div class="history-list"></div>
+                  <button type="button" class="more more-chats" hidden>Load more</button>
+                </div>
+              </template>
+            </div>
+          </aside>
+
+          <div class="conversation" id="conversation" data-mode="chat">
+            <section
+              id="workspaceTerminal"
+              class="workspace-terminal"
+              aria-label="Workspace terminal"
+              hidden
+              inert
+            >
+              <div class="term-topbar">
+                <button
+                  type="button"
+                  id="termBackBtn"
+                  class="ghost-pill term-back-btn"
+                  aria-label="Back to chat"
+                >
+                  <span data-icon="chevronLeft"></span><span>Chat</span>
+                </button>
+                <div class="term-heading">
+                  <span id="termLiveDot" class="term-dot"></span>
+                  <strong id="termTitle">Terminal</strong>
+                  <span id="termCwd" class="term-cwd"></span>
+                </div>
+                <div class="term-top-actions">
+                  <button type="button" id="termPasteBtn" class="term-key" data-term-key="paste">Paste</button>
+                  <button
+                    type="button"
+                    id="termNewBtn"
+                    class="icon-button"
+                    data-icon="plus"
+                    aria-label="New terminal in workspace"
+                    title="New terminal in workspace"
+                  ></button>
+                  <button
+                    type="button"
+                    id="termCloseBtn"
+                    class="icon-button"
+                    data-icon="close"
+                    aria-label="Close terminal"
+                    title="Close terminal"
+                  ></button>
+                </div>
+              </div>
+              <div id="termAuthBanner" class="term-auth-banner" hidden></div>
+              <p id="termError" class="form-error" role="alert"></p>
+              <div id="termStage" class="term-stage" aria-label="Interactive terminal"></div>
+              <div id="termTouchBar" class="term-touch-bar" role="group" aria-label="Terminal keys">
+                <button type="button" class="term-key" data-term-key="esc">Esc</button>
+                <button type="button" class="term-key" data-term-key="tab">Tab</button>
+                <button
+                  type="button"
+                  id="termCtrlKey"
+                  class="term-key"
+                  data-term-key="ctrl"
+                  aria-pressed="false"
+                >
+                  Ctrl
+                </button>
+                <button type="button" class="term-key" data-term-key="up">↑</button>
+                <button type="button" class="term-key" data-term-key="down">↓</button>
+                <button type="button" class="term-key" data-term-key="left">←</button>
+                <button type="button" class="term-key" data-term-key="right">→</button>
+                <button type="button" class="term-key" data-term-key="ctrlc">^C</button>
+              </div>
+            </section>
+            <div class="thread-header" id="welcome">
+              <button class="prism-stage" id="prismStage" type="button" aria-label="Speak an ACE command">
+                <canvas id="prismCanvas"></canvas>
+                <span class="prism-status-badge" id="prismStatusBadge" data-state="idle"
+                  >Tap for voice commands</span
+                >
+              </button>
+              <button id="workspace" type="button" class="folder-button" title="Choose workspace">
+                <span data-icon="folder"></span><span id="folderName">Workspace</span
+                ><span data-icon="down" class="change-folder"></span>
+              </button>
+            </div>
+
+            <div id="contextLoopBanner" class="context-loop-banner" hidden role="status">
+              <span class="clb-icon" data-icon="loops"></span>
+              <div class="clb-copy">
+                <strong id="contextLoopTitle">Context loop</strong>
+                <small id="contextLoopMeta">Running</small>
+              </div>
+              <div class="clb-actions">
+                <button type="button" class="clb-btn" id="contextLoopPause">Pause</button>
+                <button type="button" class="clb-btn clb-danger" id="contextLoopStop">Stop</button>
+                <button type="button" class="clb-btn" id="contextLoopOpen">Loops</button>
+              </div>
+            </div>
+
+            <div id="scrollback" tabindex="0" aria-label="Context messages">
+              <button type="button" class="more" id="older" hidden>Load earlier messages</button>
+              <div id="messages" role="log"></div>
+            </div>
+
+            <div class="compose-area">
+              <div class="transcript-card" data-open="false" inert role="status" id="transcript">
+                <button
+                  class="icon-button"
+                  id="closeTranscript"
+                  type="button"
+                  aria-label="Dismiss command"
+                  data-icon="close"
+                ></button>
+                <div class="transcript-role" id="transcriptRole"></div>
+                <div class="transcript-text" id="transcriptText"></div>
+              </div>
+              <div id="notice" role="status" data-open="false" inert></div>
+              <div class="voice-chips">
+                <button type="button" class="chip" data-say="Give me a status briefing">
+                  <span data-icon="pulse"></span>Status briefing
+                </button>
+                <button type="button" class="chip" data-say="Report hardware and memory usage">
+                  <span data-icon="cpu"></span>Hardware
+                </button>
+                <button type="button" class="chip" data-say="Pause all loops">
+                  <span data-icon="loops"></span>Pause loops
+                </button>
+              </div>
+
+              <button
+                type="button"
+                id="composerSheetScrim"
+                class="sheet-scrim"
+                aria-label="Close turn controls"
+                inert
+              ></button>
+              <div
+                id="composerSheet"
+                class="composer-sheet"
+                role="dialog"
+                aria-label="Turn controls"
+                data-open="false"
+                inert
+              >
+                <div class="sheet-handle" aria-hidden="true"></div>
+                <div class="sheet-head">
+                  <div class="sheet-heading">
+                    <strong class="sheet-title">Model settings</strong>
+                    <small id="composerSheetSub" class="sheet-sub">Next message settings</small>
+                  </div>
+                  <div class="sheet-head-actions">
+                    <button
+                      class="ghost-pill"
+                      id="tune"
+                      type="button"
+                      title="Agent settings and profiles"
+                      aria-label="Agent settings and profiles"
+                    >
+                      <span data-icon="tune"></span><span>Profiles</span
+                      ><span class="mini-chev" data-icon="chevronRight"></span>
+                    </button>
+                    <button
+                      class="icon-button sheet-close"
+                      id="closeComposerSheet"
+                      type="button"
+                      data-icon="close"
+                      aria-label="Close turn controls"
+                    ></button>
+                  </div>
+                </div>
+                <div class="sheet-field model-picker-field">
+                  <span>Provider &amp; Model</span>
+                  <select aria-label="Model" id="chatModel" hidden>
+                    <option value="">Default</option>
+                  </select>
+                  <button
+                    type="button"
+                    id="chatModelTrigger"
+                    class="model-trigger"
+                    aria-haspopup="listbox"
+                    aria-expanded="false"
+                    aria-controls="modelPickerList"
+                  >
+                    <span class="model-trigger-lead">
+                      <i id="chatPickerDot" class="prov-dot"></i>
+                      <strong id="chatPickerProvider">Agent</strong>
+                      <span class="model-trigger-sep">·</span>
+                      <span id="chatModelLabel" class="model-trigger-label">Default</span>
+                    </span>
+                    <span class="model-trigger-chev" data-icon="down"></span>
+                  </button>
+                  <div id="modelPickerPanel" class="model-picker-panel" data-open="false" inert>
+                    <div class="model-picker-inner">
+                      <div class="model-search-wrap" id="modelSearchWrap">
+                        <span data-icon="search"></span>
+                        <input
+                          id="modelSearchInput"
+                          type="text"
+                          autocomplete="off"
+                          autocapitalize="off"
+                          spellcheck="false"
+                          placeholder="Search providers or models…"
+                          aria-label="Search providers or models"
+                        />
+                      </div>
+                      <div
+                        id="providerChipStrip"
+                        class="provider-chip-strip"
+                        role="listbox"
+                        aria-label="Providers and profiles"
+                      ></div>
+                      <div
+                        id="modelPickerList"
+                        class="model-picker-list"
+                        role="listbox"
+                        aria-label="Available models"
+                      ></div>
+                    </div>
+                  </div>
+                </div>
+                <fieldset class="turn-options" id="turnOptions" aria-label="Agent controls">
+                  <label class="sheet-field">
+                    <span>Thinking</span>
+                    <div class="sheet-select-wrap">
+                      <select id="chatEffort" aria-label="Thinking" disabled></select>
+                      <span data-icon="down"></span>
+                    </div>
+                  </label>
+                  <div class="field permission-field">
+                    <select id="chatMode" aria-label="Provider permissions" disabled></select>
+                    <p id="composerModeHint" class="sheet-hint"></p>
+                  </div>
+                  <div class="sheet-divider"></div>
+                  <button
+                    type="button"
+                    id="chatSwarm"
+                    class="turn-switch sheet-switch"
+                    role="switch"
+                    aria-checked="false"
+                    hidden
+                  >
+                    <span class="switch-copy">
+                      <strong>Swarm</strong>
+                      <small id="chatSwarmSub">Delegate independent tasks in parallel</small>
+                    </span>
+                    <i></i>
+                  </button>
+                  <button
+                    type="button"
+                    class="turn-switch sheet-switch"
+                    id="autoCheck"
+                    role="switch"
+                    aria-checked="true"
+                    title="Ask the subagent to summarize or finish its work. Uses another agent call."
+                  >
+                    <span class="switch-copy">
+                      <strong>Auto-check</strong>
+                      <small>Verify or finish delegated work</small>
+                    </span>
+                    <i></i>
+                  </button>
+                  <button
+                    type="button"
+                    class="turn-switch sheet-switch"
+                    id="chatAssumedIntent"
+                    role="switch"
+                    aria-checked="false"
+                    title="Use repeated choices in this chat. The timer cannot grant permissions."
+                  >
+                    <span class="switch-copy">
+                      <strong>Assumed intent</strong>
+                      <small>Use past choices in this chat</small>
+                    </span>
+                    <i></i>
+                  </button>
+                  <div id="chatAssumedOptions" class="sheet-assumed-options" hidden>
+                    <div class="assumed-slider-head">
+                      <span>Auto-proceed after</span>
+                      <strong id="chatAssumedValue" class="assumed-val-pill">30 min</strong>
+                    </div>
+                    <input
+                      id="chatAssumedSlider"
+                      class="assumed-slider"
+                      type="range"
+                      min="1"
+                      max="120"
+                      step="1"
+                      value="30"
+                      aria-label="Assumed intent timeout in minutes"
+                    />
+                    <div class="assumed-presets" id="chatAssumedPresets">
+                      <button type="button" class="assumed-preset" data-mins="5">5m</button>
+                      <button type="button" class="assumed-preset" data-mins="15">15m</button>
+                      <button type="button" class="assumed-preset is-selected" data-mins="30">30m</button>
+                      <button type="button" class="assumed-preset" data-mins="60">1h</button>
+                      <button type="button" class="assumed-preset" data-mins="120">2h</button>
+                    </div>
+                    <div id="updatePermissions" hidden>
+                      <div class="assumed-slider-head">Always allow ACE updates</div>
+                      <button type="button" class="turn-switch sheet-switch" role="switch"
+                        id="allowAndroidUpdates" aria-checked="false" hidden>
+                        <span class="switch-copy">
+                          <strong>This Android device</strong>
+                          <small>Install and verify the signed app</small>
+                        </span>
+                        <i></i>
+                      </button>
+                      <button type="button" class="turn-switch sheet-switch" role="switch"
+                        id="allowComputerUpdates" aria-checked="false">
+                        <span class="switch-copy">
+                          <strong>Host computer</strong>
+                          <small>Activate when idle and verify</small>
+                        </span>
+                        <i></i>
+                      </button>
+                      <p class="card-sub">Only for tested ACE builds you request from this device in this chat.
+                        Turning off Assumed Intent clears saved permissions.</p>
+                    </div>
+                  </div>
+                  <div class="sheet-divider"></div>
+                  <div class="sheet-loop-block" id="chatLoopSection">
+                    <label class="sheet-field">
+                      <span>Context Loop</span>
+                      <div class="sheet-select-wrap">
+                        <select id="chatLoopPreset" aria-label="Context loop">
+                          <option value="">Off (single turn)</option>
+                          <option value="ralph_perpetual">Ralph Perpetual</option>
+                          <option value="plan_execute_review">Plan → Execute → Review</option>
+                          <option value="council_swarm">Council Swarm</option>
+                          <option value="overnight_caretaker">Overnight Caretaker</option>
+                        </select>
+                        <span data-icon="down"></span>
+                      </div>
+                    </label>
+                    <div id="chatLoopOptions" class="sheet-loop-options" hidden>
+                      <label class="sheet-field">
+                        <span>Verify gate command</span>
+                        <input
+                          id="chatLoopVerify"
+                          type="text"
+                          placeholder="e.g. cargo test or npm test"
+                          autocomplete="off"
+                          spellcheck="false"
+                        />
+                      </label>
+                      <div class="sheet-pair">
+                        <label class="sheet-field">
+                          <span>Max iterations</span>
+                          <input id="chatLoopMaxIter" type="number" min="1" max="200" value="8" />
+                        </label>
+                        <button
+                          type="button"
+                          id="chatLoopInfinite"
+                          class="turn-switch sheet-switch compact-switch"
+                          role="switch"
+                          aria-checked="false"
+                        >
+                          <span class="switch-copy">
+                            <strong>Infinite</strong>
+                            <small>Until stopped</small>
+                          </span>
+                          <i></i>
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        id="chatLoopClarify"
+                        class="turn-switch sheet-switch"
+                        role="switch"
+                        aria-checked="true"
+                      >
+                        <span class="switch-copy">
+                          <strong>Clarify before running</strong>
+                          <small>Ask clarifying questions &amp; confirm setup first</small>
+                        </span>
+                        <i></i>
+                      </button>
+                      <div class="sheet-pair">
+                        <button
+                          type="button"
+                          id="chatLoopReview"
+                          class="turn-switch sheet-switch compact-switch"
+                          role="switch"
+                          aria-checked="true"
+                        >
+                          <span class="switch-copy">
+                            <strong>Review</strong>
+                            <small>Adversarial</small>
+                          </span>
+                          <i></i>
+                        </button>
+                        <button
+                          type="button"
+                          id="chatLoopWorktree"
+                          class="turn-switch sheet-switch compact-switch"
+                          role="switch"
+                          aria-checked="false"
+                        >
+                          <span class="switch-copy">
+                            <strong>Worktree</strong>
+                            <small>Isolated git</small>
+                          </span>
+                          <i></i>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </fieldset>
+              </div>
+
+              <div
+                id="assumedIntentBanner"
+                class="assumed-intent-banner"
+                hidden
+                role="status"
+                aria-live="polite"
+              >
+                <span class="assumed-dot" aria-hidden="true"></span>
+                <div class="assumed-copy">
+                  <strong>Assumed intent · <span id="assumedCountdown">30m 00s</span></strong>
+                  <span id="assumedSummary">Auto-proceeding with recommended option</span>
+                </div>
+                <div class="assumed-actions">
+                  <button type="button" class="assumed-act primary" id="assumedProceedBtn">Go now</button>
+                  <button
+                    type="button"
+                    class="assumed-act snooze"
+                    id="assumedSnoozeBtn"
+                    title="Extend auto-proceed deadline by 15 minutes"
+                  >
+                    +15m
+                  </button>
+                  <button type="button" class="assumed-act" id="assumedCancelBtn">Cancel</button>
+                </div>
+              </div>
+
+              <div id="voiceModeBar" class="voice-mode-bar" data-phase="off" hidden role="status" aria-live="polite">
+                <span class="voice-mode-dot" aria-hidden="true"></span>
+                <div class="voice-mode-copy">
+                  <strong id="voiceModeLabel">Voice mode</strong>
+                  <span id="voiceModeTranscript">Tap to speak</span>
+                </div>
+                <div class="voice-tune-wrap">
+                  <button
+                    type="button"
+                    class="voice-mode-act voice-mode-tune"
+                    id="voiceModeTune"
+                    aria-haspopup="dialog"
+                    aria-expanded="false"
+                    aria-controls="voiceQuickPopover"
+                    title="Voice speaker and speed"
+                  >
+                    <span id="voiceModeTuneLabel">Emma · 1.0×</span>
+                  </button>
+                  <div id="voiceQuickPopover" class="voice-quick-popover" hidden>
+                    <label class="vq-field">
+                      <span>Speaker</span>
+                      <select id="voiceQuickSpeaker" aria-label="Voice speaker"></select>
+                    </label>
+                    <div class="vq-field">
+                      <span>Speed</span>
+                      <div class="vq-speeds" id="voiceQuickSpeeds">
+                        <button type="button" class="vq-speed" data-speed="0.85">0.85×</button>
+                        <button type="button" class="vq-speed" data-speed="1">1.0×</button>
+                        <button type="button" class="vq-speed" data-speed="1.15">1.15×</button>
+                        <button type="button" class="vq-speed" data-speed="1.25">1.25×</button>
+                        <button type="button" class="vq-speed" data-speed="1.5">1.5×</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <button type="button" class="voice-mode-act voice-mode-pause" id="voiceModePause" hidden>Pause</button>
+                <button type="button" class="voice-mode-act" id="voiceModeAction">Speak</button>
+                <button
+                  type="button"
+                  class="icon-button voice-mode-close"
+                  id="voiceModeClose"
+                  aria-label="Exit voice mode"
+                  data-icon="close"
+                ></button>
+              </div>
+
+              <div id="heartbeats" hidden aria-label="Heartbeats in this chat"></div>
+              <form id="composer" class="chat-glass">
+                <button type="button" id="taskRecipient" hidden title="Return to the main chat">
+                  <span data-icon="branch"></span><span id="taskRecipientLabel"></span><span data-icon="close"></span>
+                </button>
+                <div id="attachmentBar" class="attachment-bar" hidden></div>
+                <input type="file" id="fileUploadInput" multiple hidden />
+                <textarea
+                  id="draft"
+                  rows="1"
+                  autocomplete="off"
+                  aria-label="Message agent"
+                  placeholder="Message your agent…"
+                ></textarea>
+                <div class="tools">
+                  <div class="pickers">
+                    <select aria-label="Agent" id="chatAgent" hidden></select>
+                    <button
+                      type="button"
+                      id="composerOptionsBtn"
+                      class="target-pill options-pill"
+                      aria-haspopup="dialog"
+                      aria-controls="composerSheet"
+                      aria-expanded="false"
+                      aria-label="Model settings"
+                      title="Provider, model, thinking, mode, Swarm, and loop settings"
+                    >
+                      <i id="chatTargetDot" class="target-dot"></i>
+                      <strong id="chatTargetProvider" class="target-prov">Agent</strong>
+                      <span id="composerSummary" class="opt-summary" hidden></span>
+                      <span class="target-pill-chev" data-icon="down"></span>
+                    </button>
+                    <div class="loop-quick-wrap">
+                      <button
+                        type="button"
+                        id="composerLoopBtn"
+                        class="target-pill loop-pill"
+                        aria-haspopup="menu"
+                        aria-expanded="false"
+                        aria-controls="loopQuickMenu"
+                        aria-label="Select loop"
+                        title="Select a loop for this context"
+                      >
+                        <span class="loop-pill-icon" data-icon="loops"></span>
+                        <span id="composerLoopLabel" class="loop-pill-label">Loop</span>
+                      </button>
+                      <div id="loopQuickMenu" class="loop-quick-menu" role="menu" hidden>
+                        <button type="button" class="loop-quick-item" role="menuitemradio" data-loop-preset="">
+                          <strong>Off</strong><small>Single turn reply</small>
+                        </button>
+                        <div id="loopQuickSaved" role="group" aria-label="Saved configurations" hidden></div>
+                        <button
+                          type="button"
+                          class="loop-quick-item"
+                          role="menuitemradio"
+                          data-loop-preset="ralph_perpetual"
+                        >
+                          <strong>Ralph Perpetual</strong><small>Fresh context + verify gate</small>
+                        </button>
+                        <button
+                          type="button"
+                          class="loop-quick-item"
+                          role="menuitemradio"
+                          data-loop-preset="plan_execute_review"
+                        >
+                          <strong>Plan → Execute → Review</strong><small>4-stage verified pipeline</small>
+                        </button>
+                        <button
+                          type="button"
+                          class="loop-quick-item"
+                          role="menuitemradio"
+                          data-loop-preset="council_swarm"
+                        >
+                          <strong>Council Swarm</strong><small>Parallel worktrees + critic</small>
+                        </button>
+                        <button
+                          type="button"
+                          class="loop-quick-item"
+                          role="menuitemradio"
+                          data-loop-preset="overnight_caretaker"
+                        >
+                          <strong>Overnight Caretaker</strong><small>Continuous bug-hunt &amp; polish</small>
+                        </button>
+                        <div class="loop-quick-sep"></div>
+                        <button type="button" class="loop-quick-item loop-quick-more" role="menuitem" id="loopQuickConfigure">
+                          <span data-icon="tune"></span><span>Configure loop options…</span>
+                        </button>
+                        <button type="button" class="loop-quick-item loop-quick-more" role="menuitem" id="loopQuickManage">
+                          <span data-icon="loops"></span><span>Manage configurations…</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="compose-actions">
+                    <button
+                      class="icon-button"
+                      type="button"
+                      id="attachBtn"
+                      aria-label="Attach files"
+                      title="Attach files or images (or drag &amp; drop / paste)"
+                      data-icon="attach"
+                    ></button>
+                    <button
+                      class="icon-button"
+                      type="button"
+                      id="voiceModeBtn"
+                      aria-label="Voice mode"
+                      aria-pressed="false"
+                      title="Hands-free voice mode: auto-send, speak replies, and keep listening"
+                      data-icon="waveform"
+                    ></button>
+                    <button
+                      class="icon-button"
+                      type="button"
+                      id="voiceToggleBtn"
+                      aria-label="Dictate message"
+                      data-icon="mic"
+                    ></button>
+                    <button
+                      class="icon-button"
+                      type="button"
+                      id="stop"
+                      aria-label="Stop reply"
+                      hidden
+                      data-icon="stop"
+                    ></button>
+                    <button
+                      class="icon-button"
+                      type="submit"
+                      id="send"
+                      aria-label="Send message"
+                      title="Send message"
+                      data-icon="send"
+                    ></button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- RIGHT SLIDE-OUT CONTROL & SETTINGS PANEL -->
+      <div id="panelRoot" class="panel-root">
+        <button id="panelScrim" class="panel-scrim" type="button" aria-label="Close controls" inert></button>
+        <aside
+          id="controlPanel"
+          class="control-panel frosted-glass"
+          aria-label="Settings and operations"
+          data-open="false"
+          data-tab="host"
+          inert
+        >
+          <div class="panel-header">
+            <div class="panel-title-row">
+              <div class="panel-title-group">
+                <h2 id="panelTitle">Settings &amp; Ops</h2>
+                <div class="panel-telemetry">
+                  <strong id="backendPill">AUTO</strong> · <strong id="rssPill">-- MB</strong> ·
+                  <strong id="activeCountPill">0 loops</strong>
+                </div>
+              </div>
+              <button
+                class="icon-button"
+                id="closePanel"
+                type="button"
+                data-icon="close"
+                aria-label="Close controls"
+              ></button>
+            </div>
+            <div
+              class="seg-bar"
+              id="panelTabs"
+              role="tablist"
+              aria-label="Control sections"
+            >
+              <span class="seg-pill" aria-hidden="true"></span>
+              <button type="button" role="tab" aria-selected="true" data-view="host">
+                <span data-icon="host"></span><span>Hosts</span>
+              </button>
+              <button type="button" role="tab" aria-selected="false" data-view="loops">
+                <span data-icon="loops"></span><span>Loops</span
+                ><em class="tab-count" id="tabLoopsCount" hidden></em>
+              </button>
+              <button type="button" role="tab" aria-selected="false" data-view="memory">
+                <span data-icon="memory"></span><span>Memory</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="panel-body" id="panelBody">
+            <!-- HOST, PROVIDERS, PAIRING & SYSTEM SETTINGS -->
+            <section class="panel-pane active" id="view-host" data-pane="host">
+              <div class="panel-stack" id="hostMenu">
+                <div class="host-heading">
+                  <h2 class="card-title">Saved hosts</h2>
+                  <button type="button" class="btn primary" id="addHost"><span data-icon="plus"></span>Add host</button>
+                </div>
+                <div class="card-stack" id="hostList"></div>
+                <button type="button" class="btn" id="switchHost" hidden>Manage saved hosts</button>
+                <p class="card-sub" id="hostHint"></p>
+              </div>
+              <div class="panel-stack" id="hostPage" hidden>
+                <div class="host-heading">
+                  <button type="button" class="btn" id="backToHosts"><span data-icon="chevronLeft"></span>Hosts</button>
+                  <h2 class="card-title" id="hostTitle"></h2>
+                </div>
+                <form class="glass-card" id="hostEditor" hidden>
+                  <div class="field">
+                    <label for="hostName">Host name (optional)</label>
+                    <input id="hostName" maxlength="64" placeholder="e.g. Studio Mac" autocomplete="off" />
+                  </div>
+                  <div class="field" id="hostAddressField">
+                    <label for="hostAddress">Private ACE address or pairing link</label>
+                    <input id="hostAddress" placeholder="http://computer.local:7070" spellcheck="false"
+                      inputmode="url" autocomplete="off" autocapitalize="off" required />
+                    <p class="card-sub">Use a trusted computer. Only the name and address are saved. Open Direct links in the ACE app.</p>
+                  </div>
+                  <p class="card-sub" id="hostAddressText"></p>
+                  <p class="form-error" id="hostError" role="alert"></p>
+                  <div class="btn-row">
+                    <button type="button" class="btn" id="hostOpen">Switch host</button>
+                    <button type="submit" class="btn primary" id="hostSave">Save</button>
+                    <button type="button" class="btn danger" id="hostRemove">Remove</button>
+                  </div>
+                  <div id="hostConfirm" hidden>
+                    <p class="card-sub">Remove this shortcut from this device? Pairing and data on the computer will stay intact.</p>
+                    <div class="btn-row">
+                      <button type="button" class="btn danger" id="hostRemoveConfirm">Remove host</button>
+                      <button type="button" class="btn" id="hostKeep">Cancel</button>
+                    </div>
+                  </div>
+                </form>
+                <div id="hostSettings" class="panel-stack" hidden>
+                <div class="host-heading" id="activeHostInfo">
+                  <p class="card-sub" id="activeHostAddress"></p>
+                  <button type="button" class="btn" id="hostRename">Rename</button>
+                </div>
+                <section class="glass-card hero-card" id="internetCard" aria-label="Phone setup" hidden>
+                  <div class="setup-side">
+                    <div class="setup-kicker"><span data-icon="phone"></span>Android setup</div>
+                    <h2>Internet access</h2>
+                    <nav id="setupSteps" aria-label="Phone setup steps">
+                      <button type="button" data-step="address"><span>1</span>Address</button>
+                      <button type="button" data-step="firewall" disabled><span>2</span>Firewall</button>
+                      <button type="button" data-step="pair" disabled><span>3</span>Pair</button>
+                      <button type="button" data-step="test" disabled><span>4</span>Test</button>
+                    </nav>
+                  </div>
+                  <div class="setup-main">
+                    <div class="setup-line">
+                      <strong id="setupState" role="status">Checking access…</strong>
+                      <code id="internetEndpoint"></code>
+                      <button type="button" class="btn danger" id="disableInternet" hidden>Turn off</button>
+                    </div>
+                    <p id="internetIssue" role="alert" hidden></p>
+                    <section data-panel="address">
+                      <h3>Connect from another network</h3>
+                      <p id="internetStatus" class="card-sub" role="status"></p>
+                      <div id="internetSetup">
+                        <details>
+                          <summary>Use a public hostname or IP</summary>
+                          <div class="field">
+                            <label for="internetHost">Public address and port</label>
+                            <input
+                              id="internetHost"
+                              placeholder="home.example.org:7443"
+                              spellcheck="false"
+                              autocomplete="off"
+                            />
+                          </div>
+                          <p class="card-sub">
+                            Forward this TCP port to port 7443 on the computer. For IPv6, use brackets around
+                            the address. Leave blank to try automatic mapping.
+                          </p>
+                        </details>
+                        <button type="button" id="enableInternet" class="btn primary">
+                          Enable direct access
+                        </button>
+                      </div>
+
+                      <div id="setupActive" hidden>
+                        <p class="card-sub" id="localTarget"></p>
+                        <button type="button" class="btn primary" id="toFirewall">Check firewall</button>
+                      </div>
+                      <p class="setup-note">
+                        Only enable access on a network you control. Keep the HTTP dashboard private.
+                      </p>
+                    </section>
+                    <section data-panel="firewall" hidden>
+                      <h3 id="firewallTitle">Check the computer’s firewall</h3>
+                      <p class="card-sub" id="firewallExplanation"></p>
+                      <div class="field" id="firewallChoice">
+                        <label for="firewallKind">Firewall</label>
+                        <select id="firewallKind">
+                          <option value="unknown">Other or unsure</option>
+                          <option value="ufw">UFW</option>
+                          <option value="firewalld">firewalld</option>
+                        </select>
+                      </div>
+                      <div id="firewallHelp"></div>
+                      <p class="setup-note" id="firewallNote"></p>
+                      <div class="btn-row">
+                        <button type="button" class="btn" data-go="address">Back</button>
+                        <button type="button" class="btn primary" data-go="pair">Continue to pairing</button>
+                      </div>
+                    </section>
+                    <section data-panel="pair" hidden>
+                      <h3>Pair the Android app</h3>
+                      <p class="card-sub">
+                        Install ace-controller.apk on your phone. Scan the QR with your camera or paste the
+                        link into ACE and tap Connect. If ACE is already connected, open Settings → Hosts →
+                        Add host.
+                      </p>
+                      <p class="setup-note">
+                        A paired phone can read files and run commands. Only share this single-use link with
+                        a trusted device.
+                      </p>
+                      <div class="btn-row">
+                        <button type="button" class="btn primary" id="internetInvite">
+                          Create internet link
+                        </button>
+                        <button type="button" class="btn" data-go="test">Already paired</button>
+                      </div>
+                      <div id="internetQr"></div>
+                    </section>
+                    <section data-panel="test" hidden>
+                      <h3 id="testTitle">Test from mobile data</h3>
+                      <p id="testResult" class="card-sub" role="status"></p>
+                      <ol>
+                        <li>Leave ACE running on your computer.</li>
+                        <li>
+                          On the phone, turn off Wi-Fi and disconnect any VPN or Meshnet. Check that mobile
+                          data is active.
+                        </li>
+                        <li>
+                          Reopen ACE. Look for <b>P2P · TLS</b> and send a message. Confirm the reply
+                          arrives.
+                        </li>
+                      </ol>
+                      <details>
+                        <summary>Still offline?</summary>
+                        <p class="card-sub">
+                          Check the firewall rule and router mapping. If the public address changed, create a
+                          new link. Some providers use carrier NAT. Ask for a public IP or use reachable
+                          IPv6. ACE has no relay fallback.
+                        </p>
+                      </details>
+                      <div class="btn-row">
+                        <button type="button" class="btn" data-go="firewall">Review firewall</button>
+                        <button type="button" class="btn" data-go="pair">Pair another phone</button>
+                        <button type="button" class="btn primary" id="finishSetup">Return to chat</button>
+                      </div>
+                    </section>
+                  </div>
+                </section>
+
+                <div class="glass-card" id="directCard" hidden>
+                  <h3 class="card-title">Direct internet connection</h3>
+                  <p id="directEndpoint"></p>
+                  <p id="directInfo" class="card-sub">
+                    This app verifies your computer’s identity before connecting. Chats and controls use one
+                    encrypted connection without a relay.
+                  </p>
+                </div>
+
+                <div class="glass-card">
+                  <div class="card-head">
+                    <div>
+                      <h3 class="card-title">Agent providers</h3>
+                      <p class="card-sub">
+                        Enabled CLIs appear in chat on all paired devices. Register custom CLIs with
+                        <code>ace provider add</code>.
+                      </p>
+                    </div>
+                  </div>
+                  <div id="providersList" class="inset-group"></div>
+                  <p id="providerIssue" role="status" class="form-error"></p>
+                  <div class="btn-row">
+                    <button type="button" class="btn" id="rescan">
+                      <span data-icon="refresh"></span>Scan for CLIs
+                    </button>
+                    <button type="button" id="hostProfiles" class="btn">
+                      <span data-icon="tune"></span>Profiles
+                    </button>
+                  </div>
+                </div>
+
+                <div class="glass-card">
+                  <div class="card-head">
+                    <h3 class="card-title">Paired devices</h3>
+                    <div class="inline-actions">
+                      <button type="button" class="btn primary" id="invite" hidden>
+                        Create pairing link
+                      </button>
+                    </div>
+                  </div>
+                  <div id="deviceList"></div>
+                  <div class="qr-wrap" id="qrPanel" hidden>
+                    <div id="qrMount"></div>
+                    <span>Single use · expires in 15 minutes</span>
+                    <div class="card-sub" id="pairUrlText" style="text-align: center"></div>
+                  </div>
+                </div>
+
+                <div class="glass-card" id="transportCard">
+                  <div class="field" style="margin-bottom: 6px">
+                    <label for="transport">Chat connection on this device</label>
+                    <select id="transport">
+                      <option value="standard">Standard · HTTP + WebSocket</option>
+                      <option value="peer">Peer to peer · WebRTC</option>
+                    </select>
+                  </div>
+                  <p class="card-sub">
+                    Both connect to your computer. P2P sends chats over an encrypted UDP channel without a
+                    relay. Changing this reloads ACE.
+                  </p>
+                </div>
+
+                <details class="glass-card settings-disclosure" id="voiceDisclosure">
+                  <summary>
+                    <span class="disc-title"><span data-icon="volume"></span>Voice &amp; Speech</span>
+                    <span class="disc-meta" id="voiceMeta">Emma</span>
+                    <span class="disc-chev" data-icon="down"></span>
+                  </summary>
+                  <form class="disc-body" id="voiceConfigForm">
+                    <p class="card-sub" style="margin-bottom: 12px">
+                      ACE prefers Emma, a British English voice from local Kokoro (<code>:8880</code>).
+                      Leave the endpoint blank for device speech. You can also select Qwen3-TTS
+                      or enter an OpenAI-compatible <code>/v1/audio/speech</code> URL.
+                    </p>
+                    <div class="field">
+                      <label for="ttsEndpointInput">TTS Server Endpoint</label>
+                      <input id="ttsEndpointInput" placeholder="http://127.0.0.1:8880" />
+                    </div>
+                    <div class="field">
+                      <label for="ttsVoiceInput">Speaker / Voice Persona</label>
+                      <input id="ttsVoiceInput" value="bf_emma" />
+                    </div>
+                    <div class="field">
+                      <label for="ttsSpeedInput">Speech Speed</label>
+                      <select id="ttsSpeedInput" aria-label="Speech speed">
+                        <option value="0.85">0.85× (Slower)</option>
+                        <option value="1">1.0× (Normal)</option>
+                        <option value="1.04" selected>1.04× (Default)</option>
+                        <option value="1.15">1.15× (Brisk)</option>
+                        <option value="1.25">1.25× (Fast)</option>
+                        <option value="1.5">1.5× (Rapid)</option>
+                      </select>
+                    </div>
+                    <div class="btn-row">
+                      <button class="btn primary" type="submit">Save Voice Stack</button>
+                      <button class="btn" type="button" id="detectTtsBtn">Auto-detect local TTS</button>
+                    </div>
+                    <div class="detected-tts-list" id="detectedTtsList" hidden></div>
+                  </form>
+                </details>
+
+                <details class="glass-card settings-disclosure" id="assumedDefaultDisclosure">
+                  <summary>
+                    <span class="disc-title"><span data-icon="sparkle"></span>Assumed Intent</span>
+                    <span class="disc-meta" id="defaultAssumedMeta">Off</span>
+                    <span class="disc-chev" data-icon="down"></span>
+                  </summary>
+                  <div class="disc-body">
+                    <p class="card-sub" style="margin-bottom: 10px">
+                      ACE uses repeated requests and answers in each chat to suggest next steps. Your latest
+                      instructions take priority. A timer cannot grant permission. In ACE project chats,
+                      you can allow future ACE updates per device in Model settings. For timers over 5 minutes, ACE sends a
+                      reminder with 5 minutes left. Change this per chat in Model settings.
+                    </p>
+                    <button
+                      type="button"
+                      class="turn-switch sheet-switch"
+                      id="defaultAssumedToggle"
+                      role="switch"
+                      aria-checked="false"
+                    >
+                      <span class="switch-copy">
+                        <strong>Enable for new contexts</strong>
+                        <small>Continue authorized work after timeout</small>
+                      </span>
+                      <i></i>
+                    </button>
+                    <div id="defaultAssumedOptions" class="sheet-assumed-options" style="margin-top: 8px">
+                      <div class="assumed-slider-head">
+                        <span>Default timeout</span>
+                        <strong id="defaultAssumedValue" class="assumed-val-pill">30 min</strong>
+                      </div>
+                      <input
+                        id="defaultAssumedSlider"
+                        class="assumed-slider"
+                        type="range"
+                        min="1"
+                        max="120"
+                        step="1"
+                        value="30"
+                        aria-label="Default assumed intent timeout in minutes"
+                      />
+                      <div class="assumed-presets" id="defaultAssumedPresets">
+                        <button type="button" class="assumed-preset" data-mins="5">5m</button>
+                        <button type="button" class="assumed-preset" data-mins="15">15m</button>
+                        <button type="button" class="assumed-preset is-selected" data-mins="30">30m</button>
+                        <button type="button" class="assumed-preset" data-mins="60">1h</button>
+                        <button type="button" class="assumed-preset" data-mins="120">2h</button>
+                      </div>
+                    </div>
+                  </div>
+                </details>
+
+                <details class="glass-card settings-disclosure" id="uiScaleDisclosure">
+                  <summary>
+                    <span class="disc-title"><span data-icon="tune"></span>Interface Scale</span>
+                    <span class="disc-meta" id="uiScaleMeta">100%</span>
+                    <span class="disc-chev" data-icon="down"></span>
+                  </summary>
+                  <div class="disc-body">
+                    <p class="card-sub" style="margin-bottom: 10px">
+                      Adjust text and touch-target size for this device. Saved locally so your phone and desktop
+                      can use different scales.
+                    </p>
+                    <div class="sheet-assumed-options">
+                      <div class="assumed-slider-head">
+                        <span>UI size on this device</span>
+                        <strong id="uiScaleValue" class="assumed-val-pill">100%</strong>
+                      </div>
+                      <input
+                        id="uiScaleSlider"
+                        class="assumed-slider"
+                        type="range"
+                        min="90"
+                        max="125"
+                        step="1"
+                        value="100"
+                        aria-label="Interface scale percentage"
+                      />
+                      <div class="assumed-presets" id="uiScalePresets">
+                        <button type="button" class="assumed-preset" data-scale="92">92%</button>
+                        <button type="button" class="assumed-preset" data-scale="100">100%</button>
+                        <button type="button" class="assumed-preset" data-scale="106">106%</button>
+                        <button type="button" class="assumed-preset" data-scale="114">114%</button>
+                        <button type="button" class="assumed-preset" data-scale="122">122%</button>
+                      </div>
+                    </div>
+                    <div class="btn-row" style="margin-top: 10px">
+                      <button class="btn" type="button" id="uiScaleResetBtn">Reset to device default</button>
+                    </div>
+                  </div>
+                </details>
+
+                <details class="glass-card settings-disclosure" id="uploadsDisclosure">
+                  <summary>
+                    <span class="disc-title"><span data-icon="attach"></span>Uploaded Files</span>
+                    <span class="disc-meta" id="uploadsMeta">0 files</span>
+                    <span class="disc-chev" data-icon="down"></span>
+                  </summary>
+                  <div class="disc-body">
+                    <p class="card-sub" id="uploadsSummary" style="margin-bottom: 12px">
+                      Auto-prunes abandoned partials after 1h, files older than 7 days, and enforces a 500 MB cap.
+                    </p>
+                    <div class="btn-row">
+                      <button class="btn" type="button" id="cleanExpiredUploadsBtn">Clean expired</button>
+                      <button class="btn danger" type="button" id="clearAllUploadsBtn">Clear all uploads</button>
+                    </div>
+                  </div>
+                </details>
+
+                <details class="glass-card settings-disclosure" id="hardwareDisclosure">
+                  <summary>
+                    <span class="disc-title"><span data-icon="cpu"></span>Host Hardware</span>
+                    <span class="disc-meta" id="hardwareMeta">AUTO</span>
+                    <span class="disc-chev" data-icon="down"></span>
+                  </summary>
+                  <div class="disc-body">
+                    <div id="hardwareDetails"></div>
+                  </div>
+                </details>
+                </div>
+              </div>
+            </section>
+
+            <!-- LOOP CONFIGURATIONS -->
+            <section class="panel-pane" id="view-loops" data-pane="loops" inert>
+              <div class="panel-stack">
+                <div id="loopLibrary" class="card-stack">
+                  <div class="loop-heading">
+                    <h2 class="card-title">Loop configurations</h2>
+                    <button id="newLoopConfig" type="button" class="btn primary">
+                      <span data-icon="plus"></span>New
+                    </button>
+                  </div>
+                  <p class="card-sub" id="loopFeedback" role="status" hidden></p>
+                  <div class="glass-card empty-card" id="loopLoadError" hidden>
+                    <p class="card-sub" role="alert"></p>
+                    <button type="button" class="btn" id="retryLoopConfigs">Retry</button>
+                  </div>
+                  <div id="loopConfigs" class="card-stack"></div>
+                </div>
+
+                <form id="loopForm" class="glass-card" hidden>
+                  <h2 id="loopFormTitle" class="card-title"></h2>
+                  <p class="card-sub">Save once and reuse from the Loop menu in any chat.</p>
+                  <div class="field">
+                    <label for="loopName">Configuration name</label>
+                    <input id="loopName" placeholder="e.g. Test coverage" required maxlength="64" />
+                  </div>
+                  <div class="field">
+                    <label for="loopMethod">Method</label>
+                    <select id="loopMethod"></select>
+                  </div>
+                  <div class="field">
+                    <label for="loopVerify">Verification command (optional)</label>
+                    <textarea id="loopVerify" rows="2" placeholder="e.g. cargo test" spellcheck="false" autocapitalize="off"></textarea>
+                  </div>
+                  <div class="paired-fields">
+                    <div class="field">
+                      <label for="loopMaxIter">Max iterations</label>
+                      <input id="loopMaxIter" type="number" inputmode="numeric" min="1" max="200" required value="8" />
+                    </div>
+                    <label class="toggle-line">
+                      <span>Infinite</span>
+                      <input class="ace-switch" type="checkbox" id="loopInfinite" />
+                    </label>
+                  </div>
+                  <div class="paired-fields">
+                    <div class="field">
+                      <label for="loopBreaker">Failure limit</label>
+                      <input id="loopBreaker" type="number" inputmode="numeric" min="1" max="20" required value="3" />
+                    </div>
+                    <div class="field">
+                      <label for="loopCooldown">Delay (seconds)</label>
+                      <input id="loopCooldown" type="number" inputmode="numeric" min="2" max="300" required value="3" />
+                    </div>
+                  </div>
+                  <p class="card-sub" id="loopLimitHint"></p>
+                  <label class="toggle-line">
+                    <span>Adversarial review</span>
+                    <input class="ace-switch" type="checkbox" id="loopReview" checked />
+                  </label>
+                  <h3 class="card-title">Standalone runs</h3>
+                  <p class="card-sub">In chat, ACE uses your message, provider and workspace instead.</p>
+                  <div class="field">
+                    <label for="loopGoal">Default goal (optional)</label>
+                    <textarea id="loopGoal" rows="2" placeholder="Enter a goal now or when you run"></textarea>
+                  </div>
+                  <div class="field">
+                    <label for="loopProvider">Provider</label>
+                    <select id="loopProvider" required></select>
+                  </div>
+                  <div class="field permission-field" hidden>
+                    <select id="loopMode" aria-label="Provider permissions"></select>
+                    <p class="card-sub" id="loopModeHint"></p>
+                  </div>
+                  <div class="field">
+                    <label for="loopWorkspaceChoice">Workspace</label>
+                    <select id="loopWorkspaceChoice"></select>
+                    <input id="loopWorkspace" aria-label="Workspace path on host" placeholder="Folder on host" spellcheck="false" autocapitalize="off" required />
+                  </div>
+                  <p class="card-sub loop-error" role="alert" hidden></p>
+                  <div class="btn-row">
+                    <button class="btn" type="button" data-cancel>Cancel</button>
+                    <button class="btn primary" type="submit">Save configuration</button>
+                  </div>
+                </form>
+
+                <form id="loopConfirm" class="glass-card" hidden>
+                  <h2 class="card-title" id="loopConfirmTitle"></h2>
+                  <p class="card-sub" id="loopConfirmDetails"></p>
+                  <div id="loopRunFields">
+                    <p class="card-sub" id="loopRunVerify"></p>
+                    <div class="field">
+                      <label for="loopRunGoal">Goal for this run</label>
+                      <textarea id="loopRunGoal" required rows="3"></textarea>
+                    </div>
+                  </div>
+                  <p class="card-sub loop-error" role="alert" hidden></p>
+                  <div class="btn-row">
+                    <button class="btn" type="button" data-cancel>Cancel</button>
+                    <button class="btn" type="submit" id="loopConfirmAction"></button>
+                  </div>
+                </form>
+
+                <div class="card-stack" id="loopActive" hidden>
+                  <h2 class="card-title">Active runs</h2>
+                  <div id="loopsList" class="card-stack"></div>
+                </div>
+                <details class="glass-card settings-disclosure" id="loopHistory" hidden>
+                  <summary>
+                    <span class="disc-title"><span data-icon="loops"></span>Run history</span>
+                    <span class="badge" id="loopHistoryCount"></span>
+                    <span class="disc-chev" data-icon="down"></span>
+                  </summary>
+                  <div id="loopPast" class="card-stack"></div>
+                </details>
+              </div>
+            </section>
+
+            <!-- COMPOUNDING MEMORY -->
+            <section class="panel-pane" id="view-memory" data-pane="memory" inert>
+              <div class="panel-stack">
+                <div id="memoryList" class="card-stack"></div>
+                <details class="glass-card settings-disclosure" id="memoryDisclosure" open>
+                  <summary>
+                    <span class="disc-title"><span data-icon="plus"></span>Record Lesson or Invariant</span>
+                    <span class="badge solar">Compounding</span>
+                    <span class="disc-chev" data-icon="down"></span>
+                  </summary>
+                  <form class="disc-body" id="memoryForm">
+                    <div class="field">
+                      <label for="memCategory">Category</label>
+                      <select id="memCategory">
+                        <option value="verified_pattern">Verified Pattern</option>
+                        <option value="pitfall">Pitfall / Guardrail</option>
+                        <option value="architecture">Architecture Decision</option>
+                        <option value="voice_principle">Voice Principle</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="memTitle">Title</label>
+                      <input id="memTitle" placeholder="e.g. Always bound ring buffers" required />
+                    </div>
+                    <div class="field">
+                      <label for="memLesson">Lesson</label>
+                      <textarea
+                        id="memLesson"
+                        rows="3"
+                        placeholder="Concise guidance injected into future fresh-context loop iterations…"
+                        required
+                      ></textarea>
+                    </div>
+                    <div class="btn-row">
+                      <button class="btn primary" type="submit">Save to Memory</button>
+                    </div>
+                  </form>
+                </details>
+              </div>
+            </section>
+          </div>
+        </aside>
+      </div>
+    </div>
+
+    <dialog id="permissionDialog" aria-labelledby="permissionTitle">
+      <div class="task-head">
+        <h2 id="permissionTitle">Antigravity</h2>
+        <button type="button" class="icon-button" data-close data-icon="close" aria-label="Review later" autofocus></button>
+      </div>
+      <p class="permission-intro">Approval required. Each choice applies to one request. Unanswered requests expire after 15 minutes.</p>
+      <div id="permissionItems"></div>
+      <p id="permissionError" role="alert"></p>
+    </dialog>
+    <dialog id="taskDialog" aria-labelledby="taskTitle">
+      <div class="task-head">
+        <button id="taskBack" type="button" class="icon-button" data-icon="chevronLeft" aria-label="Back to tasks" hidden></button>
+        <h2 id="taskTitle">Active subagents</h2>
+        <button type="button" class="icon-button" data-close data-icon="close" aria-label="Close tasks"></button>
+      </div>
+      <button class="btn" type="button" id="taskPermissions" hidden>Review Antigravity permissions</button>
+      <p id="taskHint" class="card-sub"></p>
+      <div id="taskList" aria-live="polite"></div>
+      <button class="btn" type="button" id="newTask">Start a separate task</button>
+      <div id="taskDetail" hidden>
+        <div class="task-summary">
+          <strong id="taskStatus" role="status"></strong>
+          <span id="taskAgent"></span>
+          <span id="taskElapsed"></span>
+        </div>
+        <div id="taskActivity" role="status" hidden></div>
+        <div id="taskTranscript" role="region" aria-label="Subagent messages" tabindex="0"></div>
+        <div id="taskActions" class="task-item"></div>
+      </div>
+    </dialog>
+    <dialog id="adjustDialog" aria-labelledby="adjustTitle">
+      <form method="dialog">
+        <h2 id="adjustTitle">Restart this task?</h2>
+        <p id="adjustSubject"></p>
+        <p class="card-sub">This agent only reads messages at startup. Restarting stops this run and passes its progress and your change to a new run. Other tasks keep working.</p>
+        <div class="btn-row">
+          <button class="btn" value="cancel" autofocus>Cancel</button>
+          <button class="btn" value="new">New task</button>
+          <button class="btn primary" value="restart">Restart</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="termPasteDialog" aria-labelledby="termPasteTitle">
+      <form method="dialog">
+        <h2 id="termPasteTitle">Paste into terminal</h2>
+        <p class="card-sub">ACE couldn’t read clipboard text. Long-press below or use Ctrl+V or ⌘V.</p>
+        <div class="field">
+          <label for="termPasteText">Text to paste</label>
+          <textarea
+            id="termPasteText"
+            rows="4"
+            autocapitalize="off"
+            autocomplete="off"
+            autocorrect="off"
+            spellcheck="false"
+            required
+            autofocus
+          ></textarea>
+        </div>
+        <div class="btn-row">
+          <button class="btn primary" value="paste">Paste into terminal</button>
+          <button class="btn" type="button" data-close>Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="peerDialog">
+      <div class="peer-warning">
+        <h2>P2P unavailable</h2>
+        <p id="peerError"></p>
+        <p class="card-sub">Your draft is saved. You can stay on this connection or choose another one.</p>
+        <div class="btn-row">
+          <button id="retryPeer" class="btn primary">Retry</button
+          ><button id="useStandard" class="btn">Use standard</button>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="workspaceDialog" aria-labelledby="workspaceTitle">
+      <form id="chooseWorkspace">
+        <div class="card-head">
+          <h2 id="workspaceTitle">Open workspace</h2>
+          <button
+            type="button"
+            class="icon-button"
+            data-close
+            data-icon="close"
+            aria-label="Close"
+          ></button>
+        </div>
+        <div id="moveFields" hidden>
+          <p class="card-sub">Keep this chat’s history, settings and draft. Shared Scratch files stay in Scratch.</p>
+          <div class="field">
+            <label for="moveDestination">Destination</label>
+            <select id="moveDestination"></select>
+          </div>
+          <p id="movePath" class="card-sub"></p>
+        </div>
+        <div id="folderFields">
+          <div id="wsSearchWrap" class="ws-search-wrap">
+            <span class="ws-search-icon" data-icon="search"></span>
+            <input
+              id="folderPath"
+              type="text"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              placeholder="Search folders or type path (~/Dev…)"
+              aria-label="Search host folders or enter path"
+            />
+            <button type="button" class="ws-browse-btn" id="browse" title="Browse folder contents">
+              Browse
+            </button>
+          </div>
+          <div id="selectedFolderBar" class="ws-selected" aria-live="polite">
+            <span class="ws-sel-icon" data-icon="folder"></span>
+            <span id="selectedFolderText" class="ws-sel-path"></span>
+            <span id="selectedFolderBadge" class="ws-git-badge" hidden>Git</span>
+          </div>
+          <div id="directories" class="ws-results" role="listbox" aria-label="Matching folders"></div>
+          <div class="field" style="margin-top: 12px">
+            <label for="spaceName">Workspace name</label>
+            <input id="spaceName" maxlength="64" placeholder="Use folder or branch name" />
+          </div>
+          <label class="toggle-line" id="createFolderLine" hidden>
+            <span>Create a subfolder with the workspace name</span>
+            <input class="ace-switch" type="checkbox" id="createFolder" />
+          </label>
+          <label class="toggle-line" id="isolateLine"
+            ><span>Isolate in a Git worktree</span><input class="ace-switch" type="checkbox" id="isolated"
+          /></label>
+          <p class="card-sub" id="isolateHelp">
+            Each workspace can hold many chats. Isolation creates a new branch from the last commit.
+            Uncommitted changes stay in your original folder.
+          </p>
+        </div>
+        <p id="spaceIssue" class="form-error" role="alert"></p>
+        <div class="btn-row">
+          <button class="btn primary" id="workspaceSubmit" style="flex: 1">Use workspace</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="editSpaceDialog">
+      <form id="editSpace">
+        <div class="card-head">
+          <h2>Workspace settings</h2>
+          <button
+            class="icon-button"
+            type="button"
+            data-icon="close"
+            data-close
+            aria-label="Close"
+          ></button>
+        </div>
+        <p class="card-sub" id="spacePath"></p>
+        <div class="field">
+          <label for="renameSpace">Name</label><input id="renameSpace" maxlength="64" required />
+        </div>
+        <label class="toggle-line"
+          ><span>Pin to top</span><input class="ace-switch" id="pinSpace" type="checkbox"
+        /></label>
+        <p class="card-sub">Archiving hides contexts and keeps all working files.</p>
+        <p class="form-error" role="alert" id="editIssue"></p>
+        <div class="btn-row">
+          <button class="btn primary">Save</button
+          ><button type="button" class="btn" id="archiveSpace">Archive</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="contextDialog" aria-labelledby="contextTitle">
+      <form id="contextForm">
+        <div class="card-head">
+          <h2 id="contextTitle">Context details</h2>
+          <button type="button" class="icon-button" data-close data-icon="close" aria-label="Close"></button>
+        </div>
+        <div class="field">
+          <label for="contextName">Context name</label>
+          <input id="contextName" autocomplete="off" placeholder="New context" required />
+        </div>
+        <p class="form-error" role="alert" id="contextError"></p>
+        <div class="btn-row">
+          <button type="submit" class="btn primary" id="renameContext">Rename</button>
+          <button type="button" class="btn" data-close>Cancel</button>
+        </div>
+        <div class="context-id">
+          <div id="copyContextId"></div>
+          <code id="contextId"></code>
+        </div>
+        <div id="contextSchedules" hidden>
+          <h3>Schedules</h3>
+          <div id="contextJobs"></div>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="scheduleDialog" aria-labelledby="scheduleTitle">
+      <form id="scheduleForm">
+        <div class="card-head">
+          <h2 id="scheduleTitle">Manage schedule</h2>
+          <button type="button" class="icon-button" data-close data-icon="close" aria-label="Close"></button>
+        </div>
+        <div class="field" id="destinationField">
+          <label for="scheduleDestination">Run in</label>
+          <select id="scheduleDestination">
+            <option value="fresh">A fresh chat each time</option>
+            <option value="subagent">A new subagent in this chat</option>
+            <option value="heartbeat">This chat · Heartbeat</option>
+          </select>
+        </div>
+        <div id="scheduleFresh">
+          <div class="field">
+            <label for="scheduleWorkspace">Workspace</label>
+            <select id="scheduleWorkspace" required></select>
+          </div>
+          <div class="field">
+            <label for="scheduleAgent">Agent settings</label>
+            <select id="scheduleAgent" required></select>
+          </div>
+          <div class="field permission-field">
+            <select id="scheduleMode" aria-label="Provider permissions"></select>
+            <p class="card-sub" id="scheduleModeHint"></p>
+          </div>
+        </div>
+        <p class="card-sub" id="scheduleSummary"></p>
+        <p class="card-sub" id="scheduleStatus"></p>
+        <details id="scheduleHistory" hidden>
+          <summary>Run history</summary>
+          <div id="scheduleRuns"></div>
+        </details>
+        <div class="field">
+          <label for="scheduleName">Schedule name</label>
+          <input id="scheduleName" maxlength="64" placeholder="Morning review" required />
+        </div>
+        <div class="field">
+          <label for="schedulePrompt">What should ACE do?</label>
+          <textarea id="schedulePrompt" rows="3" required placeholder="Summarise yesterday’s changes"></textarea>
+        </div>
+        <div class="field">
+          <label for="scheduleKind">When</label>
+          <select id="scheduleKind">
+            <option value="delay">After a delay</option>
+            <option value="at">On a date</option>
+            <option value="cron">Repeat with cron</option>
+          </select>
+        </div>
+        <div class="paired-fields" data-timing="delay">
+          <div class="field">
+            <label for="scheduleDelay">Delay</label>
+            <input type="number" inputmode="numeric" id="scheduleDelay" min="1" step="1" value="15" required />
+          </div>
+          <div class="field">
+            <label for="scheduleUnit">Unit</label>
+            <select id="scheduleUnit">
+              <option value="1">Seconds</option>
+              <option value="60" selected>Minutes</option>
+              <option value="3600">Hours</option>
+              <option value="86400">Days</option>
+            </select>
+          </div>
+        </div>
+        <div class="field" data-timing="at" hidden>
+          <label for="scheduleAt">Date and time on this device</label>
+          <input type="datetime-local" id="scheduleAt" required />
+        </div>
+        <div data-timing="cron" hidden>
+          <div id="schedulePresets" aria-label="Repeat presets">
+            <button type="button" data-cron="*/5 * * * *">5 min</button>
+            <button type="button" data-cron="*/15 * * * *">15 min</button>
+            <button type="button" data-cron="0 * * * *">Hourly</button>
+            <button type="button" data-cron="0 9 * * *">Daily 9am</button>
+            <button type="button" data-cron="0 9 * * 1-5">Weekdays 9am</button>
+          </div>
+          <div class="field">
+            <label for="scheduleCron">Cron expression</label>
+            <input id="scheduleCron" required maxlength="160" value="0 9 * * 1-5" aria-describedby="cronHelp" />
+            <small id="cronHelp">Minute, hour, day, month, weekday. 0 9 * * 1-5 runs at 09:00 on weekdays.</small>
+          </div>
+          <div class="field">
+            <label for="scheduleZone">Time zone</label>
+            <input id="scheduleZone" placeholder="Host time zone" autocapitalize="off" spellcheck="false" />
+          </div>
+        </div>
+        <details id="scheduleOptions">
+          <summary>Run options</summary>
+          <div id="freshOptions">
+            <label class="toggle-line">New Git worktree for each run<input type="checkbox" id="scheduleIsolate" /></label>
+            <small>Requires a repository with a commit. ACE keeps worktrees and files.</small>
+            <label class="toggle-line">Archive chats on finish<input type="checkbox" id="scheduleArchive" checked /></label>
+            <small>Archived chats stay accessible in Run history.</small>
+          </div>
+          <div class="field">
+            <label for="scheduleMax">Maximum runs, including manual runs</label>
+            <input type="number" inputmode="numeric" id="scheduleMax" min="1" step="1" max="4294967295" placeholder="Unlimited" />
+          </div>
+          <div class="field">
+            <label for="scheduleExpires">End on this device’s date and time</label>
+            <input type="datetime-local" id="scheduleExpires" />
+          </div>
+          <label class="toggle-line" id="immediateOption">Also run now<input type="checkbox" id="scheduleImmediate" /></label>
+        </details>
+        <p class="form-error" id="scheduleError" role="alert"></p>
+        <div class="btn-row">
+          <button type="button" id="scheduleDelete" class="btn danger">Delete</button>
+          <button type="button" id="scheduleRun" class="btn">Run once</button>
+          <button type="button" id="schedulePause" class="btn">Pause</button>
+          <button type="submit" id="scheduleSave" class="btn primary">Save</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="profileDialog">
+      <form id="profileForm">
+        <div class="card-head">
+          <h2>Agent settings</h2>
+          <button
+            class="icon-button"
+            type="button"
+            data-icon="close"
+            data-close
+            aria-label="Close"
+          ></button>
+        </div>
+        <div class="field">
+          <label for="profileList">Saved profiles</label
+          ><select id="profileList"></select>
+        </div>
+        <div class="field">
+          <label for="profileAgent">Provider</label
+          ><select id="profileAgent"></select>
+        </div>
+        <div class="field">
+          <label for="profileModel">Model</label
+          ><input
+            id="profileModel"
+            list="modelChoices"
+            placeholder="CLI default or enter a model ID"
+            maxlength="192"
+            autocomplete="off"
+          /><datalist id="modelChoices"></datalist>
+        </div>
+        <div class="field">
+          <label for="profileEffort">Thinking</label
+          ><select id="profileEffort"></select>
+        </div>
+        <div class="field permission-field">
+          <select id="profileMode" aria-label="Provider permissions"></select>
+          <p id="modeHelp" class="card-sub"></p>
+        </div>
+        <label id="swarmSetting" class="toggle-line" hidden
+          ><span>Swarm</span><input class="ace-switch" id="profileSwarm" type="checkbox"
+        /></label>
+        <p id="swarmHelp" class="card-sub" hidden></p>
+        <div class="field">
+          <label for="profileName">Profile name</label
+          ><input id="profileName" placeholder="Optional · e.g. Code review" maxlength="64" />
+        </div>
+        <label class="toggle-line"
+          ><span>Default for new contexts</span><input class="ace-switch" type="checkbox" id="defaultProfile"
+        /></label>
+        <p id="profileHelp" class="card-sub">Leave the name blank to apply settings to this chat only.</p>
+        <p id="profileIssue" class="form-error" role="alert"></p>
+        <div class="btn-row">
+          <button id="applyProfile" class="btn primary">Apply to chat</button
+          ><button type="button" class="btn danger" id="deleteProfile">Delete</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="mediaLightbox" class="media-lightbox" aria-label="Media preview">
+      <div class="lightbox-bar">
+        <div class="lightbox-meta">
+          <strong id="lightboxTitle"></strong>
+          <small id="lightboxPath"></small>
+        </div>
+        <button type="button" class="icon-button" data-close data-icon="close" aria-label="Close preview"></button>
+      </div>
+      <div class="lightbox-stage">
+        <img id="lightboxImg" alt="" />
+      </div>
+    </dialog>
+    <dialog id="pairDialog">
+      <form id="pasteInvite">
+        <img width="112" height="112" src="/prism.jpg" class="prism-thumb" alt="" />
+        <h2>Pair this device</h2>
+        <p>On your computer, open Settings → Hosts, select the current host and create a pairing link.</p>
+        <div class="field">
+          <label for="pairInput">Pairing link</label
+          ><input id="pairInput" autocomplete="off" placeholder="Paste your link here" required />
+        </div>
+        <p id="pairIssue" role="status"></p>
+        <button class="btn primary">Pair device</button>
+        <button id="anotherHost" type="button" class="btn" hidden>Switch host</button>
+      </form>
+    </dialog>
+    <dialog id="modelDialog">
+      <form id="customModel">
+        <div class="card-head">
+          <h2>Custom model</h2>
+          <button
+            data-close
+            type="button"
+            class="icon-button"
+            aria-label="Close"
+            data-icon="close"
+          ></button>
+        </div>
+        <div class="field">
+          <label for="modelId">Model ID</label
+          ><input id="modelId" required maxlength="192" autocomplete="off" />
+        </div>
+        <button class="btn primary">Use this model</button>
+      </form>
+    </dialog>
+    <template id="permissionChoices">
+      <div class="permission-heading">
+        <span>Permissions</span>
+        <button type="button" class="permission-advanced" aria-expanded="false">Advanced</button>
+      </div>
+      <div class="permission-options" role="group" aria-label="Permissions">
+        <button type="button" data-permission="ask">Ask</button>
+        <button type="button" data-permission="full">Don’t ask</button>
+      </div>
+    </template>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

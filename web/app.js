@@ -1,0 +1,1604 @@
+import { internet, connectInternet, onReturn, request } from "./internet.js";
+import { direct, openPeer, closePeer } from "./peer.js";
+import {
+  api,
+  authorize,
+  connected,
+  disconnected,
+  chatEvent,
+  notice,
+  devices,
+  dictate,
+  setPrismController,
+  setChatFocusListener,
+  setVoiceBridge,
+  setLoopBridge,
+  syncContextLoops,
+  handleThreadVoiceResult,
+  handleVoicePrismTap,
+  handleVoiceMicTap,
+} from "./chat.js";
+import { copyLoopRun, initLoopConfigs, loadLoopConfigs, setLoopProviders } from "./loops.js";
+import { closeDrawer } from "./drawer.js";
+import { configurePanels, openPanel } from "./panel.js";
+import { display, onProviderReauth } from "./profiles.js";
+import {
+  initTerminalUI,
+  refreshTerminals,
+  startProviderReauth,
+  terminalEvent,
+  exitTerminalMode,
+} from "./terminal.js";
+import { PrismRenderer } from "./prism.js";
+
+const IS_MOBILE_APP = /Android|iPhone|iPad/i.test(navigator.userAgent) || Boolean(window.AceNative);
+const DEFAULT_UI_SCALE_PCT = IS_MOBILE_APP ? 106 : 100;
+
+function readUiScalePct() {
+  const saved = Number(localStorage.getItem("ace.uiScale"));
+  if (Number.isFinite(saved) && saved >= 90 && saved <= 125) return Math.round(saved);
+  return DEFAULT_UI_SCALE_PCT;
+}
+
+function applyUiScale(pct, persist = false) {
+  const clamped = Math.max(90, Math.min(125, Math.round(Number(pct) || DEFAULT_UI_SCALE_PCT)));
+  if (persist) localStorage.setItem("ace.uiScale", String(clamped));
+  const root = document.documentElement;
+  root.classList.toggle("is-mobile-app", IS_MOBILE_APP);
+  root.style.setProperty("--ui-scale", (clamped / 100).toFixed(3));
+  root.dataset.customScale = String(clamped !== 100);
+  const slider = document.getElementById("uiScaleSlider");
+  if (slider && document.activeElement !== slider) slider.value = String(clamped);
+  const val = document.getElementById("uiScaleValue");
+  if (val) val.textContent = clamped + "%";
+  const meta = document.getElementById("uiScaleMeta");
+  if (meta) meta.textContent = clamped + "%";
+  document.querySelectorAll("#uiScalePresets .assumed-preset").forEach((btn) => {
+    const active = Number(btn.dataset.scale) === clamped;
+    btn.classList.toggle("is-selected", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+}
+
+applyUiScale(readUiScalePct(), false);
+
+const state = {
+  ws: null,
+  hardware: null,
+  voiceConfig: null,
+  loops: [],
+  memory: [],
+  listening: null,
+};
+
+const prism = new PrismRenderer(document.getElementById("prismCanvas"));
+setPrismController(prism);
+
+// --- DOM Helpers ---
+const $ = (id) => document.getElementById(id);
+
+function setPrismUIState(next) {
+  prism.setState(next);
+  const badge = $("prismStatusBadge");
+  badge.dataset.state = next;
+  badge.textContent = next === "idle" ? "Tap for voice commands" : next.replace("_", " ");
+}
+
+function showTranscript(role, text) {
+  const card = $("transcript");
+  $("transcriptRole").textContent = role === "user" ? "YOU SPOKE" : "ACE CONDUCTOR";
+  $("transcriptText").textContent = text;
+  card.dataset.open = "true";
+  card.inert = false;
+}
+
+function hideTranscript() {
+  const card = $("transcript");
+  card.dataset.open = "false";
+  card.inert = true;
+}
+
+function updateLoopIndicators(count) {
+  $("activeCountPill").textContent = count === 1 ? "1 loop" : `${count} loops`;
+  const badge = $("activityBadge");
+  badge.hidden = count === 0;
+  badge.textContent = count > 9 ? "9+" : String(count);
+  const tabCount = $("tabLoopsCount");
+  tabCount.hidden = count === 0;
+  tabCount.textContent = String(count);
+}
+
+// --- Right Slide-Out Control Panel & Workspace Terminal Hooks ---
+configurePanels({
+  loadHost: loadPairAndHardware,
+  closeLeftDrawer: closeDrawer,
+});
+setChatFocusListener(() => exitTerminalMode());
+onProviderReauth((provider, launcher, trigger) => startProviderReauth(provider, launcher, trigger));
+initTerminalUI({ onEnter: stopBackgroundDictation });
+
+// --- WebSocket Real-Time Bus ---
+let wsRetry,
+  lastFrame,
+  retryDelay = 1500;
+function connectWS() {
+  clearTimeout(wsRetry);
+  if ($("pairDialog").open || state.ws) return;
+  $("connection").disabled = true;
+  $("connection").removeAttribute("title");
+  lastFrame = Date.now();
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${location.host}/ws${direct ? "?control=1" : ""}`);
+  state.ws = ws;
+
+  ws.onopen = async () => {
+    if (state.ws !== ws) return;
+    refreshAll();
+    if (direct) {
+      $("connLabel").textContent = "Linking";
+      $("connection").dataset.state = "linking";
+      try {
+        await openPeer(handleServerEvent, () => dropWS(ws));
+      } catch (e) {
+        if (state.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+        $("peerError").textContent = e.message + " Retrying automatically.";
+        if (retryDelay > 1500 && !$("peerDialog").open) $("peerDialog").showModal();
+        dropWS(ws);
+        return;
+      }
+      if (state.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      $("peerDialog").close();
+    }
+    retryDelay = 1500;
+    $("connDot").classList.remove("offline");
+    $("connLabel").textContent = direct ? "P2P" : "Live";
+    $("connection").dataset.state = "live";
+    loadLoopConfigs();
+    connected();
+  };
+
+  ws.onclose = () => dropWS(ws);
+  ws.onmessage = (ev) => {
+    if (state.ws !== ws) return;
+    lastFrame = Date.now();
+    try {
+      const msg = JSON.parse(ev.data);
+      handleServerEvent(msg);
+    } catch (_) {}
+  };
+}
+
+function dropWS(ws) {
+  if (state.ws !== ws) return;
+  state.ws = null;
+  ws.close();
+  closePeer();
+  $("connDot").classList.add("offline");
+  $("connLabel").textContent = "Reconnecting";
+  $("connection").dataset.state = "offline";
+  $("connection").disabled = false;
+  $("connection").title = "Retry connection now";
+  disconnected();
+  if (!document.hidden) wsRetry = setTimeout(connectWS, retryDelay);
+  retryDelay = Math.min(15000, retryDelay * 2);
+}
+
+function resumeWS() {
+  // The daemon emits telemetry every two seconds, even with no active chat.
+  // A silent socket can still claim to be open after a phone sleeps.
+  if (state.ws && Date.now() - lastFrame > 6500) dropWS(state.ws);
+  if (!state.ws) connectWS();
+}
+
+function handleServerEvent(evt) {
+  if (evt.type?.startsWith("chat_")) return chatEvent(evt);
+  if (evt.type?.startsWith("terminal_")) return terminalEvent(evt);
+  switch (evt.type) {
+    case "hello":
+      state.hardware = evt.hardware;
+      state.voiceConfig = evt.voice;
+      $("backendPill").textContent = evt.hardware.selected_backend.toUpperCase();
+      if ($("hardwareMeta")) $("hardwareMeta").textContent = evt.hardware.selected_backend.toUpperCase();
+      syncVoiceForm();
+      renderHardware();
+      break;
+    case "telemetry":
+      $("rssPill").textContent = `${evt.rss_mb.toFixed(1)} MB`;
+      updateLoopIndicators(evt.active_loops);
+      break;
+    case "prism":
+      if (!state.listening) {
+        setPrismUIState(evt.state);
+        prism.pushSpectrum(evt.spectrum, evt.rms);
+      }
+      break;
+    case "loop_configs_changed":
+      loadLoopConfigs();
+      break;
+    case "loop_updated":
+      upsertById(state.loops, evt);
+      renderLoops();
+      syncContextLoops(state.loops);
+      break;
+    case "memory_added":
+      state.memory.unshift(evt);
+      renderMemory();
+      break;
+    case "voice_config_updated":
+      state.voiceConfig = evt.voice;
+      syncVoiceForm();
+      break;
+    case "voice_transcript":
+      showTranscript(evt.role, evt.text);
+      break;
+    case "proactive_alert":
+      setPrismUIState("needs_approval");
+      showTranscript("ace", `${evt.title}: ${evt.spoken_message}`);
+      speakReply(evt.spoken_message, null);
+      if (window.AceNative) window.AceNative.haptic("alert");
+      else if (navigator.vibrate) navigator.vibrate([120, 60, 120]);
+      break;
+  }
+}
+
+function upsertById(arr, item) {
+  const idx = arr.findIndex((x) => x.id === item.id);
+  if (idx >= 0) arr[idx] = item;
+  else arr.unshift(item);
+}
+
+// --- Voice-to-Voice Pipeline (Mic FFT + Speech Recognition + Daemon/Native/Web TTS) ---
+let nextRecognitionId = 0;
+let speechEpoch = 0;
+let speakingSourceId = null;
+let activeAudio = null;
+let activeSpeechResolve = null;
+let activeQueue = null;
+let speechPaused = false;
+let pauseResolvers = [];
+let nativePausedPending = false;
+const speechListeners = new Set();
+
+function emitSpeechChange() {
+  const payload = { sourceId: speakingSourceId, paused: speechPaused };
+  for (const cb of speechListeners) {
+    try {
+      cb(payload);
+    } catch {}
+  }
+}
+
+function waitWhilePaused(token) {
+  if (!speechPaused || token !== speechEpoch) return Promise.resolve();
+  return new Promise((resolve) => {
+    pauseResolvers.push(resolve);
+  });
+}
+
+function releasePauseWaiters() {
+  const waiters = pauseResolvers.splice(0);
+  for (const w of waiters) w();
+}
+
+function pauseSpeaking() {
+  if (!speakingSourceId || speechPaused) return false;
+  speechPaused = true;
+  if (activeAudio) {
+    try {
+      activeAudio.pause();
+    } catch {}
+  } else if (window.AceNative?.stopSpeaking) {
+    // Android TextToSpeech lacks native pause(); mark the active chunk to replay cleanly on resume.
+    nativePausedPending = true;
+    try {
+      window.AceNative.stopSpeaking();
+    } catch {}
+    if (activeSpeechResolve) {
+      const done = activeSpeechResolve;
+      activeSpeechResolve = null;
+      done({ paused: true });
+    }
+  } else if ("speechSynthesis" in window) {
+    try {
+      window.speechSynthesis.pause();
+    } catch {}
+  }
+  prism.triggerSpeakingBurst(false);
+  if (!state.listening) setPrismUIState(idlePrismState());
+  emitSpeechChange();
+  return true;
+}
+
+function resumeSpeaking() {
+  if (!speakingSourceId || !speechPaused) return false;
+  speechPaused = false;
+  if (activeAudio) {
+    try {
+      activeAudio.play().catch(() => {});
+    } catch {}
+  } else if (!window.AceNative?.speak && "speechSynthesis" in window) {
+    try {
+      window.speechSynthesis.resume();
+    } catch {}
+  }
+  prism.triggerSpeakingBurst(true);
+  setPrismUIState("speaking");
+  emitSpeechChange();
+  releasePauseWaiters();
+  return true;
+}
+
+function togglePauseSpeaking() {
+  return speechPaused ? resumeSpeaking() : pauseSpeaking();
+}
+
+function idlePrismState() {
+  return state.loops.some((l) => l.status === "running") ? "looping" : "idle";
+}
+
+function stopSpeaking() {
+  speechEpoch++;
+  const wasSpeaking =
+    speakingSourceId !== null || activeAudio !== null || activeSpeechResolve !== null || activeQueue !== null;
+  speakingSourceId = null;
+  speechPaused = false;
+  nativePausedPending = false;
+  releasePauseWaiters();
+  if (activeQueue) {
+    const q = activeQueue;
+    activeQueue = null;
+    q.interrupted = true;
+    q.items.length = 0;
+    const resolvers = q.finishResolvers.splice(0);
+    for (const r of resolvers) r({ interrupted: true, spokenCount: q.spokenCount });
+  }
+  if (activeAudio) {
+    try {
+      activeAudio.onended = null;
+      activeAudio.onerror = null;
+      activeAudio.pause();
+      activeAudio.src = "";
+    } catch {}
+    activeAudio = null;
+  }
+  if (window.AceNative?.stopSpeaking) {
+    try {
+      window.AceNative.stopSpeaking();
+    } catch {}
+  }
+  if ("speechSynthesis" in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {}
+  }
+  if (activeSpeechResolve) {
+    const done = activeSpeechResolve;
+    activeSpeechResolve = null;
+    done({ interrupted: true });
+  }
+  if (wasSpeaking) {
+    prism.triggerSpeakingBurst(false);
+    if (!state.listening) setPrismUIState(idlePrismState());
+  }
+  emitSpeechChange();
+}
+
+function splitSpeechChunks(text, maxLen = 220) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+  if (clean.length <= maxLen) return [clean];
+  const sentences = clean.split(/(?<=[.!?…])\s+/);
+  const chunks = [];
+  let buf = "";
+  for (const s of sentences) {
+    if (!s) continue;
+    if (s.length > maxLen) {
+      if (buf) {
+        chunks.push(buf);
+        buf = "";
+      }
+      const words = s.split(" ");
+      for (const w of words) {
+        if (buf.length + w.length + 1 > maxLen && buf) {
+          chunks.push(buf);
+          buf = w;
+        } else {
+          buf = buf ? buf + " " + w : w;
+        }
+      }
+    } else if (buf.length + s.length + 1 > maxLen && buf) {
+      chunks.push(buf);
+      buf = s;
+    } else {
+      buf = buf ? buf + " " + s : s;
+    }
+  }
+  if (buf) chunks.push(buf);
+  return chunks;
+}
+
+async function fetchDaemonTts(text) {
+  if (!state.voiceConfig?.tts_endpoint) return null;
+  try {
+    const res = await request("/api/voice/speak", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.audio_wav_base64 || null;
+  } catch {
+    return null;
+  }
+}
+
+// Web Speech has no gender property. Prefer a known local English female voice
+// without choosing a network synthesizer for private chat content.
+function englishVoice(voices) {
+  const local = voices.filter((v) => v.localService && /^en([-_]|$)/i.test(v.lang));
+  const female = local.filter((v) => /\b(female|emma|samantha|karen|moira|victoria|zira|hazel|susan|ava|allison|kate|stephanie)\b/i.test(v.name));
+  const british = (v) => /^en[-_]GB$/i.test(v.lang);
+  return female.find(british) || female[0] || local.find(british) || local[0];
+}
+
+async function playSingleChunk(spoken, wavBase64, token) {
+  if (token !== speechEpoch) return { interrupted: true };
+  if (speechPaused) {
+    await waitWhilePaused(token);
+    if (token !== speechEpoch) return { interrupted: true };
+  }
+  if (wavBase64) {
+    try {
+      const audio = new Audio(`data:audio/wav;base64,${wavBase64}`);
+      activeAudio = audio;
+      const result = await new Promise((resolve) => {
+        activeSpeechResolve = resolve;
+        audio.onended = () => resolve({ interrupted: false });
+        audio.onerror = () => resolve({ interrupted: false, failed: true });
+        if (!speechPaused) {
+          audio.play().catch(() => resolve({ interrupted: false, failed: true }));
+        }
+      });
+      if (activeAudio === audio) activeAudio = null;
+      if (token !== speechEpoch || result.interrupted) return { interrupted: true };
+      if (!result.failed) return { interrupted: false };
+    } catch {}
+  }
+
+  // Native Android APK TextToSpeech bridge (supports pause/resume cleanly at chunk boundary)
+  if (window.AceNative && window.AceNative.speak) {
+    while (token === speechEpoch) {
+      if (speechPaused) {
+        await waitWhilePaused(token);
+        if (token !== speechEpoch) return { interrupted: true };
+      }
+      nativePausedPending = false;
+      const result = await new Promise((resolve) => {
+        activeSpeechResolve = resolve;
+        window.AceNative.speak(spoken);
+      });
+      if (token !== speechEpoch || result?.interrupted) return { interrupted: true };
+      if (result?.paused || speechPaused) continue;
+      return { interrupted: false };
+    }
+    return { interrupted: true };
+  }
+
+  // Browser speechSynthesis fallback (chunked so Chromium never silently drops long replies)
+  if ("speechSynthesis" in window) {
+    const chunks = splitSpeechChunks(spoken, 220);
+    for (const chunk of chunks) {
+      if (token !== speechEpoch) return { interrupted: true };
+      if (speechPaused) {
+        await waitWhilePaused(token);
+        if (token !== speechEpoch) return { interrupted: true };
+      }
+      const result = await new Promise((resolve) => {
+        let settled = false;
+        let started = false;
+        const done = (val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(guard);
+          if (activeSpeechResolve === done) activeSpeechResolve = null;
+          resolve(val);
+        };
+        activeSpeechResolve = done;
+        const utter = new SpeechSynthesisUtterance(chunk);
+        const voices = window.speechSynthesis.getVoices?.() || [];
+        const voice = englishVoice(voices);
+        if (voice) utter.voice = voice;
+        utter.lang = voice?.lang || "en-GB";
+        utter.rate = currentSpeechRate();
+        utter.pitch = 0.98;
+        utter.onstart = () => {
+          started = true;
+          clearTimeout(guard);
+        };
+        utter.onend = () => done({ interrupted: false });
+        utter.onerror = () => done({ interrupted: false, failed: true });
+        // Avoid hanging forever in headless/Linux Chromium when no speech engine is installed.
+        const noVoices = voices.length === 0;
+        const guard = setTimeout(
+          () => {
+            if (!started && !speechPaused) {
+              try {
+                window.speechSynthesis.cancel();
+              } catch {}
+              done({ interrupted: false, unavailable: noVoices });
+            }
+          },
+          noVoices ? 900 : 4000,
+        );
+        try {
+          window.speechSynthesis.speak(utter);
+        } catch {
+          done({ interrupted: false, failed: true });
+        }
+      });
+      if (token !== speechEpoch || result?.interrupted) return { interrupted: true };
+      if (result?.unavailable) {
+        notice("No browser voice available. Set a local TTS server in Settings → Voice & Speech.");
+        return { interrupted: false, unavailable: true };
+      }
+      if (result?.failed) return { interrupted: false };
+    }
+    return { interrupted: token !== speechEpoch };
+  }
+
+  await new Promise((r) => setTimeout(r, 450));
+  return { interrupted: token !== speechEpoch };
+}
+
+/**
+ * Pipelined streaming speech player: as sentences arrive from a live agent stream,
+ * pre-synthesizes the next chunk via local TTS while the current chunk plays for zero-gap speech.
+ */
+function beginSpeechStream({ sourceId = "stream", allowDaemonTts = true, onChunkStart = null } = {}) {
+  stopSpeaking();
+  const token = ++speechEpoch;
+  const q = {
+    token,
+    sourceId,
+    allowDaemonTts,
+    onChunkStart,
+    items: [],
+    prefetching: false,
+    playing: false,
+    ended: false,
+    interrupted: false,
+    spokenCount: 0,
+    finishResolvers: [],
+  };
+  activeQueue = q;
+
+  const maybeResolveDone = () => {
+    if (q.playing || q.items.length > 0 || !q.ended) return;
+    if (activeQueue === q) activeQueue = null;
+    if (token === speechEpoch) {
+      speakingSourceId = null;
+      speechPaused = false;
+      prism.triggerSpeakingBurst(false);
+      if (!state.listening) setPrismUIState(idlePrismState());
+      emitSpeechChange();
+    }
+    const resolvers = q.finishResolvers.splice(0);
+    for (const r of resolvers) r({ interrupted: q.interrupted, spokenCount: q.spokenCount });
+  };
+
+  const kickPrefetch = () => {
+    if (q.prefetching || q.interrupted || token !== speechEpoch) return;
+    if (!q.allowDaemonTts || !state.voiceConfig?.tts_endpoint) return;
+    const next = q.items.find((it) => !it.wavDone && !it.wavPromise);
+    if (!next) return;
+    q.prefetching = true;
+    next.wavPromise = fetchDaemonTts(next.text).then((wav) => {
+      next.wav = wav;
+      next.wavDone = true;
+      q.prefetching = false;
+      kickPrefetch();
+      return wav;
+    });
+  };
+
+  const kickPlay = async () => {
+    if (q.playing || q.interrupted || token !== speechEpoch) return;
+    if (!q.items.length) {
+      maybeResolveDone();
+      return;
+    }
+    q.playing = true;
+    if (speakingSourceId !== sourceId) {
+      speakingSourceId = sourceId;
+      emitSpeechChange();
+      if (!speechPaused) {
+        setPrismUIState("speaking");
+        prism.triggerSpeakingBurst(true);
+      }
+    }
+    while (q.items.length && !q.interrupted && token === speechEpoch) {
+      if (speechPaused) {
+        await waitWhilePaused(token);
+        if (q.interrupted || token !== speechEpoch) break;
+      }
+      const item = q.items.shift();
+      kickPrefetch();
+      let wav = item.wav ?? null;
+      if (!item.wavDone && item.wavPromise) {
+        wav = await item.wavPromise;
+      } else if (!item.wavDone && q.allowDaemonTts && state.voiceConfig?.tts_endpoint) {
+        wav = await fetchDaemonTts(item.text);
+        kickPrefetch();
+      }
+      if (q.interrupted || token !== speechEpoch) break;
+      q.spokenCount++;
+      try {
+        q.onChunkStart?.(item.text);
+      } catch {}
+      const res = await playSingleChunk(item.text, wav, token);
+      if (res?.interrupted || q.interrupted || token !== speechEpoch) {
+        q.interrupted = true;
+        break;
+      }
+      if (res?.unavailable) {
+        q.items.length = 0;
+        break;
+      }
+    }
+    q.playing = false;
+    maybeResolveDone();
+  };
+
+  return {
+    push(text) {
+      const clean = String(text || "").trim();
+      if (!clean || q.interrupted || token !== speechEpoch) return false;
+      const parts = clean.length > 360 ? splitSpeechChunks(clean, 300) : [clean];
+      for (const part of parts) {
+        q.items.push({ text: part, wav: null, wavDone: false, wavPromise: null });
+      }
+      kickPrefetch();
+      kickPlay();
+      return true;
+    },
+    end() {
+      q.ended = true;
+      if (!q.playing && q.items.length === 0) {
+        maybeResolveDone();
+        return Promise.resolve({ interrupted: q.interrupted, spokenCount: q.spokenCount });
+      }
+      return new Promise((resolve) => {
+        q.finishResolvers.push(resolve);
+        maybeResolveDone();
+      });
+    },
+    isActive() {
+      return !q.interrupted && token === speechEpoch;
+    },
+    spokenCount() {
+      return q.spokenCount;
+    },
+    abort() {
+      if (token === speechEpoch) stopSpeaking();
+    },
+  };
+}
+
+async function speakText(text, { sourceId = "tts", wavBase64 = null, allowDaemonTts = true } = {}) {
+  const spoken = String(text || "").trim();
+  stopSpeaking();
+  if (!spoken) return { interrupted: false };
+
+  // When a local TTS server is configured and text spans multiple sentences, pipeline sentence-by-sentence
+  // so Read Aloud starts speaking the first sentence right away instead of waiting for full synthesis.
+  if (!wavBase64 && allowDaemonTts && state.voiceConfig?.tts_endpoint && spoken.length > 260) {
+    const stream = beginSpeechStream({ sourceId, allowDaemonTts: true });
+    for (const chunk of splitSpeechChunks(spoken, 260)) stream.push(chunk);
+    return stream.end();
+  }
+
+  const token = ++speechEpoch;
+  speakingSourceId = sourceId;
+  emitSpeechChange();
+  setPrismUIState("speaking");
+  prism.triggerSpeakingBurst(true);
+
+  const finish = (interrupted) => {
+    if (token === speechEpoch) {
+      speakingSourceId = null;
+      speechPaused = false;
+      activeAudio = null;
+      activeSpeechResolve = null;
+      prism.triggerSpeakingBurst(false);
+      if (!state.listening) setPrismUIState(idlePrismState());
+      emitSpeechChange();
+    }
+    return { interrupted };
+  };
+
+  if (!wavBase64 && allowDaemonTts && state.voiceConfig?.tts_endpoint) {
+    wavBase64 = await fetchDaemonTts(spoken);
+    if (token !== speechEpoch) return { interrupted: true };
+  }
+  const res = await playSingleChunk(spoken, wavBase64, token);
+  return finish(!!res?.interrupted || token !== speechEpoch);
+}
+
+function commitPhrase(session, text) {
+  const phrase = text.trim() || session.partial;
+  session.partial = "";
+  dictate(phrase, { commit: true });
+}
+
+function voiceResult(session, transcript, final, errorCode = 0) {
+  if (state.listening !== session) return;
+  const { mode } = session;
+  const text = transcript.trim();
+  if (text) session.partial = text;
+  if (mode === "draft") {
+    if (!final) {
+      if (!session.stopping) dictate(session.partial);
+      return;
+    }
+    // A recognizer may finish a phrase or time out on silence even in continuous mode.
+    // Only renew dictation. Voice Mode and Prism need the first endpoint to act.
+    const silence = errorCode === 6 || errorCode === 7; // SPEECH_TIMEOUT / NO_MATCH
+    if (!session.stopping && !document.hidden && (!errorCode || silence)) {
+      commitPhrase(session, text);
+      session.retry = setTimeout(() => startRecognition(session), text ? 100 : 250);
+    } else {
+      stopVoiceListening(!errorCode || silence);
+      if (errorCode && !silence && !session.stopping) {
+        notice(errorCode === 9 ? "Allow microphone access to dictate." : "Dictation stopped. Tap the mic to retry.");
+      }
+    }
+    return;
+  }
+  if (final) stopVoiceListening();
+  if (mode === "thread") {
+    handleThreadVoiceResult(transcript, final, { errorCode });
+    return;
+  }
+  if (!final) showTranscript("user", transcript);
+  else if (transcript.trim()) sendVoiceCommand(transcript.trim());
+  else showTranscript("ace", "No speech detected. Tap the Prism to try again.");
+}
+
+function toggleVoiceListening(mode) {
+  const session = state.listening;
+  if (!session) return startVoiceListening(mode);
+  if (session.mode === "draft") {
+    // Stop capture now, but allow the service to correct the last partial result.
+    if (session.stopping) return;
+    session.stopping = true;
+    if (!session.recognition && !session.nativeId) return stopVoiceListening(true);
+    stopMicMeter(session);
+    session.finishTimer = setTimeout(() => stopVoiceListening(true), 1500);
+    try {
+      if (session.recognition) session.recognition.stop();
+      else window.AceNative.stopListening();
+      return;
+    } catch {}
+  }
+  stopVoiceListening();
+  if (session.mode === "thread") handleThreadVoiceResult("", true, { cancelled: true });
+}
+
+async function startVoiceListening(mode) {
+  if (state.listening) stopVoiceListening();
+
+  // Barge-in: cancel any ongoing TTS speech immediately
+  stopSpeaking();
+  if (window.AceNative?.haptic) window.AceNative.haptic("tap");
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify({ type: "voice_barge_in" }));
+  }
+
+  const session = {
+    mode,
+    partial: "",
+    micIndicators: [$("voiceToggleBtn")],
+  };
+  if (mode === "thread") session.micIndicators.push(document.querySelector("#voiceModeBar .voice-mode-dot"));
+  state.listening = session;
+  $("voiceToggleBtn").classList.add("active");
+  $("voiceToggleBtn").setAttribute("aria-label", mode === "draft" ? "Finish dictation" : "Stop listening");
+  setPrismUIState("listening");
+  if (mode === "draft") dictate("");
+  else if (mode === "conductor") showTranscript("user", "Listening for an ACE command…");
+
+  if (window.AceNative?.startListening) return startRecognition(session);
+
+  // Reuse the mic spectrum across browser recognition requests.
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (state.listening !== session) {
+      stream.getTracks().forEach((t) => t.stop());
+      return false;
+    }
+    session.micStream = stream;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AudioCtx({ sampleRate: 16000 });
+    session.audioCtx = ctx;
+    const src = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    src.connect(analyser);
+
+    const freqData = new Uint8Array(analyser.frequencyBinCount);
+    const pump = () => {
+      if (state.listening !== session || session.stopping) return;
+      analyser.getByteFrequencyData(freqData);
+      const bands = new Array(16).fill(0);
+      let rmsSum = 0;
+      for (let i = 0; i < 16; i++) {
+        const start = i * 4;
+        let acc = 0;
+        for (let j = 0; j < 4; j++) acc += freqData[start + j] || 0;
+        const val = (acc / (4 * 255)) ** 0.78;
+        bands[i] = val;
+        rmsSum += val * val;
+      }
+      const rms = Math.sqrt(rmsSum / 16);
+      prism.pushSpectrum(bands, rms);
+      setMicLevel(session, rms);
+      session.micRaf = requestAnimationFrame(pump);
+    };
+    pump();
+  } catch {} // Speech recognition may still work without a spectrum.
+  return startRecognition(session);
+}
+
+function startRecognition(session) {
+  if (state.listening !== session || session.stopping) return false;
+  const draft = session.mode === "draft";
+  if (draft && document.hidden) {
+    stopVoiceListening();
+    return false;
+  }
+  try {
+    if (window.AceNative?.startListening) {
+      session.nativeId = ++nextRecognitionId;
+      session.nativeError = 0;
+      if (window.AceNative.startListeningSession) window.AceNative.startListeningSession(session.nativeId, draft);
+      else window.AceNative.startListening(); // Older companion apps
+      return true;
+    }
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      voiceResult(session, "", true, 5);
+      notice("Speech recognition is unavailable here. Use the ACE app or type a message.");
+      return false;
+    }
+    const rec = new SpeechRec();
+    session.recognition = rec;
+    rec.lang = "en-US";
+    rec.interimResults = true;
+    rec.continuous = draft;
+    let committed = 0;
+    rec.onresult = (event) => {
+      if (state.listening !== session || session.recognition !== rec) return;
+      // Web Speech repeats earlier final results and revises interim ones in place.
+      const parts = [];
+      for (let i = committed; i < event.results.length; i++) {
+        const result = event.results[i];
+        const text = result[0].transcript.trim();
+        if (draft && result.isFinal) {
+          commitPhrase(session, text);
+          committed = i + 1;
+        } else if (text) parts.push(text);
+      }
+      const final = !draft && event.results[event.results.length - 1]?.isFinal;
+      if (parts.length || final) voiceResult(session, parts.join(" "), final);
+    };
+    rec.onerror = (ev) => {
+      if (session.recognition !== rec) return;
+      if (draft && ev.error === "no-speech") return; // onend renews the recognizer
+      const denied = ev.error === "not-allowed" || ev.error === "service-not-allowed";
+      voiceResult(session, "", true, denied ? 9 : 5);
+    };
+    rec.onend = () => {
+      if (session.recognition !== rec) return;
+      session.recognition = null;
+      voiceResult(session, session.partial, true);
+    };
+    rec.start();
+    return true;
+  } catch {
+    voiceResult(session, "", true, 5);
+    return false;
+  }
+}
+
+function setMicLevel(session, rms) {
+  // Leave a quiet floor for room noise and use the full halo for loud speech.
+  const level = Math.round(Math.max(0, Math.min(1, (rms - 0.15) / 0.75)) * 100) / 100;
+  // Some native recognizers stop reporting levels without sending a final zero.
+  clearTimeout(session.micIdleTimer);
+  if (session.nativeId && level) {
+    session.micIdleTimer = setTimeout(() => setMicLevel(session, 0), 250);
+  }
+  if (level === session.micLevel) return;
+  session.micLevel = level;
+  for (const indicator of session.micIndicators) {
+    if (level) indicator.style.setProperty("--mic-level", level);
+    else indicator.style.removeProperty("--mic-level");
+  }
+}
+
+function stopMicMeter(session) {
+  setMicLevel(session, 0);
+  cancelAnimationFrame(session.micRaf);
+  session.micStream?.getTracks().forEach((track) => track.stop());
+  session.micStream = null;
+  session.audioCtx?.close().catch(() => {});
+  session.audioCtx = null;
+}
+
+function stopVoiceListening(finalized = false) {
+  const session = state.listening;
+  if (!session) return;
+  state.listening = null;
+  clearTimeout(session.retry);
+  clearTimeout(session.finishTimer);
+  stopMicMeter(session);
+  try {
+    if (session.nativeId) {
+      if (window.AceNative.cancelListening) window.AceNative.cancelListening();
+      else window.AceNative.stopListening();
+    }
+    session.recognition?.abort();
+  } catch {}
+  $("voiceToggleBtn").classList.remove("active");
+  $("voiceToggleBtn").setAttribute("aria-label", "Dictate message");
+  if (session.mode === "draft") {
+    dictate(session.partial, { commit: true, finished: true, focus: session.stopping && !session.sendReady });
+    session.sendReady?.(finalized && !document.hidden);
+  }
+  if (!speakingSourceId) setPrismUIState(idlePrismState());
+}
+
+function stopBackgroundDictation() {
+  if (state.listening?.mode === "draft") stopVoiceListening();
+}
+$("draft").addEventListener("input", () => {
+  // A manual edit takes precedence over any outstanding speech correction.
+  // Updating the textarea through setRangeText does not fire an input event.
+  const session = state.listening;
+  if (session?.mode !== "draft" || !session.partial) return;
+  session.partial = "";
+  stopVoiceListening();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopBackgroundDictation();
+});
+window.addEventListener("pagehide", stopBackgroundDictation);
+
+async function sendVoiceCommand(transcript) {
+  if (!transcript) return;
+  showTranscript("user", transcript);
+  setPrismUIState("thinking");
+
+  try {
+    const res = await request("/api/voice/command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ transcript }),
+    });
+    const data = await res.json();
+    showTranscript("ace", data.spoken_reply);
+    await speakText(data.spoken_reply, {
+      sourceId: "conductor",
+      wavBase64: data.audio_wav_base64 || null,
+      allowDaemonTts: false,
+    });
+    refreshAll();
+  } catch (err) {
+    setPrismUIState("error");
+    showTranscript("ace", `Daemon error: ${err.message}`);
+  }
+}
+
+setVoiceBridge({
+  speakText,
+  beginSpeechStream,
+  stopSpeaking,
+  pauseSpeaking,
+  resumeSpeaking,
+  togglePauseSpeaking,
+  getSpeakingId: () => speakingSourceId,
+  isSpeechPaused: () => speechPaused,
+  onSpeechChange: (cb) => {
+    speechListeners.add(cb);
+    return () => speechListeners.delete(cb);
+  },
+  startThreadListen: () => startVoiceListening("thread"),
+  finishDraft: () => new Promise((resolve) => {
+    const session = state.listening;
+    if (session?.mode !== "draft" || session.sendReady) return resolve(false);
+    session.sendReady = resolve;
+    toggleVoiceListening("draft");
+  }),
+  stopListening: stopVoiceListening,
+  isListening: () => Boolean(state.listening),
+  canListen: () =>
+    Boolean(window.AceNative?.startListening || window.SpeechRecognition || window.webkitSpeechRecognition),
+});
+
+initLoopConfigs(refreshAll);
+async function controlLoop(id, action) {
+  try {
+    await api(`loops/${id}/${action}`, undefined, "POST");
+    await refreshAll();
+  } catch (e) {
+    notice(e.message);
+  }
+}
+setLoopBridge({
+  setLoopProviders,
+  getLoop: (id) => state.loops.find((l) => l.id === id) || null,
+  upsertLoop: (lp) => {
+    if (!lp?.id) return;
+    upsertById(state.loops, lp);
+    renderLoops();
+    syncContextLoops(state.loops);
+  },
+  controlLoop,
+  openLoopsPanel: () => openPanel("loops"),
+});
+
+$("prismStage").addEventListener("pointerdown", (e) => {
+  const rect = e.currentTarget.getBoundingClientRect();
+  const normX = rect.width ? (e.clientX - rect.left) / rect.width : 0.5;
+  prism.triggerTap?.(normX);
+});
+$("prismStage").onclick = () => {
+  if (handleVoicePrismTap()) return;
+  toggleVoiceListening("conductor");
+};
+$("voiceToggleBtn").onclick = () => {
+  if (handleVoiceMicTap()) return;
+  toggleVoiceListening("draft");
+};
+$("closeTranscript").onclick = hideTranscript;
+
+document.querySelectorAll(".chip[data-say]").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    prism.triggerTap?.(0.5);
+    sendVoiceCommand(chip.dataset.say);
+  });
+});
+
+// --- Data Fetching & Rendering ---
+async function refreshAll() {
+  const [loops, memory, voiceCfg, uploadStats] = await Promise.all([
+    request("/api/loops")
+      .then((r) => r.json())
+      .catch(() => []),
+    request("/api/memory")
+      .then((r) => r.json())
+      .catch(() => []),
+    request("/api/voice/config")
+      .then((r) => r.json())
+      .catch(() => null),
+    request("/api/uploads/stats")
+      .then((r) => r.json())
+      .catch(() => null),
+  ]);
+  state.loops = loops;
+  state.memory = memory;
+  if (voiceCfg) {
+    state.voiceConfig = voiceCfg;
+    syncVoiceForm();
+  }
+  if (uploadStats) renderUploadStats(uploadStats);
+  renderLoops();
+  syncContextLoops(state.loops);
+  renderMemory();
+  refreshTerminals();
+  updateLoopIndicators(loops.filter((l) => l.status === "running").length);
+}
+
+const STAGES = ["plan", "execute", "verify", "adversarial_review", "context_handoff", "distill_memory"];
+let memoryInitialized = false;
+
+function renderLoops() {
+  const live = (lp) => ["running", "paused", "waiting_approval"].includes(lp.status);
+  const active = state.loops.filter(live);
+  const past = state.loops.filter((lp) => !live(lp));
+  $("loopActive").hidden = !active.length;
+  $("loopHistory").hidden = !past.length;
+  $("loopHistoryCount").textContent = String(past.length);
+  $("loopsList").innerHTML = active.map(runCard).join("");
+  $("loopPast").innerHTML = past.map(runCard).join("");
+}
+
+function runCard(lp) {
+  const idx = Math.max(0, STAGES.indexOf(lp.stage));
+  const bars = STAGES.map(
+    (s, i) =>
+      `<div class="stage-seg ${i < idx ? "done" : i === idx ? "active" : ""}" title="${s}"></div>`,
+  ).join("");
+  return `
+  <div class="glass-card">
+    <div class="card-head">
+      <div>
+        <h3 class="card-title">${escapeHtml(lp.config.name)} ${lp.config.infinite ? "∞" : ""}</h3>
+        <div class="card-sub line-clamp-2">${escapeHtml(lp.config.goal)}</div>
+      </div>
+      <span class="badge ${lp.status}">${lp.status.replace("_", " ")}</span>
+    </div>
+    <div class="stage-bar">${bars}</div>
+    <div class="card-sub">
+      Iter <strong>#${lp.iteration}</strong> · Stage <strong>${lp.stage.replace("_", " ")}</strong> ·
+      Method <strong>${lp.config.methodology.replace(/_/g, " ")}</strong> ·
+      Provider <strong>${escapeHtml(display(lp.config))}</strong>
+    </div>
+    ${lp.last_summary ? `<div class="card-sub" style="margin-top:6px;color:var(--ink-primary)">${escapeHtml(lp.last_summary)}</div>` : ""}
+    <div class="btn-row" data-run="${lp.id}">
+      ${lp.status === "running" ? '<button type="button" class="btn" data-action="pause">Pause</button>' : ""}
+      ${["paused", "waiting_approval", "tripped_breaker"].includes(lp.status)
+        ? '<button type="button" class="btn primary" data-action="resume">Resume</button>' : ""}
+      ${["running", "paused", "waiting_approval"].includes(lp.status)
+        ? '<button type="button" class="btn danger" data-action="stop">Stop</button>' : ""}
+      <button type="button" class="btn" data-action="copy">Save as configuration</button>
+    </div>
+  </div>`;
+}
+
+$("view-loops").addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-action]");
+  if (!btn) return;
+  const lp = state.loops.find((l) => l.id === btn.closest("[data-run]")?.dataset.run);
+  if (!lp) return;
+  if (btn.dataset.action === "copy") copyLoopRun(lp.config);
+  else controlLoop(lp.id, btn.dataset.action);
+});
+
+function renderMemory() {
+  const host = $("memoryList");
+  if (!memoryInitialized) {
+    memoryInitialized = true;
+    $("memoryDisclosure").open = state.memory.length === 0;
+  }
+  if (!state.memory.length) {
+    host.innerHTML = `<div class="glass-card empty-card"><p class="card-sub">Compounding repo memory is empty. Loops automatically distill verified patterns and pitfalls here, or say <strong>"Remember that ..."</strong>.</p></div>`;
+    return;
+  }
+  host.innerHTML = state.memory
+    .map(
+      (m) => `
+    <div class="glass-card mem-card" data-cat="${escapeHtml(m.category)}">
+      <div class="mem-kicker">${escapeHtml(m.category.replace(/_/g, " "))}</div>
+      <h3 class="card-title">${escapeHtml(m.title)}</h3>
+      <div class="card-sub" style="color:var(--ink-secondary);margin-top:6px">${escapeHtml(m.lesson)}</div>
+    </div>
+  `,
+    )
+    .join("");
+}
+
+$("memoryForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const title = $("memTitle").value.trim();
+  const lesson = $("memLesson").value.trim();
+  if (!title || !lesson) return;
+  await request("/api/memory", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      workspace_path: null,
+      category: $("memCategory").value,
+      title,
+      lesson,
+    }),
+  });
+  $("memTitle").value = "";
+  $("memLesson").value = "";
+  $("memoryDisclosure").open = false;
+  refreshAll();
+});
+
+function renderHardware() {
+  const hw = state.hardware;
+  if (!hw) return;
+  if ($("hardwareMeta")) $("hardwareMeta").textContent = hw.selected_backend.toUpperCase();
+  const gpus = hw.gpus.length
+    ? hw.gpus
+        .map(
+          (g) =>
+            `${escapeHtml(g.name)} [${g.backend.toUpperCase()}${g.vram_mb ? ` · ${g.vram_mb} MB` : ""}]`,
+        )
+        .join("<br>")
+    : "CPU SIMD only";
+  $("hardwareDetails").innerHTML = `
+    <dl class="kv-list">
+      <dt>Platform</dt><dd>${escapeHtml(hw.os)} / ${escapeHtml(hw.arch)} (${hw.cpu_cores} cores)</dd>
+      <dt>Backends</dt><dd>${hw.available_backends.map((b) => `<span class="badge ${b === hw.selected_backend ? "ok" : ""}" style="margin-right:4px">${b.toUpperCase()}</span>`).join("")}</dd>
+      <dt>Memory Tier</dt><dd><strong>${hw.memory_tier.toUpperCase()}</strong> (${hw.available_ram_mb} / ${hw.total_ram_mb} MB RAM)</dd>
+      <dt>GPUs</dt><dd>${gpus}</dd>
+      <dt>TTS Stack</dt><dd>${escapeHtml(hw.recommended_tts)}</dd>
+      <dt>STT Stack</dt><dd>${escapeHtml(hw.recommended_stt)}</dd>
+      <dt>Idle Evict</dt><dd>${hw.idle_evict_secs}s automatic RAM/VRAM release</dd>
+    </dl>
+  `;
+  syncVoiceForm();
+}
+
+function fmtBytes(n) {
+  const v = Number(n) || 0;
+  if (v < 1024) return `${v} B`;
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+  return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function renderUploadStats(stats, statusLine = "") {
+  if (!stats) return;
+  const count = Number(stats.remaining_files) || 0;
+  const parts = Number(stats.remaining_parts) || 0;
+  const bytes = Number(stats.remaining_bytes) || 0;
+  if ($("uploadsMeta")) {
+    $("uploadsMeta").textContent = `${count} file${count === 1 ? "" : "s"} · ${fmtBytes(bytes)}`;
+  }
+  if ($("uploadsSummary")) {
+    const days = Number(stats.max_age_days) || 7;
+    const cap = Number(stats.max_total_mb) || 500;
+    const base = `Stored in ACE_HOME/uploads (${count} file${count === 1 ? "" : "s"}${parts ? `, ${parts} in-progress` : ""}, ${fmtBytes(bytes)}). Auto-prunes partials after 1h, files older than ${days}d, and caps storage at ${cap} MB.`;
+    $("uploadsSummary").textContent = statusLine ? `${statusLine} ${base}` : base;
+  }
+}
+
+async function runUploadCleanup(all) {
+  const btn = $(all ? "clearAllUploadsBtn" : "cleanExpiredUploadsBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await request("/api/uploads/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ all }),
+    });
+    const stats = await res.json();
+    const removed = (stats.removed_files || 0) + (stats.removed_parts || 0);
+    const msg = removed
+      ? `Removed ${removed} item${removed === 1 ? "" : "s"} (${fmtBytes(stats.freed_bytes)} freed).`
+      : "No expired uploads found.";
+    renderUploadStats(stats, msg);
+    notice(msg);
+  } catch (e) {
+    notice(e.message || "Upload cleanup failed");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+$("cleanExpiredUploadsBtn")?.addEventListener("click", () => runUploadCleanup(false));
+$("clearAllUploadsBtn")?.addEventListener("click", () => runUploadCleanup(true));
+$("uiScaleSlider")?.addEventListener("input", (e) => {
+  applyUiScale(e.target.value, true);
+});
+document.querySelectorAll("#uiScalePresets .assumed-preset").forEach((btn) => {
+  btn.addEventListener("click", () => applyUiScale(btn.dataset.scale, true));
+});
+$("uiScaleResetBtn")?.addEventListener("click", () => {
+  localStorage.removeItem("ace.uiScale");
+  applyUiScale(DEFAULT_UI_SCALE_PCT, false);
+  notice(`Interface scale reset to ${DEFAULT_UI_SCALE_PCT}%.`);
+});
+applyUiScale(readUiScalePct(), false);
+$("uploadsDisclosure")?.addEventListener("toggle", () => {
+  if ($("uploadsDisclosure").open) {
+    request("/api/uploads/stats")
+      .then((r) => r.json())
+      .then((stats) => renderUploadStats(stats))
+      .catch(() => {});
+  }
+});
+
+function currentSpeechRate() {
+  const raw = Number(state.voiceConfig?.tts_speed);
+  return Number.isFinite(raw) && raw >= 0.5 && raw <= 2.0 ? raw : 1.04;
+}
+
+function formatSpeed(rate) {
+  const r = Math.round(rate * 100) / 100;
+  return (Math.abs(r - 1.04) < 0.02 ? "1.0" : r.toFixed(r % 1 === 0 ? 1 : 2).replace(/0$/, "")) + "×";
+}
+
+const defaultSpeaker = "bf_emma";
+const speakerName = (id) => id === defaultSpeaker ? "Emma" : id;
+
+function syncVoiceForm() {
+  if (!state.voiceConfig) return;
+  const endpointEl = $("ttsEndpointInput");
+  const voiceEl = $("ttsVoiceInput");
+  const speedEl = $("ttsSpeedInput");
+  const rate = currentSpeechRate();
+  const voice = state.voiceConfig.tts_voice || defaultSpeaker;
+  const name = state.voiceConfig.tts_endpoint ? speakerName(voice) : "On-device";
+  if (endpointEl && document.activeElement !== endpointEl) {
+    endpointEl.value = state.voiceConfig.tts_endpoint || "";
+  }
+  if (voiceEl && document.activeElement !== voiceEl) {
+    voiceEl.value = voice;
+  }
+  if (speedEl && document.activeElement !== speedEl) {
+    const opts = Array.from(speedEl.options).map((o) => Number(o.value));
+    const nearest = opts.reduce((a, b) => (Math.abs(b - rate) < Math.abs(a - rate) ? b : a), 1.04);
+    speedEl.value = String(nearest);
+  }
+  if ($("voiceMeta")) {
+    $("voiceMeta").textContent = `${name} · ${formatSpeed(rate)}`;
+  }
+  if ($("voiceModeTuneLabel")) {
+    const shortVoice = name.length > 10 ? name.slice(0, 9) + "…" : name;
+    $("voiceModeTuneLabel").textContent = `${shortVoice} · ${formatSpeed(rate)}`;
+  }
+  if ($("voiceQuickSpeaker")) {
+    const sel = $("voiceQuickSpeaker");
+    sel.disabled = !state.voiceConfig.tts_endpoint;
+    if (sel.disabled) {
+      sel.replaceChildren(new Option("On-device", ""));
+    } else if (!Array.from(sel.options).some((o) => o.value === voice)) {
+      sel.add(new Option(speakerName(voice), voice));
+    }
+    sel.value = sel.disabled ? "" : voice;
+  }
+  document.querySelectorAll("#voiceQuickSpeeds .vq-speed").forEach((b) => {
+    const v = Number(b.dataset.speed);
+    const active = Math.abs(v - rate) < 0.05 || (v === 1 && Math.abs(rate - 1.04) < 0.05);
+    b.classList.toggle("is-selected", active);
+    b.setAttribute("aria-pressed", String(active));
+  });
+  if (window.AceNative?.setSpeechRate) {
+    try {
+      window.AceNative.setSpeechRate(rate);
+    } catch {}
+  }
+}
+
+async function loadQuickVoices() {
+  const sel = $("voiceQuickSpeaker");
+  if (!sel || sel.disabled) return;
+  try {
+    const data = await request("/api/voice/voices").then((r) => r.json());
+    const voices = Array.isArray(data.voices) ? data.voices : [];
+    const active = data.active || state.voiceConfig?.tts_voice || defaultSpeaker;
+    const list = voices.length ? voices : [active];
+    if (!list.includes(active)) list.unshift(active);
+    sel.replaceChildren(...list.map((v) => new Option(speakerName(v), v)));
+    sel.value = active;
+  } catch {}
+}
+
+function closeVoiceQuickPopover() {
+  const pop = $("voiceQuickPopover");
+  const btn = $("voiceModeTune");
+  if (!pop || !btn) return;
+  pop.hidden = true;
+  btn.setAttribute("aria-expanded", "false");
+}
+
+async function saveVoiceConfig(patch) {
+  const base = state.voiceConfig || {
+    stt_engine: "",
+    tts_engine: "kokoro",
+    tts_voice: defaultSpeaker,
+    tts_endpoint: null,
+    tts_speed: 1.04,
+    backend: "cpu",
+    vad_sensitivity: 0.72,
+    barge_in_enabled: true,
+    idle_evict_secs: 180,
+    hands_free_mode: true,
+  };
+  const next = { ...base, ...patch };
+  const updated = await request("/api/voice/config", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(next),
+  }).then((r) => r.json());
+  state.voiceConfig = updated;
+  if ($("ttsEndpointInput")) $("ttsEndpointInput").value = updated.tts_endpoint || "";
+  if ($("ttsVoiceInput")) $("ttsVoiceInput").value = updated.tts_voice || defaultSpeaker;
+  syncVoiceForm();
+  return updated;
+}
+
+$("voiceModeTune")?.addEventListener("click", async (e) => {
+  e.stopPropagation();
+  const pop = $("voiceQuickPopover");
+  const btn = $("voiceModeTune");
+  if (!pop || !btn) return;
+  const openNext = pop.hidden;
+  pop.hidden = !openNext;
+  btn.setAttribute("aria-expanded", String(openNext));
+  if (openNext) await loadQuickVoices();
+});
+
+document.addEventListener("click", (e) => {
+  const pop = $("voiceQuickPopover");
+  if (pop && !pop.hidden && !e.target.closest(".voice-tune-wrap")) closeVoiceQuickPopover();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeVoiceQuickPopover();
+});
+
+$("voiceQuickSpeaker")?.addEventListener("change", async (e) => {
+  const voice = e.target.value;
+  if (!voice) return;
+  await saveVoiceConfig({ tts_voice: voice });
+});
+
+document.querySelectorAll("#voiceQuickSpeeds .vq-speed").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const speed = Number(btn.dataset.speed);
+    if (!Number.isFinite(speed)) return;
+    await saveVoiceConfig({ tts_speed: speed });
+  });
+});
+
+async function loadPairAndHardware() {
+  devices();
+  const [hw] = await Promise.all([
+    request("/api/hardware")
+      .then((r) => r.json())
+      .catch(() => null),
+  ]);
+  if (hw) {
+    state.hardware = hw;
+    renderHardware();
+  }
+}
+
+$("voiceConfigForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  await saveVoiceConfig({
+    tts_endpoint: $("ttsEndpointInput").value.trim() || null,
+    tts_voice: $("ttsVoiceInput").value.trim(),
+    tts_speed: Number($("ttsSpeedInput")?.value) || 1.04,
+  });
+  showTranscript("ace", "Saved voice synthesis endpoint, speaker, and speed.");
+});
+
+$("detectTtsBtn")?.addEventListener("click", async () => {
+  const btn = $("detectTtsBtn");
+  const list = $("detectedTtsList");
+  btn.disabled = true;
+  btn.textContent = "Scanning…";
+  try {
+    const data = await request("/api/voice/discover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ apply: false }),
+    }).then((r) => r.json());
+    if (data.config) {
+      state.voiceConfig = data.config;
+      syncVoiceForm();
+    }
+    const items = Array.isArray(data.detected) ? data.detected : [];
+    list.hidden = false;
+    list.replaceChildren();
+    if (!items.length) {
+      const empty = document.createElement("p");
+      empty.className = "card-sub";
+      empty.textContent =
+        "No local speech server detected. ACE can use device speech or a local Kokoro server on port 8880 for Emma.";
+      list.append(empty);
+      return;
+    }
+    for (const item of items) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "detected-tts-chip";
+      const active = state.voiceConfig?.tts_endpoint === item.endpoint;
+      if (active) chip.classList.add("is-active");
+      const title = document.createElement("strong");
+      title.textContent = item.label;
+      const meta = document.createElement("small");
+      meta.textContent = `${item.endpoint} · ${speakerName(item.default_voice)}`;
+      chip.append(title, meta);
+      chip.onclick = async () => {
+        await saveVoiceConfig({
+          tts_endpoint: item.endpoint,
+          tts_engine: item.model,
+          tts_voice: item.default_voice,
+        });
+        list.querySelectorAll(".detected-tts-chip").forEach((c) => c.classList.toggle("is-active", c === chip));
+        showTranscript("ace", `Connected ${item.label} (${speakerName(item.default_voice)}).`);
+      };
+      list.append(chip);
+    }
+  } catch (err) {
+    notice(`TTS discovery failed: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Auto-detect local TTS";
+  }
+});
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+if (!internet && "serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
+
+// Ignore results from a prior request, particularly when switching into auto-send.
+function nativeSession(id) {
+  const session = state.listening;
+  if (!session?.nativeId) return null;
+  return id === session.nativeId || (id == null && !window.AceNative.startListeningSession) ? session : null;
+}
+
+window.__aceNativePartial = (text, id) => {
+  const session = nativeSession(id);
+  if (session && text) voiceResult(session, text, false);
+};
+
+window.__aceNativeSegment = (text, id) => {
+  const session = nativeSession(id);
+  if (session?.mode === "draft") commitPhrase(session, text);
+};
+
+window.__aceNativeError = (code) => {
+  const session = nativeSession();
+  if (session) session.nativeError = Number(code) || 0;
+};
+
+window.__aceNativeResult = (text, id, errorCode) => {
+  const session = nativeSession(id);
+  if (!session) return;
+  session.nativeId = null;
+  setMicLevel(session, 0);
+  // Older apps also return a bare empty result when permission is denied.
+  const error = errorCode ?? (session.nativeError || (text ? 0 : 5));
+  voiceResult(session, text || "", true, error);
+};
+
+window.__aceNativeRms = (value, id, normalized = false) => {
+  const session = state.listening;
+  // Older companion apps send untagged levels. Ignore late samples after Stop
+  // and tagged samples from a previous phrase or listening mode.
+  if (!session?.nativeId || session.stopping || (id != null && id !== session.nativeId) || !Number.isFinite(value)) return;
+  const norm = Math.max(0, Math.min(1, normalized ? value : (value + 2) / 12));
+  setMicLevel(session, norm);
+  const bands = Array.from({ length: 16 }, (_, i) => {
+    const center = 1 - Math.abs(i - 7.5) / 8.5;
+    return Math.min(1, norm * (0.55 + center * 0.65));
+  });
+  prism.pushSpectrum(bands, norm);
+};
+
+window.__aceNativeSpeechDone = () => {
+  if (activeSpeechResolve) {
+    const done = activeSpeechResolve;
+    activeSpeechResolve = null;
+    done({ interrupted: false });
+    return;
+  }
+  prism.triggerSpeakingBurst(false);
+  if (!state.listening) setPrismUIState(idlePrismState());
+};
+
+if (internet)
+  connectInternet(
+    handleServerEvent,
+    () => {
+      refreshAll();
+      loadLoopConfigs();
+      connected();
+    },
+    disconnected,
+  );
+else if (await authorize()) {
+  onReturn(resumeWS);
+  $("connection").onclick = connectWS;
+  $("retryPeer").onclick = resumeWS;
+  connectWS();
+}

@@ -1,0 +1,19 @@
+[package]
+name = "ace-agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ace-core.workspace = true
+ace-protocol.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+dirs.workspace = true
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

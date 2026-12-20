@@ -1,0 +1,30 @@
+{
+  "codex-work": {
+    "provider": "codex",
+    "label": "Codex Work",
+    "command": [
+      "codex"
+    ],
+    "env": {
+      "CODEX_HOME": "/absolute/path/to/work-codex-home"
+    }
+  },
+  "hermes-work": {
+    "provider": "hermes",
+    "label": "Hermes Work",
+    "command": [
+      "hermes",
+      "-p",
+      "work"
+    ]
+  },
+  "local-llama": {
+    "provider": "custom",
+    "label": "Local Llama",
+    "command": [
+      "ollama",
+      "run",
+      "llama3.2"
+    ]
+  }
+}

@@ -1,0 +1,40 @@
+[package]
+name = "ace-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ace-agents.workspace = true
+ace-core.workspace = true
+ace-loops.workspace = true
+ace-protocol.workspace = true
+ace-voice.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+chrono-tz = "0.10"
+croner = "5.1"
+iana-time-zone = "0.1"
+futures-util.workspace = true
+mime_guess.workspace = true
+parking_lot.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
+tokio.workspace = true
+tower = { version = "0.5", features = ["util"] }
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+portmapper = { version = "0.20.3", default-features = false }
+netwatch = "0.20.3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+sha2.workspace = true
+hex.workspace = true
+url = "2"
+tokio-util = { version = "0.7", features = ["codec"] }

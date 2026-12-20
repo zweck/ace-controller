@@ -1,0 +1,521 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Connect to ACE</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        -webkit-tap-highlight-color: transparent;
+      }
+      body {
+        margin: 0;
+        min-height: 100dvh;
+        padding: max(20px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right))
+          max(20px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
+        display: flex;
+        background: #000;
+        font:
+          15px/1.5 system-ui,
+          sans-serif;
+        color: #f2f2f8;
+      }
+      @keyframes card-in {
+        from {
+          opacity: 0;
+          transform: translate3d(0, 14px, 0) scale(0.985);
+        }
+        to {
+          opacity: 1;
+          transform: translate3d(0, 0, 0) scale(1);
+        }
+      }
+      @keyframes art-breathe {
+        0%,
+        100% {
+          transform: scale(1);
+          opacity: 0.94;
+        }
+        50% {
+          transform: scale(1.032);
+          opacity: 1;
+        }
+      }
+      @keyframes err-shake {
+        0% {
+          opacity: 0;
+          transform: translate3d(-4px, 0, 0);
+        }
+        30% {
+          opacity: 1;
+          transform: translate3d(3px, 0, 0);
+        }
+        60% {
+          transform: translate3d(-2px, 0, 0);
+        }
+        100% {
+          opacity: 1;
+          transform: translate3d(0, 0, 0);
+        }
+      }
+      main {
+        width: min(100%, 392px);
+        margin: auto;
+        position: relative;
+        text-align: center;
+        padding: 0 22px 24px;
+        border-radius: 30px;
+        background: linear-gradient(165deg, #30313b99, #1d1f27);
+        box-shadow:
+          0 28px 56px #0005,
+          inset 0 1px 0 #ffffff16;
+        border: 1px solid #ffffff16;
+        isolation: isolate;
+        overflow: hidden;
+        animation: card-in 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      }
+      main::after {
+        content: "";
+        position: absolute;
+        top: 0;
+        left: 24px;
+        right: 24px;
+        height: 1px;
+        pointer-events: none;
+        background: linear-gradient(
+          90deg,
+          transparent 0%,
+          rgba(255, 146, 51, 0.55) 22%,
+          rgba(255, 246, 138, 0.72) 50%,
+          rgba(84, 242, 245, 0.6) 78%,
+          transparent 100%
+        );
+        opacity: 0.85;
+        z-index: 2;
+      }
+      .art {
+        position: relative;
+        margin: 12px auto -8px;
+        width: min(194px, 48vw);
+        aspect-ratio: 1;
+        background: url(file:///android_res/drawable/prism.jpg) center/cover no-repeat;
+        mask-image: radial-gradient(ellipse, black 52%, transparent 72%);
+        animation: art-breathe 6s ease-in-out infinite;
+      }
+      h1 {
+        font-size: 19px;
+        letter-spacing: 0.34em;
+        margin: 0 0 8px;
+        padding-left: 0.34em;
+        font-weight: 650;
+      }
+      p {
+        color: #b2b5c3;
+        margin: 0 auto;
+        font-size: 14px;
+        text-wrap: balance;
+      }
+      form {
+        margin-top: 26px;
+        text-align: left;
+      }
+      label {
+        display: block;
+        font-size: 12px;
+        font-weight: 600;
+        color: #c8cedd;
+        margin-bottom: 8px;
+      }
+      input,
+      button {
+        width: 100%;
+        min-height: 50px;
+        border-radius: 15px;
+        font: inherit;
+        color: inherit;
+      }
+      input {
+        font-size: 16px;
+        border: 1px solid #ffffff24;
+        background: #101217a6;
+        padding: 0 14px;
+        outline: none;
+        transition:
+          border-color 180ms ease,
+          box-shadow 180ms ease,
+          background-color 180ms ease;
+      }
+      input:focus {
+        border-color: #8ee0e1;
+        background: #12151ce0;
+        box-shadow: 0 0 0 3px #8ee0e124;
+      }
+      button {
+        margin-top: 12px;
+        font-weight: 650;
+        border: 1px solid #9eeaea55;
+        background: linear-gradient(105deg, #77e1e3, #c2f6eb);
+        color: #122329;
+        cursor: pointer;
+        transition:
+          transform 120ms cubic-bezier(0.22, 1, 0.36, 1),
+          opacity 160ms ease;
+      }
+      button:active {
+        transform: scale(0.975);
+      }
+      button:disabled {
+        opacity: 0.5;
+        transform: none;
+      }
+      #status {
+        font-size: 13px;
+        text-align: left;
+        margin-top: 16px;
+      }
+      #savedHosts {
+        margin-top: 20px;
+        text-align: left;
+      }
+      #savedHosts h2 {
+        font-size: 14px;
+        margin: 0;
+      }
+      .saved-row {
+        display: flex;
+        gap: 8px;
+        margin-top: 10px;
+      }
+      .saved-row button {
+        margin: 0;
+        background: #ffffff09;
+        border-color: #ffffff20;
+        color: #f2f2f8;
+        min-width: 0;
+        text-align: left;
+        padding: 9px 12px;
+        overflow-wrap: anywhere;
+      }
+      .saved-row small {
+        display: block;
+        margin-top: 3px;
+        color: #b2b5c3;
+        font-weight: 400;
+      }
+      .saved-row button + button {
+        width: auto;
+        flex: none;
+        color: #b6ecec;
+        font-size: 13px;
+      }
+      #editSaved button {
+        font-size: 14px;
+        color: #f2f2f8;
+        background: #ffffff09;
+        border-color: #ffffff20;
+      }
+      #editSaved .remove { color: #ffad94; }
+      .error {
+        color: #ffad94;
+        animation: err-shake 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      }
+      details {
+        font-size: 13px;
+        text-align: left;
+        display: block;
+        color: #a4a8b6;
+        margin-top: 18px;
+        border-top: 1px solid #ffffff16;
+        padding-top: 16px;
+      }
+      summary {
+        cursor: pointer;
+        color: #b6ecec;
+        font-size: 14px;
+        font-weight: 550;
+        padding: 10px 0;
+      }
+      ol {
+        margin: 4px 0 0;
+        padding-left: 20px;
+      }
+      li + li {
+        margin-top: 8px;
+      }
+      b,
+      li::marker {
+        color: #e2e6f2;
+      }
+      @media (max-height: 580px) {
+        body {
+          padding-top: max(12px, env(safe-area-inset-top));
+          padding-bottom: max(12px, env(safe-area-inset-bottom));
+        }
+        main {
+          padding: 0 18px 16px;
+          border-radius: 24px;
+        }
+        .art {
+          width: 104px;
+          margin: 6px auto -4px;
+        }
+        h1 {
+          font-size: 17px;
+          margin-bottom: 4px;
+        }
+        form {
+          margin-top: 14px;
+        }
+        label {
+          margin-bottom: 6px;
+        }
+        input,
+        button {
+          min-height: 44px;
+          border-radius: 13px;
+        }
+        button {
+          margin-top: 9px;
+        }
+        #status {
+          margin-top: 10px;
+        }
+        details {
+          margin-top: 12px;
+          padding-top: 10px;
+        }
+        summary {
+          padding: 6px 0;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        main,
+        .art,
+        .error {
+          animation: none !important;
+        }
+        input,
+        button {
+          transition: none !important;
+        }
+        button:active {
+          transform: none !important;
+        }
+      }
+      :root { color-scheme: dark; }
+      @media (prefers-color-scheme: light) {
+        :root { color-scheme: light; }
+        body { background: #f4f7fa; color: #152239; }
+        main { background: white; border-color: #2037541c; box-shadow: 0 12px 38px #1a324816; }
+        p, details, .saved-row small { color: #506078; }
+        label, b, li::marker { color: #35445c; }
+        input, .saved-row button, #editSaved button {
+          background: #f4f7fa; color: #152239; border-color: #20375430;
+        }
+        input:focus { background: white; border-color: #007881; }
+        details { border-color: #2037541c; }
+        summary, .saved-row button + button { color: #00646c; }
+        #editSaved .remove, .error { color: #b02139; }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="art" aria-hidden="true"></div>
+      <h1>ACE</h1>
+      <p>Connect to your agent workspace.</p>
+      <form id="pairForm">
+        <label for="hostUrl">Direct link or private host address</label>
+        <input
+          id="hostUrl"
+          type="text"
+          inputmode="url"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          placeholder="Paste an ACE pairing link"
+          required
+        />
+        <button>Connect →</button>
+      </form>
+      <p role="status" id="status"></p>
+      <section id="savedHosts" hidden>
+        <h2>Saved hosts</h2>
+        <div id="computers"></div>
+        <form id="editSaved" hidden>
+          <label for="savedName">Host name</label>
+          <input id="savedName" maxlength="64" autocomplete="off" />
+          <div class="saved-row">
+            <button>Save</button>
+            <button type="button" id="cancelEdit">Cancel</button>
+          </div>
+          <button type="button" id="removeSaved" class="remove">Remove shortcut</button>
+        </form>
+      </section>
+      <details id="setup">
+        <summary>Set up a P2P connection</summary>
+        <ol>
+          <li>
+            On your computer, open ACE and choose <b>Set up phone</b>. The default address is
+            <b>127.0.0.1:7070</b>.
+          </li>
+          <li>
+            Follow <b>Address</b> and <b>Firewall</b>, then choose <b>Pair → Create internet link</b>.
+          </li>
+          <li>
+            Scan the QR code with your phone camera or paste the link above. Tap <b>Connect</b> within 15
+            minutes.
+          </li>
+          <li>
+            Turn off Wi-Fi and VPN to test on mobile data. Look for <b>P2P · TLS</b> and send a message.
+          </li>
+        </ol>
+      </details>
+    </main>
+    <script>
+      const input = document.querySelector("input"),
+        statusText = document.querySelector("#status"),
+        btn = document.querySelector("button");
+      const bridge = window.AceHosts || window.AceNative;
+      const suggested = bridge?.suggestedHost?.();
+      const saved = bridge?.getSavedHost() || "";
+      input.value = suggested || (location.hash === "#offline" && /^https?:/.test(saved) ? saved : "");
+      document.querySelector("#setup").open = !input.value && !saved;
+      // Only an unreachable, previously selected private host is eligible.
+      // A pasted link or a deep link always requires explicit confirmation.
+      let automatic = location.hash === "#offline" && !suggested && /^https?:\/\//i.test(saved);
+      let retry,
+        checking,
+        delay = 1500;
+      function resume() {
+        clearTimeout(retry);
+        if (automatic && !document.hidden && !checking) connect();
+      }
+      window.addEventListener("ace-resume", resume);
+      window.addEventListener("online", resume);
+      document.addEventListener("visibilitychange", resume);
+      function cancelRetry() {
+        automatic = false;
+        clearTimeout(retry);
+        checking?.abort();
+        checking = null;
+        btn.disabled = false;
+        btn.textContent = "Connect →";
+        statusText.className = "";
+        statusText.textContent = "";
+      }
+      input.addEventListener("input", cancelRetry);
+      function renderSaved() {
+        const directory = window.AceHosts;
+        if (!directory) return;
+        const rows = JSON.parse(directory.list());
+        const list = document.querySelector("#computers");
+        const editor = document.querySelector("#editSaved");
+        const name = document.querySelector("#savedName");
+        const remove = document.querySelector("#removeSaved");
+        document.querySelector("#savedHosts").hidden = !rows.length;
+        editor.hidden = true;
+        list.hidden = false;
+        list.replaceChildren();
+        for (const host of rows) {
+          const row = document.createElement("div");
+          row.className = "saved-row";
+          const open = document.createElement("button");
+          open.textContent = host.name || host.address;
+          const detail = document.createElement("small");
+          detail.textContent = [host.direct ? "Direct" : "Web", host.name && host.address].filter(Boolean).join(" · ");
+          open.append(detail);
+          open.onclick = () => {
+            cancelRetry();
+            directory.open(host.id);
+          };
+          const edit = document.createElement("button");
+          edit.textContent = "Edit";
+          edit.onclick = () => {
+            cancelRetry();
+            list.hidden = true;
+            editor.hidden = false;
+            name.placeholder = host.address;
+            name.value = host.name;
+            name.focus();
+            editor.onsubmit = (event) => {
+              event.preventDefault();
+              if (directory.rename(host.id, name.value.trim())) renderSaved();
+            };
+            document.querySelector("#cancelEdit").onclick = renderSaved;
+            remove.textContent = "Remove shortcut";
+            remove.onclick = () => {
+              remove.textContent = "Confirm removal";
+              remove.onclick = () => {
+                if (directory.remove(host.id)) {
+                  if (input.value === host.address) input.value = "";
+                  renderSaved();
+                }
+              };
+            };
+          };
+          row.append(open, edit);
+          list.append(row);
+        }
+      }
+      renderSaved();
+      function offline(msg) {
+        statusText.className = "error";
+        statusText.textContent = msg;
+        btn.disabled = false;
+        btn.textContent = "Retry connection";
+      }
+      document.querySelector("form").onsubmit = (e) => {
+        e.preventDefault();
+        connect();
+      };
+      async function connect() {
+        clearTimeout(retry);
+        if (checking) return;
+        let url;
+        try {
+          const raw = input.value.trim();
+          if (raw.startsWith("ace://direct?") && bridge) {
+            statusText.textContent = "Opening encrypted connection…";
+            bridge.connectHost(raw);
+            return;
+          }
+          if (/^(?!https?:)[a-z][\w+.-]*:\/\//i.test(raw) || /[\s\\]/.test(raw)) throw Error();
+          url = new URL(/^https?:\/\//i.test(raw) ? raw : "http://" + raw);
+          if (url.username || url.password || !url.hostname || url.search || url.pathname !== "/" ||
+              (url.hash && !/^#pair=[a-f0-9]{48}$/.test(url.hash))) throw Error();
+        } catch {
+          offline("Enter a host address or paste the full pairing link.");
+          return;
+        }
+        statusText.textContent = "Checking host…";
+        statusText.className = "";
+        btn.disabled = true;
+        const ctrl = (checking = new AbortController()),
+          timer = setTimeout(() => ctrl.abort(), 6000);
+        try {
+          const res = await fetch(url.origin + "/api/health", { signal: ctrl.signal, cache: "no-store" });
+          if (!res.ok || (await res.json()).status !== "ok") throw Error();
+          if (ctrl !== checking) return;
+          automatic = false;
+          const target = url.origin + "/" + url.hash;
+          if (bridge) bridge.connectHost(target);
+          else location.replace(target);
+        } catch {
+          if (ctrl !== checking) return;
+          if (automatic) {
+            offline("Reconnecting automatically. You can also enter another host.");
+            if (!document.hidden) retry = setTimeout(resume, delay);
+            delay = Math.min(15000, delay * 2);
+          } else offline("Couldn’t reach this host. Check the private address or use an internet link.");
+        } finally {
+          if (checking === ctrl) checking = null;
+          clearTimeout(timer);
+        }
+      }
+      if (automatic) resume();
+      else if (location.hash === "#offline") offline("Host unavailable. Check the address and try again.");
+    </script>
+  </body>
+</html>

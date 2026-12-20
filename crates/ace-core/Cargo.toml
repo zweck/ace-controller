@@ -1,0 +1,20 @@
+[package]
+name = "ace-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ace-protocol.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+qrcode.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true

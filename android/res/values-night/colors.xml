@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ace_obsidian">#14151D</color>
+    <color name="ace_canvas_top">#000000</color>
+    <color name="ace_canvas_bottom">#000000</color>
+    <color name="ace_cyan">#54F0F2</color>
+</resources>
