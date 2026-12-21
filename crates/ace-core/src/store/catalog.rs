@@ -180,6 +180,10 @@ mod tests {
             loop_config: None,
             assumed_intent: None,
             pending_clarification: None,
+            pending_inputs: Vec::new(),
+            attention: None,
+            unread: false,
+            unread_marker: None,
             updated_at: chrono::Utc::now(),
         };
         db.create_chat(&c).unwrap();

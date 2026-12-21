@@ -218,6 +218,13 @@ public final class DirectActivity extends AceActivity {
         super.onDestroy();
     }
     private final class Link {
+        // Direct blocks all WebView network loads, including link navigation.
+        @JavascriptInterface public void openWebLink(String url) {
+            if (url != null) runOnUiThread(() -> {
+                if (!stopped) DirectActivity.this.openWebLink(Uri.parse(url));
+            });
+        }
+
         @JavascriptInterface public void connect() {
             if (!stopped && connecting.compareAndSet(false,true))
                 new Thread(DirectActivity.this::runSession, "ACE direct reader").start();

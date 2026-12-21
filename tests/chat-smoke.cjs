@@ -25,7 +25,7 @@ if(!fs.existsSync("marker.txt"))throw Error("Wrong directory");
 if(argv[0]==="app-server"){
   const threadId=process.env.ACE_TASK_ID || process.env.ACE_CONTEXT_ID,turnId=String(process.pid);
   const done=(text)=>{
-    log({method:"item/completed",params:{threadId,turnId,item:{type:"agentMessage",text}}});
+    log({method:"item/completed",params:{threadId,turnId,item:{type:"agentMessage",id:"answer",text}}});
     log({method:"turn/completed",params:{threadId,turn:{id:turnId,status:"completed"}}});
   };
   require("node:readline").createInterface({input:process.stdin}).on("line",line=>{
@@ -40,6 +40,20 @@ if(argv[0]==="app-server"){
       log({id,result:{turn:{id:turnId}}});
       log({method:"item/completed",params:{threadId:"sibling",turnId,item:{type:"agentMessage",text:"foreign answer"}}});
       const prompt=params.input[0].text;
+      if(!process.env.ACE_TASK_ID && prompt.endsWith("What is the menu for?")){
+        const delta=(delta,extra={})=>log({method:"item/agentMessage/delta",
+          params:{threadId,turnId,itemId:"answer",delta,...extra}});
+        delta("foreign",{threadId:"sibling"});
+        delta("stale",{turnId:"previous"});
+        delta("Direct ");
+        delta("menu 🧭");
+        const gate=setInterval(()=>{
+          if(!fs.existsSync(__dirname+"/main-next"))return;
+          clearInterval(gate);
+          done("Direct menu 🧭 explanation");
+        },30);
+        return;
+      }
       if(process.env.ACE_TASK_ID && prompt.endsWith("check delay"))
         log({method:"item/completed",params:{threadId,turnId,item:{type:"fileChange",id:"edit",changes:["private-diff"]}}});
       if(process.env.ACE_TASK_ID && prompt.includes("ACE completion check:") && prompt.includes("check delay"))
@@ -53,16 +67,24 @@ if(argv[0]==="app-server"){
         log({method:"item/completed",params:{threadId,turnId,item:{type:"agentMessage",text:"Checking "+part}}});
       }else if(process.env.ACE_TASK_ID && (prompt.endsWith("wait")||prompt.endsWith("while working"))){
         if(prompt.endsWith("menu wait")){
-          if(params.summary!=="auto")throw Error("Missing summary request");
+          if(params.summary!=="detailed")throw Error("Missing summary request");
           log({method:"item/completed",params:{threadId:"sibling",turnId,item:{type:"reasoning",summary:["foreign summary"]}}});
           log({method:"item/completed",params:{threadId,turnId:"other",item:{type:"reasoning",summary:["foreign summary"]}}});
           log({method:"item/started",params:{threadId,turnId,item:{type:"reasoning",id:"why"}}});
+          log({method:"item/reasoning/textDelta",params:{threadId,turnId,itemId:"why",delta:"private-thought"}});
+          log({method:"item/reasoning/summaryTextDelta",params:{threadId,turnId,itemId:"why",delta:"superseded"}});
           log({method:"item/completed",params:{threadId,turnId,item:{type:"reasoning",id:"why",
             summary:["Checking **menu layout**.\n\n- Smaller screens\n- Tablet"],content:["private-reasoning"]}}});
+          for (const delta of ["Checking ", "contrast."]) {
+            log({method:"item/reasoning/summaryTextDelta",params:{threadId,turnId,itemId:"why2",delta}});
+          }
+          log({method:"item/completed",params:{threadId,turnId,item:{type:"reasoning",id:"why2",summary:[],content:["private-reasoning"]}}});
+          log({method:"item/completed",params:{threadId,turnId,item:{type:"reasoning",id:"why3",summary:[],content:["private-reasoning"]}}});
           log({method:"item/completed",params:{threadId,turnId,item:{type:"mcpToolCall",id:"private-id",
-            tool:"list_workspaces",arguments:{token:"private-args"},result:"private-result",durationMs:65}}});
+            tool:"list_workspaces",arguments:{token:"private-args"},result:{_meta:"private-result",
+            content:[{type:"text",text:"atlas\nnebula <img src=x>"},{type:"image",data:"private-image"}]},durationMs:65}}});
           log({method:"item/completed",params:{threadId,turnId,item:{type:"commandExecution",id:"failed",
-            status:"failed",exitCode:7,aggregatedOutput:"private-output",durationMs:1300}}});
+            status:"failed",exitCode:7,aggregatedOutput:"Connection refused\nAPI_KEY=private-key",durationMs:1300}}});
           const item={type:"commandExecution",id:"cmd",command:"private-command",aggregatedOutput:"private-output"};
           log({method:"item/started",params:{threadId,turnId,item}});
           log({method:"item/started",params:{threadId:"sibling",turnId,item:{type:"webSearch"}}});
@@ -74,13 +96,17 @@ if(argv[0]==="app-server"){
             log({method:"item/agentMessage/delta",params:{threadId,turnId,itemId:"update",delta:"working 🛠️"}});
             log({method:"item/completed",params:{threadId,turnId,item:{type:"agentMessage",id:"update",text:"Still working 🛠️."}}});
             log({method:"item/completed",params:{threadId,turnId,item:{type:"functionCallOutput",
-              id:"next",name:"view_image",output:"private-result"}}});
+              id:"next",name:"view_image",output:[{type:"input_image",image_url:"private-result"}]}}});
             log({method:"item/started",params:{threadId,turnId,item}});
           },30);
           const gate=setInterval(()=>{
             if(!fs.existsSync(__dirname+"/menu-next"))return;
             clearInterval(gate);
-            log({method:"item/completed",params:{threadId,turnId,item:{...item,exitCode:0}}});
+            log({method:"item/commandExecution/outputDelta",params:{threadId:"sibling",turnId,itemId:"cmd",delta:"foreign"}});
+            for (const delta of ["Build ", "passed 🛠️"]) {
+              log({method:"item/commandExecution/outputDelta",params:{threadId,turnId,itemId:"cmd",delta}});
+            }
+            log({method:"item/completed",params:{threadId,turnId,item:{...item,aggregatedOutput:null,exitCode:0}}});
             log({method:"item/completed",params:{threadId,turnId,item:{type:"agentMessage",text:"Menu preview <img src=x> is ready."}}});
           },30);
         }
@@ -110,8 +136,8 @@ if(prompt.includes("[ACE UI]")){
     if(name==="codex"){
       const marker=prompt.match(/\[\[ACE_DELEGATE_[a-f0-9]+\]\]/)[0];
       const current=prompt.split("Current user message:\n").at(-1).split("\n\n[ACE Assumed Intent")[0];
-      if(current==="Installed on my fold?")return respond("No. Your Fold still has the previous build.");
-      if(current.startsWith("Install the update we just discussed on my Fold"))return respond("Simulated Fold update confirmed.");
+      if(current==="Installed on my Studio?")return respond("No. Your Studio still has the previous build.");
+      if(current.startsWith("Install the update we just discussed on my Studio"))return respond("Simulated Studio update confirmed.");
       if(prompt.endsWith("Review the invoice. Audit translations.")){
         if(!prompt.includes("split_before"))throw Error("Missing routing options");
         return respond(marker+JSON.stringify({split_before:["Audit translations."]}));
@@ -120,7 +146,6 @@ if(prompt.includes("[ACE UI]")){
         if(!prompt.includes('["Review the invoice.","Audit translations."]'))throw Error("Missing tasks");
         return respond(marker+JSON.stringify({adjust:2}));
       }
-      if(prompt.endsWith("What is the menu for?"))return setTimeout(()=>respond("Direct menu explanation"),600);
       return respond(prompt.match(/\[\[ACE_DELEGATE_[a-f0-9]+\]\]/)[0]);
     }
   }
@@ -444,30 +469,41 @@ async function test() {
       await pg.waitForFunction(() => !document.querySelector("#panelRoot").classList.contains("open"));
     }
   };
-  assert.equal(await pg.textContent(".space-row.selected + .context-group .section-line span"), "Contexts");
-  assert.ok(await pg.evaluate(() => [document.documentElement, document.body].every(el => {
-    const style = getComputedStyle(el);
-    return style.backgroundColor === "rgb(0, 0, 0)" && style.backgroundImage === "none";
-  })));
+  assert.equal(await pg.textContent(".space-row.selected + .context-group .side-new"), "New context");
+  assert.ok(await pg.evaluate(() => {
+    const bg = getComputedStyle(document.body).backgroundColor;
+    const aura = getComputedStyle(document.body, "::before").backgroundImage;
+    return bg === "rgb(8, 10, 15)" && aura.includes("radial-gradient");
+  }));
   const checkChatGlass = async () => {
-    const [headerOpacity, inputOpacity] = await pg.evaluate(() => {
-      const canvas = getComputedStyle(document.body).backgroundColor;
-      return [".top-bar", "#composer"].map(selector => {
-        const el = document.querySelector(selector);
-        const style = getComputedStyle(el);
+    const ok = await pg.evaluate(() => {
+      const desktop = innerWidth >= 640;
+      const bordered = desktop ? [".top-bar-brand", ".telemetry-pills"] : [".top-bar"];
+      const barOk = bordered.every((selector) => {
+        const style = getComputedStyle(document.querySelector(selector));
         const tint = style.backgroundColor.match(/^rgba\((.+), ([\d.]+)\)$/);
-        const glass = tint && "rgb(" + tint[1] + ")" === canvas &&
-          style.backdropFilter.includes("blur(") && style.backgroundImage === "none" &&
-          style.borderWidth === "0px" && style.boxShadow === "none" &&
-          ["::before", "::after"].every(pseudo => getComputedStyle(el, pseudo).content === "none");
-        return glass ? Number(tint[2]) : null;
+        return (
+          tint &&
+          Number(tint[2]) > 0 &&
+          Number(tint[2]) < 1 &&
+          style.backdropFilter.includes("blur(") &&
+          parseFloat(style.borderTopWidth) >= 1
+        );
       });
+      const composer = getComputedStyle(document.querySelector("#composer"));
+      const composerTint = composer.backgroundColor.match(/^rgba\((.+), ([\d.]+)\)$/);
+      const composerOk =
+        composerTint &&
+        Number(composerTint[2]) > 0 &&
+        Number(composerTint[2]) <= 0.45 &&
+        composer.backdropFilter.includes("blur(") &&
+        parseFloat(composer.borderTopWidth) === 0;
+      return barOk && composerOk;
     });
     assert.ok(
-      [headerOpacity, inputOpacity].every(alpha => alpha > 0 && alpha < 1),
-      "Header and input should blur the transcript without a border, texture or shadow",
+      ok,
+      "Spatial Frosted Glass surfaces should render translucent blurred glass (bordered top bar, borderless lighter composer)",
     );
-    assert.ok(headerOpacity < inputOpacity, "Header should be more transparent than the input");
   };
   await checkChatGlass();
   await pickProvider("@fixed");
@@ -704,9 +740,8 @@ async function test() {
   assert.equal(await pg.innerText("article.user .msg-meta strong"), "You · Dictated");
   assert.ok(await pg.locator("article.user .message-body").evaluate((el) => {
     const bubble = getComputedStyle(el);
-    const glass = getComputedStyle(document.querySelector("#history")).backgroundColor;
-    return bubble.backgroundImage === "none" && bubble.backgroundColor.startsWith("rgb(") &&
-      bubble.backgroundColor.match(/\d+/g).join() === glass.match(/\d+/g).slice(0, 3).join();
+    return bubble.backgroundColor.startsWith("rgba(") && parseFloat(bubble.borderTopWidth) >= 1 &&
+      parseFloat(bubble.borderTopLeftRadius) >= 16;
   }));
   const activeChat = await pg.evaluate(() => localStorage.getItem("ace.active"));
   const history = async () => (await fetch(host + "/api/chats/" + activeChat + "/messages")).json();
@@ -1081,17 +1116,38 @@ async function test() {
   assert.equal(await pg.inputValue("#draft"), "keep this draft");
   if (process.env.ACE_DRAWER_SHOTS)
     await pg.screenshot({ path: process.env.ACE_DRAWER_SHOTS + "/collapsed.png" });
+  // Hide both the active worktree and permanent Scratch without changing the chat or its draft.
+  await pg.tap("#spaces .space-row.selected .icon-button");
+  await pg.tap("#hideSpace");
+  assert.equal(await pg.locator(`#contexts-${isolatedId}`).count(), 0);
+  assert.equal(await pg.evaluate(() => localStorage.getItem("ace.active")), activeChat);
+  assert.equal(await pg.inputValue("#draft"), "keep this draft");
+  await pg.tap('[aria-label="Manage Scratch"]');
+  assert.ok(await pg.isHidden("#archiveSpace"));
+  assert.ok(await pg.isHidden("#renameSpace"));
+  await pg.tap("#hideSpace");
+  assert.equal(await scratchLink.count(), 0);
+  assert.equal(await pg.textContent("#hiddenSpaceCount"), "(2)");
+  assert.ok(await pg.isHidden("#archive"));
   await pg.keyboard.press("Escape");
   await halt();
   await run();
   await waitLive();
   await pg.reload();
   await pg.waitForFunction(() => document.body.innerText.includes("Both earlier replies"));
-  assert.equal(await activeSpaceLink.getAttribute("aria-expanded"), "false");
-  assert.ok(await selectedGroup.isHidden());
   assert.equal(await pg.evaluate(() => localStorage.getItem("ace.active")), activeChat);
   await pg.setViewportSize({ width: 802, height: 822 });
   await pg.waitForSelector("#history:not([inert])");
+  assert.equal(await activeSpaceLink.count(), 0);
+  assert.equal(await scratchLink.count(), 0);
+  assert.ok(await pg.isVisible("#newButton"));
+  await pg.click("#hiddenWorkspaces summary");
+  await pg.locator(`#hiddenSpaces [data-space-id="${isolatedId}"] .space-link`).press("Enter");
+  assert.equal(await activeSpaceLink.getAttribute("aria-expanded"), "false");
+  assert.ok(await selectedGroup.isHidden());
+  await pg.click('[aria-label="Show Scratch in sidebar"]');
+  assert.ok(await pg.isHidden("#hiddenWorkspaces"));
+  assert.equal(await pg.evaluate(() => localStorage.getItem("ace.active")), activeChat);
   assert.ok(await pg.isVisible("#newButton"));
   await activeSpaceLink.press("Enter");
   assert.equal(await activeSpaceLink.getAttribute("aria-expanded"), "true");
@@ -1148,21 +1204,17 @@ async function test() {
   ).json();
   assert.equal(upClean.removed_files, 0);
   assert.equal(upClean.remaining_files, 2);
-  // Verify per-context Assumed Intent toggle, timeout slider, recommended badge, and daemon auto-proceed timer
+  // Configure Assumed Intent directly from the timeout.
   await openControls();
-  await pg.click("#chatAssumedIntent");
-  await pg.waitForFunction(
-    () =>
-      document.querySelector("#chatAssumedIntent").getAttribute("aria-checked") === "true" &&
-      !document.querySelector("#chatAssumedOptions").hidden,
-  );
+  assert.equal(await pg.textContent("#chatAssumedValue"), "Off");
+  assert.equal(await pg.locator('#chatAssumedOptions [role="switch"]').count(), 0);
   await pg.evaluate(() => {
     const el = document.querySelector("#chatAssumedSlider");
     el.value = "6";
     el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
   });
   await pg.waitForFunction(() => document.querySelector("#chatAssumedValue").textContent === "6 min");
-  await pause(300); // Allow debounced PATCH /assumed-intent to persist
   await closeControls();
   await pg.waitForFunction(() => document.querySelector("#composerSummary")?.innerText.includes("Auto 6m"));
   await pg.fill("#draft", "Ask before migrating");
@@ -1203,9 +1255,12 @@ async function test() {
   );
   await pg.click("#assumedCancelBtn");
   await pg.waitForFunction(() => document.querySelector("#assumedIntentBanner").hidden);
+  await pg.waitForSelector("#needsInputBanner:visible");
+  await pg.click("#needsInputDismissBtn");
+  await pg.waitForSelector("#needsInputBanner", { state: "hidden" });
   await openControls();
-  await pg.click("#chatAssumedIntent");
-  await pg.waitForFunction(() => document.querySelector("#chatAssumedIntent").getAttribute("aria-checked") === "false");
+  await pg.click('#chatAssumedPresets [data-mins="0"]');
+  await pg.waitForFunction(() => document.querySelector("#chatAssumedSlider").value === "0");
   await closeControls();
   await pg.fill("#draft", "keep this draft");
   const checkGlass = async () => {
@@ -1230,7 +1285,7 @@ async function test() {
       const bar = document.querySelector(".top-bar");
       const first = document.querySelector("#messages article");
       const rect = bar.getBoundingClientRect();
-      if (rect.left <= 0 || rect.left > 8 || rect.top !== rect.left || innerWidth - rect.right !== rect.left ||
+      if (rect.left <= 0 || rect.left > 12 || rect.top !== rect.left || innerWidth - rect.right !== rect.left ||
           !parseFloat(getComputedStyle(bar).borderRadius)) return false;
       if (first.getBoundingClientRect().top < rect.bottom - 1) return false;
       el.scrollTop = first.getBoundingClientRect().top - (rect.top + rect.height / 2);
@@ -1378,6 +1433,9 @@ async function test() {
   await inline.locator(".progress-thinking summary").tap();
   await inline.locator(".progress-summary strong").waitFor();
   assert.equal(await inline.locator(".progress-summary li").count(), 2);
+  await inline.getByText("Checking contrast.", {exact:true}).waitFor();
+  await inline.getByText("No reasoning summary was shared.", {exact:true}).waitFor();
+  assert.doesNotMatch(await inline.innerText(), /superseded|private|foreign/);
   await inline.locator(".progress-tools summary").tap();
   const calls = inline.locator(".progress-tools .progress-step");
   await calls.last().waitFor();
@@ -1385,6 +1443,11 @@ async function test() {
   assert.match(await calls.first().innerText(), /list_workspaces[\s\S]*Finished · 65 ms/);
   assert.match(await calls.nth(1).innerText(), /Failed · exit 7 · 1.3 s/);
   assert.match(await calls.last().innerText(), /Run command[\s\S]*Running/);
+  await calls.first().getByText("atlas", {exact:false}).waitFor();
+  assert.equal(await calls.first().locator("pre").textContent(), "atlas\nnebula <img src=x>");
+  assert.equal(await calls.nth(1).locator("pre").textContent(), "Connection refused\n[redacted]");
+  assert.equal(await calls.locator("img").count(), 0);
+  assert.ok(!(JSON.stringify(await history())).includes("Connection refused"));
   writeFileSync(dir + "/menu-more", "");
   await inline.locator(".progress-tools").nth(1).waitFor();
   assert.equal(await inline.locator("details[open]").count(), 2);
@@ -1393,6 +1456,7 @@ async function test() {
   assert.equal(await inline.locator(".progress-output").last().innerText(), "Still working 🛠️.");
   await inline.locator(".progress-tools summary").last().tap();
   await calls.filter({hasText:"view_image"}).waitFor();
+  assert.match(await calls.last().innerText(), /No text output was saved/);
   assert.equal(await calls.count(), 4);
   assert.ok(await inline.evaluate(el => el.scrollWidth === el.clientWidth));
   if (process.env.ACE_CONTROL_SHOTS) {
@@ -1418,13 +1482,20 @@ async function test() {
   await pg.waitForSelector("#stop:visible");
   assert.equal(await pg.textContent("#taskCount"), "1");
   assert.equal(await sidebarBadge.textContent(), "1 subagent");
-  await pg.waitForSelector("article.assistant[data-status=completed]:has-text('Direct menu explanation')");
+  // The provider withholds the final item until both the page and the
+  // persisted transcript contain only the live parent thread's deltas.
+  await pg.waitForSelector("#messages .is-streaming:has-text('Direct menu 🧭')");
+  const partial = (await history()).at(-1);
+  assert.equal(partial.status, "running");
+  assert.equal(partial.text, "Direct menu 🧭");
+  writeFileSync(dir + "/main-next", "");
+  await pg.waitForSelector("article.assistant[data-status=completed]:has-text('Direct menu 🧭 explanation')");
   assert.equal(await delegatedLink.count(), 1);
   assert.equal(await pg.locator("#messages .user .message-body", { hasText: "menu wait" }).count(), 1);
   assert.ok(!(await pg.textContent("#messages")).includes("ACE_DELEGATE_"));
   const directAnswer = (await history()).at(-1);
   assert.equal(directAnswer.task_id, undefined);
-  assert.equal(directAnswer.text, "Direct menu explanation");
+  assert.equal(directAnswer.text, "Direct menu 🧭 explanation");
   assert.equal(await pg.getAttribute("#draft", "placeholder"), idlePlaceholder);
   assert.ok(await pg.isHidden("#stop"));
   assert.ok(await pg.isEditable("#draft"));
@@ -1495,6 +1566,8 @@ async function test() {
   assert.ok((await pg.innerText("#taskTranscript")).includes(parallel[1].text.split("\n")[0]));
   assert.equal(await pg.locator("#taskTranscript .progress-output").last().innerText(), "Still working 🛠️.");
   assert.ok(!(await pg.innerText("#taskTranscript")).includes(parallel[3].text));
+  await pg.locator("#taskTranscript .progress-tools summary").first().tap();
+  await pg.locator("#taskTranscript pre.progress-result").filter({hasText:"Connection refused"}).waitFor();
   assert.ok(await pg.isHidden("#taskList"));
   for (const [width, height] of [[320, 640], [384, 822], [1280, 820], [360, 405]]) {
     await pg.setViewportSize({width,height});
@@ -1504,7 +1577,10 @@ async function test() {
         el.scrollWidth === el.clientWidth && el.previousElementSibling.clientHeight > 80;
     }));
   }
-  // Wait for the last resize before measuring the effect of a task update.
+  // The last two sizes can have identical scroll padding. Let the resize
+  // observer run before positioning the reader for the task update.
+  await pg.evaluate(() => new Promise(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await pg.waitForFunction(() => {
     const style = getComputedStyle(document.querySelector("#scrollback"));
     return parseFloat(style.scrollPaddingTop) === document.querySelector(".top-bar").offsetHeight &&
@@ -1519,6 +1595,7 @@ async function test() {
   assert.doesNotMatch(await pg.textContent("#messages"), /Menu preview/);
   assert.equal(await pg.locator("#scrollback").evaluate(el => el.scrollTop), readingPosition);
   assert.match(await pg.innerText("#taskActivity"), /Command finished/);
+  await pg.locator("#taskTranscript pre.progress-result").filter({hasText:"Build passed 🛠️"}).waitFor();
   assert.equal(await pg.locator("#taskTranscript img").count(), 0);
   assert.ok(await pg.locator("#taskDialog").evaluate(el => el.scrollWidth === el.clientWidth));
   if (process.env.ACE_CONTROL_SHOTS)
@@ -1616,37 +1693,44 @@ async function test() {
   await savedCalls.nth(3).waitFor();
   assert.equal(await savedCalls.count(), 4);
   assert.match(await savedCalls.nth(2).innerText(), /Finished · exit 0/);
+  await savedCalls.nth(2).getByText("Build passed 🛠️", {exact:true}).waitFor();
+  await savedCalls.first().getByText("atlas", {exact:false}).waitFor();
   assert.doesNotMatch(await archivedProgress.innerText(), /private|foreign|microphone/);
   assert.equal(await archivedProgress.locator("img").count(), 0);
   assert.equal(await archivedProgress.locator(".progress-summary strong").innerText(), "menu layout");
   await archivedProgress.locator(".delegation-link").click();
   // A single turn can have multiple live workers. A semantic adjustment
   // must pick the intended worker even without literal word overlap.
-  await pg.fill("#draft", "Installed on my fold?");
+  await pg.fill("#draft", "Installed on my Studio?");
   await pg.click("#send");
-  const install = pg.locator(".genui-decision", {hasText:"Install the update on your Fold?"});
+  const install = pg.locator(".genui-decision", {hasText:"Install the update on your Studio?"});
   await install.waitFor();
   assert.match(await install.innerText(), /approval required/i);
   assert.equal(await install.locator(".genui-rec").count(), 0);
-  // The fixture only acknowledges the selection. A third offer should reflect
-  // the two explicit choices without letting its recommendation start a timer.
+  // The fixture only acknowledges the selection. A third offer reflects
+  // the two explicit choices and starts the Assumed Intent approval countdown.
   await openControls();
-  await pg.click("#chatAssumedIntent");
-  await pg.waitForFunction(() => document.querySelector("#chatAssumedIntent").getAttribute("aria-checked") === "true");
+  await pg.click('#chatAssumedPresets [data-mins="30"]');
+  await pg.waitForFunction(() => document.querySelector("#chatAssumedSlider").value === "30");
   await closeControls();
   for (let n = 0; n < 2; n++) {
     assert.equal(await install.nth(n).locator(".genui-rec").count(), 0);
     await install.nth(n).getByRole("button", {name:"Choose Install the update"}).click();
-    await pg.locator("article.assistant[data-status=completed]", {hasText:"Simulated Fold update confirmed."}).nth(n).waitFor();
-    await pg.fill("#draft", "Installed on my fold?");
+    await pg.locator("article.assistant[data-status=completed]", {hasText:"Simulated Studio update confirmed."}).nth(n).waitFor();
+    await pg.fill("#draft", "Installed on my Studio?");
     await pg.click("#send");
     await install.nth(n+1).waitFor();
   }
   const personalised = install.nth(2);
-  assert.match(await personalised.innerText(), /last 2 choices for phone updates/i);
+  assert.match(await personalised.innerText(), /last 2 choices for this question/i);
   assert.match(await personalised.locator(".genui-dec-opt:has(.genui-rec)").innerText(), /Install the update/);
   assert.match(await personalised.innerText(), /approval required/i);
-  assert.ok(await pg.isHidden("#assumedIntentBanner"));
+  await pg.waitForFunction(
+    () =>
+      !document.querySelector("#assumedIntentBanner").hidden &&
+      document.querySelector("#assumedSummary").textContent.includes("Auto-approving") &&
+      document.querySelector("#assumedSummary").textContent.includes("my Studio"),
+  );
   if (process.env.ACE_INTENT_SHOT) {
     const size = pg.viewportSize();
     await pg.setViewportSize({width:384, height:822});
@@ -1656,8 +1740,8 @@ async function test() {
     await pg.setViewportSize(size);
   }
   await openControls();
-  await pg.click("#chatAssumedIntent");
-  await pg.waitForFunction(() => document.querySelector("#chatAssumedIntent").getAttribute("aria-checked") === "false");
+  await pg.click('#chatAssumedPresets [data-mins="0"]');
+  await pg.waitForFunction(() => document.querySelector("#chatAssumedSlider").value === "0");
   await closeControls();
   assert.ok(await pg.isHidden("#assumedIntentBanner"));
   await pg.fill("#draft", "Review the invoice. Audit translations.");
@@ -1683,7 +1767,11 @@ async function test() {
   await pg.waitForFunction(() => getComputedStyle(document.documentElement).colorScheme === "light");
   assert.equal(await pg.inputValue("#draft"), "The French copy takes priority.");
   assert.equal(await group.locator(".delegation[open]").count(), 2);
-  assert.equal(await pg.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(244, 247, 250)");
+  assert.equal(await pg.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(227, 231, 238)");
+  assert.match(
+    await pg.evaluate(() => getComputedStyle(document.querySelector(".voice-prism-btn .voice-orb")).backgroundImage),
+    /\/prism-light\.svg/,
+  );
   await checkChatGlass();
   if (process.env.ACE_CONTROL_SHOTS) {
     const size = pg.viewportSize();
@@ -1705,7 +1793,7 @@ async function test() {
   await pg.waitForFunction(() => document.querySelector("#tasksButton").hidden);
   await pg.click("#taskDialog [data-close]");
   await pg.emulateMedia({ colorScheme: "dark" });
-  await pg.waitForFunction(() => getComputedStyle(document.body).backgroundColor === "rgb(0, 0, 0)");
+  await pg.waitForFunction(() => getComputedStyle(document.body).backgroundColor === "rgb(8, 10, 15)");
   // For a one-shot CLI, cancellation of the prompt leaves both the agent and draft intact.
   await openControls();
   await pg.click("#turnOptions .permission-advanced");
@@ -1786,6 +1874,7 @@ async function test() {
   );
   await pg.click("#archive summary");
   await pg.click("#archivedSpaces .space-link");
+  assert.ok(await pg.isHidden("#hideSpace"));
   await pg.click("#archiveSpace");
   await reviewHistory.first().waitFor();
   await reviewHistory.first().click();
@@ -1840,11 +1929,10 @@ async function test() {
   await pg.waitForFunction(() => document.querySelector("#uploadsMeta")?.textContent.includes("0 files"));
   // Verify Settings -> Host default Assumed Intent & Interface Scale controls
   await pg.click("#assumedDefaultDisclosure summary");
-  await pg.click("#defaultAssumedToggle");
   await pg.click('#defaultAssumedPresets [data-mins="15"]');
   await pg.waitForFunction(() => document.querySelector("#defaultAssumedMeta")?.textContent === "On · 15m");
   await pg.waitForFunction(() => document.querySelector("#composerSummary")?.innerText.includes("Auto 15m"));
-  await pg.click("#defaultAssumedToggle");
+  await pg.click('#defaultAssumedPresets [data-mins="0"]');
   await pg.waitForFunction(() => document.querySelector("#defaultAssumedMeta")?.textContent === "Off");
   await pg.click("#uiScaleDisclosure summary");
   await pg.click('#uiScalePresets [data-scale="114"]');
@@ -1898,6 +1986,12 @@ async function test() {
       .querySelector("#termStage .term-mount:not([hidden]) .xterm-rows")
       ?.innerText.includes("ace-term-live-ok"),
   );
+  await pg.click("#spaces .space-row.selected .icon-button");
+  await pg.click("#hideSpace");
+  assert.equal(await pg.getAttribute("#conversation", "data-mode"), "terminal");
+  await pg.click("#hiddenWorkspaces summary");
+  await pg.click("#hiddenSpaces .space-link");
+  assert.ok(await selectedGroup.locator(".term-row.selected").isVisible());
   // Return to chat and jump back into the terminal via its sidebar row, then close both sessions
   await pg.click("#termBackBtn");
   await pg.waitForFunction(() => document.querySelector("#conversation").dataset.mode === "chat");

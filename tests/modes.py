@@ -82,7 +82,13 @@ def probe(kind, mode="full-access", task=True, pending=False, failed=False):
         time.sleep(.35)
         assert api(path)["active_message"] == msg["message_id"]
         switch = "default" if mode == "full-access" else "full-access"
-        api(path, dict(target, mode=switch), "PATCH", reject=True)
+        updated = api(path, dict(target, mode=switch), "PATCH")
+        assert updated["mode"] == switch
+        time.sleep(.35)
+        assert api(path)["active_message"] == msg["message_id"]
+        assert path.split("/")[1] in api("chats/permission-contexts")
+        running = next(m for m in api(path + "/messages") if m["id"] == msg["message_id"])
+        assert running["status"] == "running" and running["mode"] == mode
         api(path + "/stop", dict(message_id=msg["message_id"], active_only=True))
         return
     response = wait(lambda: api(path + "/messages")[-1], lambda r: r["status"] != "running")
@@ -108,12 +114,18 @@ with TemporaryDirectory() as folder:
     (root / "agy").write_bytes(Path("tests/agy.cjs").read_bytes())
     (root / "agy").chmod(0o755)
     (root / "codex").write_text('''#!/usr/bin/env python3
-import json, sys
+import json, sys, time
 from pathlib import Path
 if "--version" in sys.argv:
     print("test")
     exit()
 args = sys.argv[1:-1]
+prompt = sys.argv[-1]
+if "Hold codex" in prompt:
+    (Path(__file__).parent / "asked-codex").write_text("1")
+    deadline = time.time() + 15
+    while not (Path(__file__).parent / "release-codex").exists() and time.time() < deadline:
+        time.sleep(.03)
 with open(Path(__file__).parent / "argv", "a") as log:
     print(json.dumps(args), file=log)
 print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"Loop finished"}}))
@@ -160,6 +172,73 @@ print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":
         assert settings.read_text() == rules
         settings.unlink()
         print("PASS explicit Full access, native Auto, main chat and subagent, host policy, mode drift and refused options")
+
+        # Switching provider, model or mode while a subagent is running locks the
+        # active subagent (including its permissions and completion check) to its
+        # starting settings and applies the new settings to subsequent turns.
+        agy_start = dict(provider="antigravity", model="gemini-4-neon-xhigh", mode="full-access")
+        codex_next = dict(provider="codex", model="fixture", mode="read-only")
+        agy_next = dict(provider="antigravity", model="gemini-4-carbon-medium", mode="default")
+        hold_path = "chats/" + api("chats", dict(agy_start, completion_check=True))["id"]
+        for name in ("asked-hold", "release-hold"):
+            (root / name).unlink(missing_ok=True)
+        held = send(hold_path, agy_start, "Mode probe hold")
+        wait((root / "asked-hold").exists)
+        assert api(hold_path, codex_next, "PATCH")["provider"] == "codex"
+        side = send(hold_path, codex_next, "Parallel turn", task=False)
+        side_msg = wait(lambda: next(m for m in api(hold_path + "/messages") if m["id"] == side["message_id"]),
+                        lambda m: m["status"] != "running")
+        assert side_msg["status"] == "completed" and side_msg["provider"] == "codex" and side_msg["mode"] == "read-only"
+        assert api(hold_path, agy_next, "PATCH")["model"] == "gemini-4-carbon-medium"
+        (root / "release-hold").write_text("go")
+        final_msgs = wait(lambda: api(hold_path + "/messages"),
+                          lambda ms: any(m["role"] == "check" and m["status"] == "completed" for m in ms))
+        held_msg = next(m for m in final_msgs if m["id"] == held["message_id"])
+        check_msg = next(m for m in final_msgs if m["role"] == "check")
+        assert held_msg["status"] == "completed" and "Continued in the same ACP session" in held_msg["text"]
+        assert held_msg["provider"] == "antigravity" and held_msg["model"] == "gemini-4-neon-xhigh" and held_msg["mode"] == "full-access"
+        assert check_msg["text"].strip() == "Checked gemini-4-neon xhigh"
+        assert check_msg["provider"] == "antigravity" and check_msg["model"] == "gemini-4-neon-xhigh" and check_msg["mode"] == "full-access"
+        assert api(hold_path)["model"] == "gemini-4-carbon-medium" and api(hold_path)["mode"] == "default"
+
+        # Switching a chat with a pending Ask subagent to Full access does not elevate
+        # the running subagent, while a new turn uses Full access immediately.
+        ask_target = dict(provider="antigravity", mode="default")
+        ask_path = chat(ask_target)
+        (root / "asked-ordinary").unlink(missing_ok=True)
+        ask_msg = send(ask_path, ask_target, "Mode probe ordinary")
+        wait((root / "asked-ordinary").exists)
+        assert api(ask_path, full, "PATCH")["mode"] == "full-access"
+        # An adjustment matching the running Ask task must still be rejected under mismatched settings,
+        # while a new task runs immediately under Full access without elevating the Ask subagent.
+        api(ask_path + "/messages", dict(full, text="Mode probe read", new_task=False, request_id=str(uuid4())), reject=True)
+        fast_full = send(ask_path, full, "Mode probe read", task=True)
+        fast_msg = wait(lambda: next(m for m in api(ask_path + "/messages") if m["id"] == fast_full["message_id"]),
+                        lambda m: m["status"] != "running")
+        assert fast_msg["status"] == "completed" and fast_msg["mode"] == "full-access"
+        still_ask = next(m for m in api(ask_path + "/messages") if m["id"] == ask_msg["message_id"])
+        assert still_ask["status"] == "running" and still_ask["mode"] == "default"
+        assert ask_path.split("/")[1] in api("chats/permission-contexts")
+        api(ask_path + "/stop", dict(message_id=ask_msg["message_id"], active_only=True))
+        wait(lambda: not api(ask_path)["active_messages"])
+
+        # Switching from a running Codex subagent to Antigravity Full access works too.
+        codex_path = chat(codex_next)
+        for name in ("asked-codex", "release-codex"):
+            (root / name).unlink(missing_ok=True)
+        codex_msg = send(codex_path, codex_next, "Hold codex")
+        wait((root / "asked-codex").exists)
+        assert api(codex_path, full, "PATCH")["mode"] == "full-access"
+        agy_side = send(codex_path, full, "Mode probe read", task=False)
+        agy_side_msg = wait(lambda: next(m for m in api(codex_path + "/messages") if m["id"] == agy_side["message_id"]),
+                            lambda m: m["status"] != "running")
+        assert agy_side_msg["status"] == "completed" and agy_side_msg["provider"] == "antigravity"
+        (root / "release-codex").write_text("go")
+        codex_done = wait(lambda: next(m for m in api(codex_path + "/messages") if m["id"] == codex_msg["message_id"]),
+                          lambda m: m["status"] != "running")
+        assert codex_done["status"] == "completed" and codex_done["provider"] == "codex" and codex_done["mode"] == "read-only"
+        assert api(codex_path)["provider"] == "antigravity" and api(codex_path)["mode"] == "full-access"
+        print("PASS switching model/provider/mode during running subagents locks active tasks and applies to new turns")
 
         original = dict(provider="antigravity", mode="plan")
         timed = chat(original, assumed_intent={"enabled": True, "timeout_minutes": 1})

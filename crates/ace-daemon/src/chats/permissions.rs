@@ -14,7 +14,21 @@ use uuid::Uuid;
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/chats/permissions", get(list))
+        .route("/api/chats/permission-contexts", get(pending_contexts))
         .route("/api/chats/permissions/{id}", post(decide))
+}
+
+// Reconstruct the same non-sensitive indicators as ChatPermissionsChanged
+// after reconnect. Request details and decisions still require pairing.
+async fn pending_contexts(State(state): App) -> Json<Vec<Uuid>> {
+    Json(
+        state
+            .permissions
+            .list()
+            .iter()
+            .filter_map(|r| r.source.chat_id())
+            .collect(),
+    )
 }
 
 // Localhost is trusted by the ordinary CLI, including agent subprocesses.

@@ -2,20 +2,20 @@ mod intent;
 mod permissions;
 mod routing;
 pub(crate) mod schedules;
-mod updates;
 use crate::catalog;
 use crate::state::AppState;
 use ace_agents::chat as cli;
 use ace_core::store::Assignment;
 use ace_protocol::{
-    AgentProviderKind, AssumedIntentConfig, Chat, ChatLoopConfig, ChatMessage, ChatTarget,
-    LoopStatus, MethodologyPreset, PendingClarification, PerpetualLoopConfig, ReplyStatus,
-    ServerEvent, TaskActivity,
+    AgentProviderKind, AssumedIntentConfig, Chat, ChatLoopConfig, ChatTarget, LoopStatus,
+    MethodologyPreset, PendingClarification, PerpetualLoopConfig, ReplyStatus, ServerEvent,
+    TaskActivity,
 };
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use chrono::Utc;
@@ -23,13 +23,14 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 const MAX_ACTIVE: usize = 8;
 const MAX_MESSAGE_BYTES: usize = 65536;
 const CHANGE_SEPARATOR: &str = "\n\nAdditional user adjustment:\n";
 struct Task {
+    request_id: Uuid,
     routes: routing::Options,
     id: Option<Uuid>,
     reply: i64,
@@ -40,23 +41,25 @@ struct Task {
     text: String,
     dictated: bool,
     instructions: String,
-    learn_preferences: bool,
-    update: Option<updates::Consent>,
+    assume_intent: bool,
     adjustment: bool,
 }
 impl Task {
     fn combine(&mut self, newer: Task) {
         debug_assert_eq!(self.id, newer.id);
+        self.request_id = newer.request_id;
         self.text.push_str(CHANGE_SEPARATOR);
         self.text.push_str(&newer.text);
         self.dictated |= newer.dictated;
         self.reply = newer.reply;
         self.instructions = newer.instructions;
-        self.learn_preferences = newer.learn_preferences;
+        self.assume_intent = newer.assume_intent;
     }
 }
 pub struct Run {
-    update_enabled: bool,
+    // The original request is shared by split workers and their checks.
+    // Adjusting the run or dropping it wakes waiters on the previous request.
+    request: watch::Sender<Uuid>,
     message: i64,
     schedule_id: Option<Uuid>,
     activity: Option<TaskActivity>,
@@ -71,8 +74,8 @@ pub struct Run {
     in_flight: Option<Task>,
 }
 impl Run {
-    fn adjust(&mut self, mut task: Task) {
-        task.update = None;
+    fn adjust(&mut self, task: Task) {
+        self.request.send_replace(task.request_id);
         self.message = task.reply;
         self.activity = None;
         self.checking = false;
@@ -100,10 +103,6 @@ impl Run {
         }
         update.push_str("User adjustment to the current task. Preserve work already done and apply this change now.\n");
         update.push_str(&task.text);
-        if self.update_enabled {
-            self.update_enabled = false;
-            update.push_str("\n\n[ACE] This adjustment cancels standing update permission for this turn. Do not start an update using the earlier permission.");
-        }
         self.in_flight = Some(task);
         Ok(update)
     }
@@ -172,7 +171,6 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .merge(catalog::routes())
         .merge(permissions::routes())
-        .merge(updates::routes())
         .merge(schedules::routes())
         .merge(crate::uploads::routes())
         .route("/api/activity", get(activity))
@@ -186,6 +184,18 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/chats/{id}/title", axum::routing::patch(rename))
         .route("/api/chats/{id}/move", post(move_scratch))
         .route("/api/chats/{id}/messages", get(history).post(send))
+        .route(
+            "/api/chats/{id}/read",
+            post(mark_read).patch(change_read_state),
+        )
+        .route(
+            "/api/chats/{id}/needs-input/dismiss",
+            post(dismiss_needs_input),
+        )
+        .route(
+            "/api/chats/{id}/messages/{message}/tool-output",
+            get(tool_output),
+        )
         .route(
             "/api/chats/{id}/completion-check",
             axum::routing::patch(check_setting),
@@ -214,6 +224,8 @@ pub fn routes() -> Router<Arc<AppState>> {
 #[derive(Deserialize, Default)]
 struct Page {
     request_id: Option<Uuid>,
+    #[serde(default)]
+    wait_ms: u64,
     before: Option<i64>,
     workspace_id: Option<i64>,
     #[serde(default)]
@@ -237,6 +249,8 @@ struct Create {
 #[derive(Deserialize)]
 struct Send {
     text: String,
+    /// Identifies the sidebar question answered by a specific card.
+    answer_to: Option<i64>,
     request_id: Uuid,
     workspace_id: Option<i64>,
     #[serde(default)]
@@ -266,6 +280,7 @@ impl Send {
         }
         Ok(Self {
             text: pending.recommended_answer,
+            answer_to: Some(pending.message_id),
             new_task: false,
             replace_message_id: None,
             request_id: Uuid::new_v4(),
@@ -361,6 +376,87 @@ fn announce(s: &AppState, c: &Chat) {
 }
 async fn detail(State(s): App, Path(id): Path<Uuid>) -> Result<Json<Chat>, Error> {
     Ok(Json(find(&s, id)?))
+}
+
+async fn mark_read(
+    State(s): App,
+    Path(id): Path<Uuid>,
+    Json(messages): Json<Vec<i64>>,
+) -> Result<StatusCode, Error> {
+    if messages.is_empty() || messages.len() > 100 {
+        return Err(bad("Expected 1 to 100 message IDs"));
+    }
+    let _guard = s.chat_runs.lock();
+    if s.store.mark_read(id, &messages).map_err(internal)? {
+        announce(&s, &find(&s, id)?);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReadChange {
+    Unread(bool),
+    Opened(Uuid),
+}
+
+async fn change_read_state(
+    State(s): App,
+    Path(id): Path<Uuid>,
+    Json(change): Json<ReadChange>,
+) -> Result<Json<Chat>, Error> {
+    let _guard = s.chat_runs.lock();
+    let mut chat = find(&s, id)?;
+    let changed = match change {
+        ReadChange::Unread(unread) => s.store.set_chat_unread(id, unread),
+        ReadChange::Opened(marker) => s.store.acknowledge_unread_marker(id, marker),
+    }
+    .map_err(internal)?;
+    if changed {
+        chat = find(&s, id)?;
+        announce(&s, &chat);
+    }
+    Ok(Json(chat))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct DismissNeedsInput {
+    message_id: Option<i64>,
+    message_ids: Option<Vec<i64>>,
+}
+
+async fn dismiss_needs_input(
+    State(s): App,
+    Path(id): Path<Uuid>,
+    body: Option<Json<DismissNeedsInput>>,
+) -> Result<Json<Chat>, Error> {
+    let req = body.unwrap_or_default().0;
+    if req.message_id.is_some() && req.message_ids.is_some() {
+        return Err(bad("Specify either message_id or message_ids"));
+    }
+    if let Some(ref ids) = req.message_ids
+        && (ids.is_empty() || ids.len() > 100)
+    {
+        return Err(bad("Expected 1 to 100 message IDs"));
+    }
+    let _guard = s.chat_runs.lock();
+    let mut chat = find(&s, id)?;
+    let single;
+    let target_ids = if let Some(mid) = req.message_id {
+        single = [mid];
+        Some(single.as_slice())
+    } else {
+        req.message_ids.as_deref()
+    };
+    if s.store
+        .dismiss_needs_input(id, target_ids)
+        .map_err(internal)?
+    {
+        chat = find(&s, id)?;
+        announce(&s, &chat);
+    }
+    Ok(Json(chat))
 }
 
 #[derive(Deserialize)]
@@ -602,6 +698,10 @@ async fn create(State(s): App, Json(req): Json<Create>) -> Result<Json<Chat>, Er
         loop_config,
         assumed_intent,
         pending_clarification: None,
+        pending_inputs: Vec::new(),
+        attention: None,
+        unread: false,
+        unread_marker: None,
     };
     s.store.create_chat(&c).map_err(internal)?;
     let _ = s.events.send(ServerEvent::ChatCatalogChanged);
@@ -614,21 +714,9 @@ async fn change(
     Json(target): Json<ChatTarget>,
 ) -> Result<Json<Chat>, Error> {
     installed(&s, &target)?;
-    let runs = s.chat_runs.lock();
-    let full = |t: &ChatTarget| {
-        t.provider == AgentProviderKind::Antigravity
-            && t.options.launcher.is_none()
-            && t.options.mode.as_deref() == Some("full-access")
-    };
-    if runs
-        .iter()
-        .any(|((chat, _), run)| *chat == id && full(&run.target) != full(&target))
-    {
-        return Err(err(
-            StatusCode::CONFLICT,
-            "Finish or stop the active turn before switching Full access.",
-        ));
-    }
+    // Active turns and subagents own their starting target, permissions and completion checks.
+    let _guard = s.chat_runs.lock();
+    let _ = find(&s, id)?;
     s.store.set_chat_target(id, &target).map_err(internal)?;
     let chat = find(&s, id)?;
     announce(&s, &chat);
@@ -686,16 +774,11 @@ fn format_assumed_intent_prompt(ai: &AssumedIntentConfig) -> String {
     let mins = ai.timeout_minutes.clamp(1, 120);
     format!(
         "\n\n[ACE Assumed Intent — ON ({mins} min auto-proceed timeout)]\n\
-         Infer the practical goal from the current request and the user's previous behaviour in this chat. Look for repeated explicit requests, choices and follow-ups in similar situations. Ignore agent suggestions, scheduled runs, automatic replies and silence as evidence of preference. \
-         Use consistent patterns to fill in routine details of authorized work and anticipate the next useful step. Briefly explain a material assumption. The current request and newer corrections take precedence. If evidence is sparse or conflicting, do not guess a preference. \
-         For an action needing approval, use past choices only to tailor the offer, such as which device to update and when. Never expand scope, treat a previous approval as consent, or add another device. \
-         When the user reports a failure or asks why something just failed, assume they want it working again. \
-         Include repair and verification in any time estimate. Diagnose the cause, apply a clear, safe, reversible fix within the selected permissions and verify it in this turn. Report the cause and result. \
-         Respect requests for diagnosis only, read-only work or a plan. Leave unrelated work alone. Never infer permission to bypass safeguards or take destructive or external actions. \
-         Offer the practical next step when a status check reveals unfinished work, such as an uninstalled build. If explicit approval is required, ask using requires_approval=true and wait for an actual reply. A timeout cannot grant permission.\n\
-         If you need a decision between authorized options before continuing, ask concisely using a fenced ```ace-ui JSON block with \"kind\": \"clarify\" (or \"decision\"). \
-         List clear options, prefer the user's consistent choice when applicable, mark your single best choice with \"recommended\": true on that option (and include \"recommended_summary\": \"short summary of what you will do\"), and end your turn cleanly. \
-         If the user does not respond within {mins} minutes, ACE will automatically continue using your recommended option."
+         Infer the user's practical goal from this request and previous behaviour in this chat. Look for repeated requests, choices, corrections and follow-ups in similar situations, including free-text replies. Newer instructions take priority. Ignore suggestions, scheduled runs, automatic replies and silence as evidence. \
+         Do the work explicitly requested now. When the user reports a failure or asks why something just failed, include repair and verification in estimates. Diagnose it, apply a clear safe reversible fix within the selected permissions and verify the result. Respect diagnosis only, status only, read-only and planning requests.\n\
+         For an unstated choice or next step within that goal, proactively recommend what this user would most likely want. Briefly explain the assumption. Show the concrete action in a single fenced ```ace-ui JSON block with \"kind\":\"decision\", a title and named options. Mark exactly one option with \"recommended\":true and give it a short \"recommended_summary\" describing the action and its limits. Provide an alternative. For multiple questions use a clarify card with one recommendation per question. \
+         Stop before taking the inferred action. ACE automatically starts a {mins}-minute countdown and proceeds with the recommended option unless the user chooses an option immediately, replies, snoozes or cancels. Do not start a separate timer or schedule. If evidence is missing or conflicting and a choice matters, ask without a recommendation.\n\
+         Apply Assumed Intent to approval requests too. If the user already explicitly authorized this exact action, carry it out within the selected permissions without asking twice. A request to build and install a specific update on a named device covers installation and verification on that device. On follow-ups check for a queued or completed installation first and respect any later corrections. A build request or a status question alone does not authorize installation. When permission is still needed, use a decision card with requires_approval=true and put the complete action, target and limits in the visible recommended_summary. When you have enough context to recommend one option, mark it \"recommended\":true so ACE starts the {mins}-minute auto-approval countdown (the user can click the option to run immediately, snooze or cancel). If evidence is missing or conflicting, omit \"recommended\" so ACE waits for an explicit reply. Never expand scope, bypass safeguards or recommend persistent or automatic-update grants."
     )
 }
 
@@ -719,28 +802,50 @@ async fn assumed_intent_setting(
 ) -> Result<Json<Chat>, Error> {
     let cfg = sanitize_assumed_intent(req);
     let _guard = s.chat_runs.lock();
-    let _ = find(&s, id)?;
+    let prev = find(&s, id)?;
     s.store.set_assumed_intent(id, &cfg).map_err(internal)?;
+    if !cfg.enabled
+        && let Some(pending) = prev.pending_clarification
+        && !s
+            .store
+            .timed_approval(id, pending.message_id)
+            .map_err(internal)?
+    {
+        s.store
+            .mark_needs_input(id, pending.message_id)
+            .map_err(internal)?;
+    }
     let chat = find(&s, id)?;
     announce(&s, &chat);
     Ok(Json(chat))
 }
 
 #[derive(Deserialize, Default)]
-struct SnoozeRequest {
+struct CountdownRequest {
+    message_id: Option<i64>,
     minutes: Option<u16>,
+}
+
+// Legacy clients can still control ordinary timers. An approved action
+// always requires a control tied to the message the user actually saw.
+fn countdown(chat: &Chat, message: Option<i64>) -> Result<&PendingClarification, Error> {
+    chat.pending_clarification
+        .as_ref()
+        .filter(|p| message.map_or(!p.approved, |m| m == p.message_id))
+        .ok_or_else(|| err(StatusCode::CONFLICT, "This countdown is no longer active."))
 }
 
 async fn assumed_intent_snooze(
     State(s): App,
     Path(id): Path<Uuid>,
-    body: Option<Json<SnoozeRequest>>,
+    body: Option<Json<CountdownRequest>>,
 ) -> Result<Json<Chat>, Error> {
-    let mins = body.and_then(|b| b.0.minutes).unwrap_or(15).clamp(1, 120);
+    let req = body.unwrap_or_default().0;
+    let mins = req.minutes.unwrap_or(15).clamp(1, 120);
     let extra = assumed_intent_duration(mins);
     let max_cap = chrono::Duration::seconds(24 * 60 * assumed_intent_unit_secs());
     let _guard = s.chat_runs.lock();
-    let _ = find(&s, id)?;
+    countdown(&find(&s, id)?, req.message_id)?;
     let updated = s
         .store
         .snooze_pending_clarification(id, extra, Utc::now(), max_cap)
@@ -753,27 +858,43 @@ async fn assumed_intent_snooze(
     Ok(Json(chat))
 }
 
-async fn assumed_intent_cancel(State(s): App, Path(id): Path<Uuid>) -> Result<Json<Chat>, Error> {
+async fn assumed_intent_cancel(
+    State(s): App,
+    Path(id): Path<Uuid>,
+    body: Option<Json<CountdownRequest>>,
+) -> Result<Json<Chat>, Error> {
     let _guard = s.chat_runs.lock();
-    let _ = find(&s, id)?;
+    let pending = countdown(&find(&s, id)?, body.and_then(|b| b.message_id))?.clone();
     s.store
         .set_pending_clarification(id, None)
         .map_err(internal)?;
+    if !s
+        .store
+        .timed_approval(id, pending.message_id)
+        .map_err(internal)?
+    {
+        s.store
+            .mark_needs_input(id, pending.message_id)
+            .map_err(internal)?;
+    }
     let chat = find(&s, id)?;
     announce(&s, &chat);
     Ok(Json(chat))
 }
 
-async fn assumed_intent_proceed(State(s): App, Path(id): Path<Uuid>) -> Result<Json<Value>, Error> {
+async fn assumed_intent_proceed(
+    State(s): App,
+    Path(id): Path<Uuid>,
+    body: Option<Json<CountdownRequest>>,
+) -> Result<Json<Value>, Error> {
     let mut runs = s.chat_runs.lock();
-    let req = {
-        let chat = find(&s, id)?;
-        let pending = chat
-            .pending_clarification
-            .ok_or_else(|| bad("No pending clarification to proceed with"))?;
-        Send::proceed(&s, id, chat.target, pending)?
+    let chat = find(&s, id)?;
+    let pending = countdown(&chat, body.and_then(|b| b.message_id))?.clone();
+    let origin = Origin::Clarification {
+        approved: pending.approved,
     };
-    let result = dispatch_locked(s.clone(), id, req, Origin::Clarification, &mut runs)?;
+    let req = Send::proceed(&s, id, chat.target, pending)?;
+    let result = dispatch_locked(s.clone(), id, req, origin, &mut runs)?;
     Ok(Json(result))
 }
 
@@ -814,28 +935,32 @@ pub async fn process_due_clarifications(s: &Arc<AppState>) {
         let Ok(chat) = find(s, chat_id) else {
             continue;
         };
+        let pending_msg_id = pending.message_id;
         if !chat.assumed_intent.as_ref().is_some_and(|ai| ai.enabled) {
-            announce(s, &chat);
+            if !s.store.timed_approval(chat_id, pending_msg_id).unwrap_or(false) {
+                let _ = s.store.mark_needs_input(chat_id, pending_msg_id);
+            }
+            if let Ok(updated) = find(s, chat_id) {
+                announce(s, &updated);
+            }
             continue;
         }
         tracing::info!(
             "Assumed intent timeout reached for chat {chat_id}; auto-proceeding with recommended choice"
         );
+        let origin = Origin::Clarification {
+            approved: pending.approved,
+        };
         if let Err((_, err_json)) = Send::proceed(s, chat_id, chat.target.clone(), pending)
-            .and_then(|req| {
-                dispatch_locked(
-                    Arc::clone(s),
-                    chat_id,
-                    req,
-                    Origin::Clarification,
-                    &mut runs,
-                )
-            })
+            .and_then(|req| dispatch_locked(Arc::clone(s), chat_id, req, origin, &mut runs))
         {
             tracing::warn!(
                 "Assumed intent auto-proceed skipped for chat {chat_id}: {}",
                 err_json.0
             );
+            if !s.store.timed_approval(chat_id, pending_msg_id).unwrap_or(false) {
+                let _ = s.store.mark_needs_input(chat_id, pending_msg_id);
+            }
             if let Ok(updated) = find(s, chat_id) {
                 announce(s, &updated);
             }
@@ -865,60 +990,21 @@ fn extract_ace_ui_blocks(raw: &str) -> Vec<Value> {
     blocks
 }
 
-fn pick_recommended_option(q: &Value) -> Option<String> {
-    if let Some(opts) = q.get("options").and_then(Value::as_array) {
-        // 1. Explicit `recommended: true` flag on option object
-        for opt in opts {
-            if opt.get("recommended").and_then(Value::as_bool) == Some(true)
-                && let Some(v) = opt
-                    .get("label")
-                    .or_else(|| opt.get("value"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                return Some(v.to_string());
-            }
-        }
-        // 2. Option containing "(Recommended)"
-        for opt in opts {
-            let s = opt
-                .as_str()
-                .or_else(|| opt.get("label").and_then(Value::as_str))
-                .or_else(|| opt.get("value").and_then(Value::as_str));
-            if let Some(text) = s
-                && text.to_ascii_lowercase().contains("(recommended)")
-            {
-                return Some(text.trim().to_string());
-            }
-        }
-        // 3. Explicit question default
-        if let Some(def) = q.get("default") {
-            if let Some(s) = def.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                return Some(s.to_string());
-            }
-            if let Some(arr) = def.as_array() {
-                let joined: Vec<&str> = arr
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !joined.is_empty() {
-                    return Some(joined.join(", "));
-                }
-            }
-        }
-    }
-    if let Some(def) = q.get("default") {
-        if let Some(b) = def.as_bool() {
-            return Some(if b { "Yes" } else { "No" }.to_string());
-        }
-        if let Some(s) = def.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(s.to_string());
-        }
-    }
-    None
+// Only a single, visible recommendation can select an action. Comparison
+// scores and pre-filled form values do not express an intent to proceed.
+fn is_recommendation(opt: &Value) -> bool {
+    opt["recommended"] == true
+        || opt
+            .as_str()
+            .or_else(|| opt["label"].as_str())
+            .or_else(|| opt["value"].as_str())
+            .is_some_and(|s| s.to_ascii_lowercase().contains("(recommended)"))
+}
+
+fn recommended_option(options: &[Value]) -> Option<&Value> {
+    let mut marked = options.iter().filter(|opt| is_recommendation(opt));
+    let best = marked.next()?;
+    marked.next().is_none().then_some(best)
 }
 
 fn looks_like_plaintext_clarification(raw: &str) -> bool {
@@ -973,14 +1059,42 @@ fn looks_like_plaintext_clarification(raw: &str) -> bool {
     .any(|needle| lower_all.contains(needle))
 }
 
-// An approval is never eligible for the timer, even if a provider also
-// recommends a choice or uses an older card without the explicit flag.
+fn has_invalid_requires_approval(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(has_invalid_requires_approval),
+        Value::Object(fields) => {
+            fields
+                .get("requires_approval")
+                .is_some_and(|v| !v.is_boolean())
+                || fields.values().any(has_invalid_requires_approval)
+        }
+        _ => false,
+    }
+}
+
+fn card_requires_approval(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(card_requires_approval),
+        Value::Object(fields) => {
+            fields.get("requires_approval").is_some_and(|v| v == true)
+                || fields.values().any(card_requires_approval)
+        }
+        _ => false,
+    }
+}
+
+fn grants_persistent_permission(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    lower.contains("always allow") || (lower.contains("automatic") && lower.contains("updates"))
+}
+
 fn needs_approval(raw: &str, blocks: &[Value]) -> bool {
     fn marked(value: &Value) -> bool {
         match value {
             Value::Array(items) => items.iter().any(marked),
             Value::Object(fields) => {
-                value["requires_approval"] == true || fields.values().any(marked)
+                fields.get("requires_approval").is_some_and(|v| v != false)
+                    || fields.values().any(marked)
             }
             _ => false,
         }
@@ -988,27 +1102,28 @@ fn needs_approval(raw: &str, blocks: &[Value]) -> bool {
     if blocks.iter().any(marked) {
         return true;
     }
-    let lower = raw.to_lowercase();
-    if lower.contains("always allow") || lower.contains("automatic ace updates") {
+    if grants_persistent_permission(raw) {
         return true;
     }
-    lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
-        matches!(
-            word,
-            "install"
-                | "reinstall"
-                | "uninstall"
-                | "installation"
-                | "deploy"
-                | "publish"
-                | "approval"
-                | "approve"
-                | "permission"
-                | "permissions"
-                | "authorize"
-                | "authorise"
-        )
-    })
+    raw.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| {
+            matches!(
+                word,
+                "install"
+                    | "reinstall"
+                    | "uninstall"
+                    | "installation"
+                    | "deploy"
+                    | "publish"
+                    | "approval"
+                    | "approve"
+                    | "permission"
+                    | "permissions"
+                    | "authorize"
+                    | "authorise"
+            )
+        })
 }
 
 // Some providers answer terse device status questions literally. Keep this
@@ -1040,151 +1155,247 @@ fn missing_install_offer(request: &str, answer: &str) -> bool {
             .any(|w| answer.contains(w)))
 }
 
+// Keep the status question fallback independent of inference. Echo only a simple
+// target supplied in the current question. Never select one from history.
+fn install_offer(request: &str, choices: &intent::Choices) -> String {
+    let question = request.trim_end_matches(['?', '.', ' ']);
+    let lower = question.to_ascii_lowercase();
+    let device = lower
+        .split_once(" on ")
+        .map(|(_, name)| {
+            name.strip_prefix("my ")
+                .or_else(|| name.strip_prefix("the "))
+                .unwrap_or(name)
+        })
+        .map(|name| &question[question.len() - name.len()..])
+        .filter(|name| {
+            !name.is_empty()
+                && name.len() <= 40
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "-_".contains(c))
+        });
+    let (label, target) = match device {
+        Some(name) => (format!("your {name}"), format!("my {name}")),
+        None => (
+            "the requested device".into(),
+            "the device I asked about".into(),
+        ),
+    };
+    let title = format!("Install the update on {label}?");
+    let mut card = json!({
+        "kind":"decision","requires_approval":true,"title":title,
+        "options":[
+            {"name":"Install the update","prompt":format!("Install the update we just discussed on {target} and verify it. Build first if needed.")},
+            {"name":"Leave it as is","prompt":format!("Leave the current installation on {target} unchanged.")}
+        ]
+    });
+    if device.is_some() {
+        let install = &mut card["options"][0];
+        install["requires_approval"] = json!(true);
+        install["summary"] = install["prompt"].clone();
+    }
+    if device.is_some()
+        && let Some((name, times)) = choices.card_choice(&title)
+        && let Some(options) = card["options"].as_array_mut()
+        && let Some(option) = options.iter_mut().find(|opt| opt["name"] == name)
+    {
+        option["recommended"] = json!(true);
+        option["recommended_summary"] = option["prompt"].clone();
+        card["summary"] = json!(format!(
+            "Based on your last {times} choices for this question."
+        ));
+    }
+    format!("\n\n```ace-ui\n{card}\n```")
+}
+
+// Sidebar only. A question can need the user even without a recommendation
+// or when Assumed Intent is off. This classification never arms a timer.
+fn asks_for_input(text: &str) -> bool {
+    if !text.contains("```") {
+        let last = text
+            .trim_end()
+            .lines()
+            .next_back()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        return looks_like_plaintext_clarification(text)
+            || (last.ends_with('?')
+                && [
+                    "can you confirm",
+                    "could you confirm",
+                    "may i ",
+                    "can i proceed",
+                    "do you approve",
+                ]
+                .iter()
+                .any(|prefix| last.starts_with(prefix)));
+    }
+    extract_ace_ui_blocks(text)
+        .iter()
+        .any(|card| match card["kind"].as_str() {
+            Some("decision") => card["options"].as_array().is_some_and(|o| !o.is_empty()),
+            Some("clarify") => card["questions"].as_array().is_some_and(|q| !q.is_empty()),
+            Some("plan") => true,
+            _ => false,
+        })
+}
+
 fn extract_pending_clarification(
     reply_text: &str,
     message_id: i64,
     timeout_minutes: u16,
     now: chrono::DateTime<Utc>,
 ) -> Option<PendingClarification> {
-    let proceed_at = now + assumed_intent_duration(timeout_minutes);
-    let blocks = extract_ace_ui_blocks(reply_text);
-    if needs_approval(reply_text, &blocks) {
+    if grants_persistent_permission(reply_text) {
         return None;
     }
-    for block in blocks {
-        let kind = block
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if kind == "clarify" {
-            let mut choices: Vec<(String, String)> = Vec::new();
-            if let Some(questions) = block.get("questions").and_then(Value::as_array) {
-                for (idx, q) in questions.iter().enumerate() {
-                    let label = q
-                        .get("label")
-                        .or_else(|| q.get("question"))
-                        .or_else(|| q.get("id"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("Question {}", idx + 1));
-                    choices.push((label, pick_recommended_option(q)?));
-                }
-            }
-            let explicit_summary = block
-                .get("recommended_summary")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let explicit_answer = block
-                .get("recommended_answer")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
-            let summary = if let Some(s) = explicit_summary {
-                truncate_chars(s, 120)
-            } else if !choices.is_empty() {
-                let joined = choices
-                    .iter()
-                    .map(|(_, v)| v.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                truncate_chars(&joined, 120)
-            } else {
-                "Proceed with recommended option".to_string()
-            };
-
-            let recommended_answer = if let Some(ans) = explicit_answer {
-                format!("Assumed intent (auto-proceeded after timeout with no reply): {ans}")
-            } else if !choices.is_empty() {
-                let bullets = choices
-                    .iter()
-                    .map(|(k, v)| format!("- {k}: {v}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                format!(
-                    "Assumed intent (auto-proceeded after timeout with no reply — using your recommended choices):\n{bullets}\n\nPlease proceed now."
-                )
-            } else {
+    let proceed_at = now + assumed_intent_duration(timeout_minutes);
+    let blocks = extract_ace_ui_blocks(reply_text);
+    if blocks.iter().any(has_invalid_requires_approval) {
+        return None;
+    }
+    match blocks.as_slice() {
+        [block] if block["kind"] == "decision" => {
+            let options = block["options"].as_array()?;
+            let is_approval_card = card_requires_approval(block);
+            if !is_approval_card && needs_approval(reply_text, &blocks) {
                 return None;
+            }
+            let best = if is_approval_card {
+                recommended_option(options).filter(|opt| opt["recommended"] == true)?
+            } else {
+                recommended_option(options)?
             };
-
-            return Some(PendingClarification {
+            let name = best["name"]
+                .as_str()
+                .or_else(|| best["title"].as_str())?
+                .trim();
+            if name.is_empty() {
+                return None;
+            }
+            if is_approval_card {
+                let title = block["title"].as_str()?.trim();
+                if title.is_empty() {
+                    return None;
+                }
+                // Derive the approval continuation strictly from the visible card,
+                // never from hidden button prompts.
+                let summary = best["recommended_summary"]
+                    .as_str()
+                    .filter(|s| best["recommended"] == true && !s.is_empty())
+                    .or_else(|| best["summary"].as_str())
+                    .unwrap_or("")
+                    .trim();
+                let any_opt_approval = options.iter().any(|o| o["requires_approval"] == true);
+                let approved = best["requires_approval"] == true
+                    || (block["requires_approval"] == true && !any_opt_approval);
+                let action = format!("{title}\n{name}\n{summary}");
+                if action.len() > MAX_MESSAGE_BYTES - 128 || action.contains('\0') {
+                    return None;
+                }
+                return Some(PendingClarification {
+                    message_id,
+                    approved,
+                    recommended_answer: format!(
+                        "Assumed intent (auto-proceeded after timeout with no reply)\n{}",
+                        action.trim_end()
+                    ),
+                    summary: truncate_chars(if summary.is_empty() { name } else { summary }, 120),
+                    proceed_at,
+                });
+            }
+            // The button prompt can contain extra instructions. Only resume
+            // with the choice and action the user could see during the timer.
+            let action = best["recommended_summary"]
+                .as_str()
+                .or_else(|| best["summary"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (answer, summary) = match action {
+                Some(action) => (format!("go with {name}. {action}"), action.to_owned()),
+                None => (format!("go with {name}."), name.to_owned()),
+            };
+            Some(PendingClarification {
                 message_id,
-                recommended_answer,
-                summary,
+                approved: false,
+                recommended_answer: format!(
+                    "Assumed intent (auto-proceeded after timeout with no reply): {answer}"
+                ),
+                summary: truncate_chars(&summary, 120),
                 proceed_at,
-            });
+            })
         }
-        if kind == "decision"
-            && let Some(opts) = block.get("options").and_then(Value::as_array)
-            && !opts.is_empty()
-        {
-            let best = opts
-                .iter()
-                .find(|o| o.get("recommended").and_then(Value::as_bool) == Some(true))
-                .or_else(|| {
-                    opts.iter()
-                        .filter(|o| {
-                            o["scores"]
-                                .as_array()
-                                .is_some_and(|scores| !scores.is_empty())
-                        })
-                        .max_by(|a, b| {
-                            let score = |v: &Value| -> f64 {
-                                let arr = v.get("scores").and_then(Value::as_array);
-                                match arr {
-                                    Some(items) if !items.is_empty() => {
-                                        items.iter().filter_map(Value::as_f64).sum::<f64>()
-                                            / (items.len() as f64)
-                                    }
-                                    _ => 0.0,
-                                }
-                            };
-                            score(a)
-                                .partial_cmp(&score(b))
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                })?;
-            let name = best
-                .get("name")
-                .or_else(|| best.get("title"))
-                .and_then(Value::as_str)
+        [block] if block["kind"] == "clarify" => {
+            if needs_approval(reply_text, &blocks) {
+                return None;
+            }
+            let mut answers = Vec::new();
+            let mut labels = Vec::new();
+            for (idx, q) in block["questions"].as_array()?.iter().enumerate() {
+                if !matches!(q["type"].as_str(), None | Some("choice" | "multi")) {
+                    return None;
+                }
+                let best = recommended_option(q["options"].as_array()?)?;
+                let choice = best
+                    .as_str()
+                    .or_else(|| best["label"].as_str())
+                    .or_else(|| best["value"].as_str())?
+                    .trim();
+                if choice.is_empty() {
+                    return None;
+                }
+                let label = q["label"]
+                    .as_str()
+                    .or_else(|| q["question"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Question {}", idx + 1));
+                answers.push(format!("- {label}: {choice}"));
+                labels.push(choice);
+            }
+            if answers.is_empty() {
+                return None;
+            }
+            let summary = block["recommended_summary"]
+                .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("the recommended option");
-            return Some(PendingClarification {
+                .map(str::to_owned)
+                .unwrap_or_else(|| labels.join(" · "));
+            Some(PendingClarification {
                 message_id,
+                approved: false,
                 recommended_answer: format!(
-                    "Assumed intent (auto-proceeded after timeout with no reply): go with {name}. Please proceed now."
+                    "Assumed intent (auto-proceeded after timeout with no reply): {summary}\n{}",
+                    answers.join("\n")
                 ),
-                summary: truncate_chars(&format!("Go with {name}"), 120),
+                summary: truncate_chars(&summary, 120),
                 proceed_at,
-            });
+            })
         }
+        [] if !reply_text.contains("```") && looks_like_plaintext_clarification(reply_text) => {
+            if needs_approval(reply_text, &blocks) {
+                return None;
+            }
+            let line = reply_text
+                .lines()
+                .map(str::trim)
+                .find(|l| l.to_ascii_lowercase().contains("i recommend "))?;
+            let summary = strip_markdown_inline(line);
+            Some(PendingClarification {
+                message_id,
+                approved: false,
+                recommended_answer: format!(
+                    "Assumed intent (auto-proceeded after timeout with no reply): {summary}"
+                ),
+                summary: truncate_chars(&summary, 120),
+                proceed_at,
+            })
+        }
+        _ => None,
     }
-
-    if looks_like_plaintext_clarification(reply_text)
-        && reply_text.to_ascii_lowercase().contains("recommend")
-    {
-        let summary = reply_text
-            .lines()
-            .map(str::trim)
-            .find(|l| l.to_ascii_lowercase().contains("recommend"))
-            .map(|l| truncate_chars(&strip_markdown_inline(l), 120))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Proceed with the agent's recommended option".to_string());
-        return Some(PendingClarification {
-            message_id,
-            recommended_answer: "Assumed intent (auto-proceeded after timeout with no reply). Please proceed with whichever option you think is best.".to_string(),
-            summary,
-            proceed_at,
-        });
-    }
-    None
 }
 
 fn sanitize_loop_config(mut lc: ChatLoopConfig) -> ChatLoopConfig {
@@ -1406,12 +1617,57 @@ async fn start_chat_loop(
     Ok(Json(json!({ "loop": lp, "chat": chat })))
 }
 
+#[derive(Deserialize)]
+struct StepRange {
+    first: usize,
+    last: usize,
+}
+
+async fn tool_output(
+    State(s): App,
+    Path((id, message)): Path<(Uuid, i64)>,
+    Query(range): Query<StepRange>,
+) -> Result<Json<Vec<(usize, String)>>, Error> {
+    Ok(Json(
+        s.store
+            .tool_outputs(id, message, range.first, range.last)
+            .map_err(internal)?,
+    ))
+}
+
+// Subscribe while holding the same lock that publishes handoffs and checks.
+// Recheck after each change because one main reply can become several workers.
+// Waiting for any one of them is sufficient since all must finish.
+async fn wait_for_request(s: &AppState, chat: Uuid, request: Uuid) {
+    loop {
+        let pending = s.chat_runs.lock().iter().find_map(|((id, _), run)| {
+            (*id == chat && *run.request.borrow() == request).then(|| run.request.subscribe())
+        });
+        let Some(mut pending) = pending else { return };
+        let _ = pending.changed().await;
+    }
+}
+
 async fn history(
     State(s): App,
     Path(id): Path<Uuid>,
     Query(page): Query<Page>,
-) -> Result<Json<Vec<ChatMessage>>, Error> {
+) -> Result<Response, Error> {
     find(&s, id)?;
+    if page.wait_ms > 0 {
+        let request = page
+            .request_id
+            .ok_or_else(|| bad("Waiting requires a request ID"))?;
+        // Stay below the CLI's HTTP timeout. Renewal only needs another
+        // idempotent history read, never another send.
+        let limit = std::time::Duration::from_millis(page.wait_ms.min(20_000));
+        if tokio::time::timeout(limit, wait_for_request(&s, id, request))
+            .await
+            .is_err()
+        {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+    }
     let mut messages = s
         .store
         .message_page(id, page.before, page.request_id)
@@ -1425,39 +1681,27 @@ async fn history(
             msg.activity = run.activity;
         }
     }
-    Ok(Json(messages))
+    drop(runs);
+    Ok(Json(messages).into_response())
 }
 async fn send(
     State(s): App,
-    axum::Extension(access): axum::Extension<crate::pairing::Access>,
     Path(id): Path<Uuid>,
     Json(req): Json<Send>,
 ) -> Result<Json<Value>, Error> {
-    let result = dispatch_locked(
-        s.clone(),
-        id,
-        req,
-        Origin::User(access.0),
-        &mut s.chat_runs.lock(),
-    )?;
+    let result = dispatch_locked(s.clone(), id, req, Origin::User, &mut s.chat_runs.lock())?;
     Ok(Json(result))
 }
 
 enum Origin {
-    User(Option<String>),
-    Clarification,
+    User,
+    Clarification { approved: bool },
     Schedule(Uuid),
 }
 
 #[cfg(test)]
 fn dispatch_turn(s: Arc<AppState>, id: Uuid, req: Send) -> Result<Value, Error> {
-    dispatch_locked(
-        s.clone(),
-        id,
-        req,
-        Origin::User(None),
-        &mut s.chat_runs.lock(),
-    )
+    dispatch_locked(s.clone(), id, req, Origin::User, &mut s.chat_runs.lock())
 }
 
 fn dispatch_locked(
@@ -1467,12 +1711,13 @@ fn dispatch_locked(
     origin: Origin,
     runs: &mut Workers,
 ) -> Result<Value, Error> {
-    let user_send = matches!(origin, Origin::User(_));
+    let user_send = matches!(origin, Origin::User);
     let Send {
         workspace_id,
         target,
         request_id,
         text: raw_text,
+        answer_to,
         dictated,
         task_id,
         new_task,
@@ -1507,6 +1752,31 @@ fn dispatch_locked(
     let launcher = installed(&s, &target)?;
     let c = find(&s, id)?;
     check_workspace(&s, &c, workspace_id)?;
+    let approved = matches!(origin, Origin::Clarification { approved: true });
+    let clarification = matches!(origin, Origin::Clarification { .. });
+    if let Some(message) = answer_to {
+        // The same lock protects timed approvals and save_turn's consumption
+        // of this question. An idempotent retry already returned above.
+        let unavailable = || {
+            err(
+                StatusCode::CONFLICT,
+                "This decision is no longer available. Review the latest reply.",
+            )
+        };
+        let (body, open) = s
+            .store
+            .card_reply(id, message, task_id)
+            .map_err(internal)?
+            .ok_or_else(unavailable)?;
+        let legacy_timed = s.store.timed_approval(id, message).map_err(internal)?;
+        if new_task
+            || (!open
+                && !(approved && legacy_timed)
+                && (legacy_timed || needs_approval("", &extract_ace_ui_blocks(&body))))
+        {
+            return Err(unavailable());
+        }
+    }
     if let Some(task) = task_id
         && !s.store.has_task(id, task).map_err(internal)?
     {
@@ -1524,7 +1794,8 @@ fn dispatch_locked(
     let active = runs
         .iter()
         .filter(|((chat, _), run)| *chat == id && run.cancel.is_some());
-    let (task_id, new_task) = if user_send && task_id.is_none() && !new_task {
+    let (task_id, new_task) = if user_send && task_id.is_none() && !new_task && answer_to.is_none()
+    {
         let candidates = active.clone().filter_map(|((_, key), run)| match key {
             RunId::Task(task) => Some((*task, run.subject.as_str())),
             RunId::Main(_) => None,
@@ -1607,8 +1878,11 @@ fn dispatch_locked(
         ));
     }
     // A specifically addressed adjustment must not cancel a sibling's question.
+    let mut answers_input = (user_send || clarification) && !new_task;
+    let mut answer_to = answer_to;
     if let Some(pending) = &c.pending_clarification
         && !new_task
+        && answer_to.is_none_or(|message| message == pending.message_id)
         && (task_id.is_none()
             || s.store
                 .task_for_reply(id, pending.message_id)
@@ -1618,12 +1892,33 @@ fn dispatch_locked(
         s.store
             .set_pending_clarification(id, None)
             .map_err(internal)?;
+        // When this countdown is at least as recent as any open needs_input prompt,
+        // clear only this timed message's marker and leave older unrelated prompts open.
+        // If a newer needs_input exists, keep answer_to as None so free-text clears it.
+        if answer_to.is_some()
+            || c.pending_inputs
+                .first()
+                .is_none_or(|latest| latest.message_id <= pending.message_id)
+        {
+            answer_to = Some(pending.message_id);
+        }
+        answers_input = true;
     }
     let mut instructions = String::new();
     let assumed_intent = c.assumed_intent.as_ref().filter(|ai| ai.enabled);
     if let Some(ai) = assumed_intent {
-        instructions.push_str(&format_assumed_intent_prompt(ai));
+        match origin {
+            Origin::User => instructions.push_str(&format_assumed_intent_prompt(ai)),
+            Origin::Clarification { approved: true } => instructions.push_str(
+                "\n\n[ACE Assumed Intent — approved]\nAssumed Intent is enabled for this chat, and the user either proceeded now or let the timeout elapse without cancelling or changing the displayed approval choice in the current message. Check that the same action, target, conditions and permissions still apply. Ignore hidden button prompts. If anything changed, is unclear, or requires additional permission beyond what was displayed, stop and ask. Otherwise carry out this choice once, verify it and report the result. Do not repeat completed work or start another countdown.",
+            ),
+            Origin::Clarification { approved: false } => instructions.push_str(
+                "\n\n[ACE Assumed Intent — continuation]\nThis automatic continuation grants no new permissions. Recheck the original request, current state and constraints. Carry out the displayed choice now within that scope, verify the result and report it. Do not repeat completed work or ask the same question again. If the action no longer applies or requires approval, stop and explain.",
+            ),
+            Origin::Schedule(_) => {}
+        }
     }
+    // One approval can resume its task, never launch a new autonomous loop.
     let active_loop_running = c
         .loop_config
         .as_ref()
@@ -1636,6 +1931,7 @@ fn dispatch_locked(
         });
     if let Some(ref lc) = c.loop_config
         && !active_loop_running
+        && !approved
     {
         // Follow-ups to an active conversation never launch a new autonomous loop.
         if !lc.clarify_before_run && c.active_message.is_none() && task_id.is_none() {
@@ -1648,6 +1944,8 @@ fn dispatch_locked(
                     text,
                     Assignment {
                         dictated,
+                        answers_input,
+                        answer_to,
                         ..Default::default()
                     },
                 )
@@ -1741,7 +2039,20 @@ fn dispatch_locked(
             instructions.push_str(&format_loop_prompt_instructions(lc));
         }
     }
-    let delegate = new_task || target.options.swarm || c.loop_config.is_some();
+    // Keep this separate from an explicit new_task. Automatic routing must
+    // preserve the usual handling of replies, corrections and decisions.
+    let fast_task = user_send
+        && task_id.is_none()
+        && !new_task
+        && answer_to.is_none()
+        && c.pending_clarification.is_none()
+        && c.attention != Some(ace_protocol::ChatAttention::NeedsInput)
+        && c.loop_config.is_none()
+        && !runs.keys().any(|(chat, _)| *chat == id)
+        && routing::single_workflow(text);
+    let existing_task = task_id;
+    let delegate =
+        new_task || fast_task || target.options.swarm || (c.loop_config.is_some() && !approved);
     let task_id = task_id.or_else(|| delegate.then(Uuid::new_v4));
     let reply = s
         .store
@@ -1752,19 +2063,17 @@ fn dispatch_locked(
             text,
             Assignment {
                 task_id,
+                new_task: existing_task.is_none() && task_id.is_some(),
                 adjusts,
                 dictated,
+                answers_input,
+                answer_to,
             },
         )
         .map_err(internal)?;
-    let update = match &origin {
-        Origin::User(Some(key)) if adjusts.is_none() && assumed_intent.is_some() => {
-            updates::for_request(&s, &c, key, text, reply)
-        }
-        _ => None,
-    };
     let task = Task {
-        routes: if user_send && task_id.is_none() {
+        request_id,
+        routes: if user_send && task_id.is_none() && answer_to.is_none() {
             routing::options(runs, id, &target, text)
         } else {
             routing::Options::default()
@@ -1777,8 +2086,7 @@ fn dispatch_locked(
         text: text.into(),
         dictated,
         instructions,
-        learn_preferences: user_send && assumed_intent.is_some(),
-        update,
+        assume_intent: user_send && assumed_intent.is_some(),
         adjustment: adjusts.is_some(),
     };
     if let Some(run) = runs.get_mut(&(id, RunId::for_reply(task_id, reply))) {
@@ -1814,8 +2122,8 @@ fn start_task(
     runs.insert(
         (id, RunId::for_reply(task.id, task.reply)),
         Run {
+            request: watch::channel(task.request_id).0,
             message: task.reply,
-            update_enabled: task.update.is_some(),
             schedule_id,
             activity: None,
             checking: false,
@@ -1889,6 +2197,7 @@ fn route_reply(
             ));
         }
         let delegated = Task {
+            request_id: task.request_id,
             routes: Default::default(),
             id: Some(worker),
             reply,
@@ -1898,12 +2207,7 @@ fn route_reply(
             text: scope.into(),
             dictated: task.dictated,
             instructions,
-            learn_preferences: task.learn_preferences,
-            update: if scopes.len() == 1 {
-                task.update.clone()
-            } else {
-                None
-            },
+            assume_intent: task.assume_intent,
             adjustment: false,
         };
         start_task(s, id, dir.to_path_buf(), delegated, runs, schedule_id);
@@ -1921,6 +2225,7 @@ fn spawn_task(
 ) {
     tokio::spawn(async move {
         let Task {
+            request_id,
             mut routes,
             id: task_id,
             reply,
@@ -1930,12 +2235,11 @@ fn spawn_task(
             text,
             dictated,
             instructions,
-            learn_preferences,
-            mut update,
+            assume_intent,
             adjustment,
         } = task;
         let key = (id, RunId::for_reply(task_id, reply));
-        let preferences = if learn_preferences {
+        let preferences = if assume_intent {
             match s.store.intent_history(id, task_id, history_before) {
                 Ok(turns) => intent::patterns(&turns),
                 Err(e) => {
@@ -1985,14 +2289,10 @@ fn spawn_task(
                     };
                     base + &instructions
                 };
-                if !is_check && let Some(p) = &update {
-                    prompt.push_str(&p.instructions);
-                }
                 let state = s.clone();
                 cli::run(
                     cli::Session {
                         port: s.port,
-                        update_ticket: update.as_ref().map(|p| p.ticket),
                         permissions: s.permissions.clone(),
                         source: cli::permissions::Source::Chat {
                             chat_id: id, task_id, message_id: message,
@@ -2022,18 +2322,19 @@ fn spawn_task(
                             cli::Output::Response(separator) => {
                                 if task_id.is_some() && run.message == message && offset > 0 {
                                     let snapshot = activity_history.response(offset);
-                                    s.store.set_task_progress(message, &snapshot)?;
+                                    s.store.set_task_progress(message, &snapshot, None)?;
                                     response = Some(snapshot);
                                 }
                                 separator
                             }
                             cli::Output::Summary(part) => {
                                 // Snapshot per reply so reconnects and late events are idempotent.
-                                if task_id.is_some() && run.message == message && summary.len() < 8192 {
+                                const MAX_SUMMARY: usize = 64 * 1024;
+                                if task_id.is_some() && run.message == message && summary.len() + 2 < MAX_SUMMARY {
                                     if !summary.is_empty() {
                                         summary.push_str("\n\n");
                                     }
-                                    let take = part.floor_char_boundary(part.len().min(8192usize.saturating_sub(summary.len())));
+                                    let take = part.floor_char_boundary(part.len().min(MAX_SUMMARY - summary.len()));
                                     summary.push_str(&part[..take]);
                                     s.store.set_reasoning_summary(message, &summary)?;
                                     let _ = s.events.send(ServerEvent::ChatSummary {
@@ -2048,8 +2349,8 @@ fn spawn_task(
                                 if run.message == message {
                                     let activity = event.step.activity;
                                     let progress = if task_id.is_some() {
-                                        let snapshot = activity_history.record_at(event, offset, summary.encode_utf16().count());
-                                        s.store.set_task_progress(message, &snapshot)?;
+                                        let (snapshot, output) = activity_history.record_at(event, offset, summary.encode_utf16().count());
+                                        s.store.set_task_progress(message, &snapshot, output)?;
                                         Some(snapshot)
                                     } else {
                                         None
@@ -2071,7 +2372,6 @@ fn spawn_task(
                                     .ok_or_else(|| anyhow::anyhow!("Missing adjustment"))?;
                                 message = adjusted.reply;
                                 latest_adjustment = Some(adjusted);
-                                update = None;
                                 is_check = false;
                                 offset = 0;
                                 preview_buf.clear();
@@ -2093,11 +2393,9 @@ fn spawn_task(
                         // a possible first token and stream normal replies immediately.
                         let text = if let Some(marker) = &handoff && offset == 0 {
                             prefix.push_str(text);
-                            if prefix.trim_start().starts_with(marker) {
+                            let candidate = prefix.trim_start();
+                            if candidate.starts_with(marker) || marker.starts_with(candidate) {
                                 anyhow::ensure!(prefix.len() <= 4096, "Routing response too long");
-                                return Ok(());
-                            }
-                            if prefix.len() <= marker.len() + 64 && marker.starts_with(prefix.trim()) {
                                 return Ok(());
                             }
                             prefix.as_str()
@@ -2121,7 +2419,7 @@ fn spawn_task(
                                 text.floor_char_boundary(text.len().min(1024 - preview_buf.len()));
                             preview_buf.push_str(&text[..take]);
                         }
-                        if !is_check && reply_buf.len() < 32_768 {
+                        if reply_buf.len() < 32_768 {
                             let take =
                                 text.floor_char_boundary(text.len().min(32_768 - reply_buf.len()));
                             reply_buf.push_str(&text[..take]);
@@ -2164,6 +2462,7 @@ fn spawn_task(
             {
                 if let Some(plan) = prefix.trim().strip_prefix(&marker) {
                     let task = Task {
+                        request_id,
                         routes: std::mem::take(&mut routes),
                         id: None,
                         reply: message,
@@ -2173,8 +2472,7 @@ fn spawn_task(
                         text: text.clone(),
                         dictated,
                         instructions: instructions.clone(),
-                        learn_preferences,
-                        update: update.clone(),
+                        assume_intent,
                         adjustment: false,
                     };
                     match route_reply(&s, id, &dir, task, plan.trim(), &mut runs) {
@@ -2229,7 +2527,7 @@ fn spawn_task(
                 && reply_buf.len() < 32_768
                 && missing_install_offer(request, &reply_buf)
             {
-                let offer = preferences.install_offer(request);
+                let offer = install_offer(request, &preferences);
                 if s.store.append_reply(message, &offer).is_ok() {
                     reply_buf.push_str(&offer);
                     has_ace_ui = true;
@@ -2242,6 +2540,9 @@ fn spawn_task(
                 && offset > 0
                 && let Some(ref ch) = current_chat
                 && reply_buf.len() < 32_768
+                // A timer reply must never start another countdown. Only an enabled
+                // user turn may arm one.
+                && latest_adjustment.as_ref().map_or(assume_intent, |t| t.assume_intent)
                 && ch.target == target
                 && ch.pending_clarification.is_none()
                 && let Some(ref ai) = ch.assumed_intent
@@ -2303,7 +2604,21 @@ fn spawn_task(
                     error =
                         Some("Agent exited without an answer. Check its login and model.".into());
                 }
-                if let Err(e) = s.store.finish_reply(message, status, error.as_deref()) {
+                // Timed routine choices use pending_clarification; approval cards
+                // keep `needs_input` open until answered or auto-approved so direct
+                // taps stay available and multi-device replay protection holds.
+                let is_approval_card = needs_approval("", &extract_ace_ui_blocks(&reply_buf));
+                let needs_input = (armed_clarification.is_none() || is_approval_card)
+                    && status == ReplyStatus::Completed
+                    && (asks_for_input(&reply_buf)
+                        // A long answer may put its decision after the bounded
+                        // prefix used for Assumed Intent. Inspect the saved end
+                        // for display only, without making it eligible to run.
+                        || (reply_buf.len() >= 32_765 && s.store.reply_tail(message).is_ok_and(|tail| asks_for_input(&tail))));
+                if let Err(e) =
+                    s.store
+                        .finish_reply_with_input(message, status, error.as_deref(), needs_input)
+                {
                     tracing::error!("Cannot finish turn: {e}");
                 }
                 if runs
@@ -2321,7 +2636,12 @@ fn spawn_task(
                 .filter(|t| !t.is_empty());
             let summary = if let Some((mins, ref pending)) = armed_clarification {
                 Some(format!(
-                    "Input needed (auto-proceeding in {mins}m): {}",
+                    "{} (auto-proceeding in {mins}m): {}",
+                    if pending.approved {
+                        "Approval needed"
+                    } else {
+                        "Input needed"
+                    },
                     pending.summary
                 ))
             } else if turn_done {
@@ -2520,6 +2840,7 @@ mod tests {
     #[cfg(unix)]
     mod tasks {
         use super::*;
+        use ace_protocol::ChatMessage;
         use std::time::Duration;
 
         struct Fixture {
@@ -2553,7 +2874,7 @@ mod tests {
                                 esac ;;
                             *) echo "no preference" ;;
                         esac ;;
-                    *"Installed on my fold?"*) echo "No. Your Fold has v2.19.0. The changes haven't been installed yet." ;;
+                    *"Installed on my Studio?"*) echo "No. Your Studio has v2.19.0. The changes haven't been installed yet." ;;
                     *"main ACE chat"*"Sort contacts. Audit logs."*)
                         printf '%s' "$1" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p'
                         echo '{"split_before":["Audit logs."]}' ;;
@@ -2562,7 +2883,7 @@ mod tests {
                     *"ACE task subagent"*"Audit logs."*"ACE parallel work"*) echo audited ;;
                     *"Why did this fail?"*)
                         case "$1" in
-                            *"repair and verification"*"diagnosis only"*"timeout cannot grant permission"*) ;;
+                            *"repair and verification"*"diagnosis only"*"auto-approval countdown"*"persistent or automatic-update grants"*) ;;
                             *) echo diagnosis; exit ;;
                         esac
                         case "$1" in
@@ -2570,6 +2891,9 @@ mod tests {
                             *"main ACE chat"*) printf '%s\n' "$1" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' ;;
                             *"ACE task subagent"*) echo repaired ;;
                         esac ;;
+                    *"ACE task subagent"*"Implement and test offline search"*"ACE completion check:"*) echo checked ;;
+                    *"ACE task subagent"*"Implement and test offline search"*"[ACE Assumed Intent"*) echo implemented ;;
+                    *"main ACE chat"*"Implement and test offline search"*) echo estimated ;;
                     *"ACE completion check:"*) echo verified; sleep 20 ;;
                     *"main ACE chat"*"90 seconds"*"what is this?") test -z "$ACE_TASK_ID" && echo "inline answer" ;;
                     *"main ACE chat"*"90 seconds"*"Fix the typo")
@@ -2606,6 +2930,7 @@ mod tests {
                     self.chat.id,
                     Send {
                         workspace_id: None,
+                        answer_to: None,
                         target: self.chat.target.clone(),
                         request_id: key,
                         text: text.into(),
@@ -2766,6 +3091,7 @@ mod tests {
                     moved.id,
                     Send {
                         workspace_id: Some(workspace_id),
+                        answer_to: None,
                         target: moved.target.clone(),
                         text: "where".into(),
                         request_id: Uuid::new_v4(),
@@ -2884,6 +3210,7 @@ mod tests {
                 id,
                 Some(&PendingClarification {
                     message_id: 1,
+                    approved: false,
                     recommended_answer: "Proceed".into(),
                     summary: "Choose an option".into(),
                     proceed_at: Utc::now(),
@@ -3017,17 +3344,6 @@ mod tests {
         #[tokio::test]
         async fn install_offer_needs_an_explicit_reply_with_either_intent_setting() {
             let f = Fixture::new().await;
-            for request in [
-                "Install the latest build on my phone",
-                "Install the update on my Fold",
-            ] {
-                let db = &f.state.store;
-                let id = db
-                    .start_turn(f.chat.id, &f.chat.target, Uuid::new_v4(), request)
-                    .unwrap();
-                db.append_reply(id, "Done").unwrap();
-                db.finish_reply(id, ReplyStatus::Completed, None).unwrap();
-            }
             for enabled in [false, true] {
                 f.state
                     .store
@@ -3039,7 +3355,7 @@ mod tests {
                         },
                     )
                     .unwrap();
-                let reply = f.submit("Installed on my fold?", Uuid::new_v4()).unwrap();
+                let reply = f.submit("Installed on my Studio?", Uuid::new_v4()).unwrap();
                 let h = f
                     .wait_for(|h| {
                         h.last().is_some_and(|m| {
@@ -3052,7 +3368,7 @@ mod tests {
                 let cards = extract_ace_ui_blocks(answer);
                 assert_eq!(cards.len(), 1);
                 assert_eq!(cards[0]["requires_approval"], true);
-                assert_eq!(cards[0]["options"][0]["recommended"] == true, enabled);
+                assert!(cards[0]["options"][0]["recommended"].is_null());
                 assert!(
                     find(&f.state, f.chat.id)
                         .unwrap()
@@ -3063,15 +3379,77 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn local_delegation_preserves_intent_checks_and_active_routing() {
+            let f = Fixture::new().await;
+            let db = &f.state.store;
+            db.set_assumed_intent(
+                f.chat.id,
+                &AssumedIntentConfig {
+                    enabled: true,
+                    timeout_minutes: 15,
+                },
+            )
+            .unwrap();
+            let text = "Implement and test offline search";
+            let key = Uuid::new_v4();
+            let first = f.submit(text, key).unwrap();
+            assert!(first["task_id"].is_string());
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                wait_for_request(&f.state, f.chat.id, key),
+            )
+            .await
+            .unwrap();
+            let replies = db.message_page(f.chat.id, None, Some(key)).unwrap();
+            assert_eq!(replies.len(), 3);
+            assert_eq!(replies[1].text.trim(), "implemented");
+            assert_eq!(replies[2].text.trim(), "checked");
+            assert_eq!(f.submit(text, key).unwrap()["task_id"], first["task_id"]);
+            db.set_assumed_intent(
+                f.chat.id,
+                &AssumedIntentConfig {
+                    enabled: false,
+                    timeout_minutes: 15,
+                },
+            )
+            .unwrap();
+            let hold = f.submit("new task hold", Uuid::new_v4()).unwrap();
+            let next = Uuid::new_v4();
+            assert!(f.submit(text, next).unwrap().get("task_id").is_none());
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                wait_for_request(&f.state, f.chat.id, next),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                db.message_page(f.chat.id, None, Some(next)).unwrap()[1]
+                    .text
+                    .trim(),
+                "estimated"
+            );
+            f.stop(hold["message_id"].as_i64().unwrap(), false)
+                .await
+                .unwrap();
+            f.wait_for(|h| h[4].status == ReplyStatus::Stopped).await;
+        }
+
+        #[tokio::test]
         async fn multiple_workers_share_one_request_and_keep_separate_checks_and_history() {
             let f = Fixture::new().await;
             let db = &f.state.store;
             let key = Uuid::new_v4();
             let text = "Sort contacts. Audit logs.";
             let first = f.submit(text, key).unwrap();
-            let h = f
-                .wait_for(|h| h.len() == 5 && h.iter().all(|m| m.status == ReplyStatus::Completed))
-                .await;
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                wait_for_request(&f.state, f.chat.id, key),
+            )
+            .await
+            .unwrap();
+            let h = db.messages(f.chat.id, None).unwrap();
+            assert_eq!(h.len(), 5);
+            assert!(h.iter().all(|m| m.status == ReplyStatus::Completed));
             assert_eq!(h[0].text, text);
             assert!(h[0].task_id.is_none());
             assert_eq!(h[1].id, first["message_id"]);
@@ -3146,7 +3524,7 @@ mod tests {
             db.set_completion_check(f.chat.id, false).unwrap();
             let first = f.submit("new task first", Uuid::new_v4()).unwrap();
             let key = Uuid::new_v4();
-            let spoken = send(State(f.state.clone()), axum::Extension(crate::pairing::Access(None)), Path(f.chat.id),
+            let spoken = send(State(f.state.clone()), Path(f.chat.id),
                 Json(serde_json::from_value(json!({
                     "provider":"custom", "launcher":"fixture", "text":"spoken", "new_task":true, "dictated":true, "request_id":key
                 })).unwrap())).await.unwrap().0;
@@ -3188,6 +3566,7 @@ mod tests {
                     f.chat.id,
                     Send {
                         workspace_id: None,
+                        answer_to: None,
                         target: f.chat.target.clone(),
                         text: "resume".into(),
                         request_id: Uuid::new_v4(),
@@ -3276,13 +3655,208 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn switching_target_during_subagent_locks_running_task_and_applies_to_next_turn() {
+            let f = Fixture::new().await;
+            let started = f.dir.join("gated-started");
+            let release = f.dir.join("gated-release");
+            let gated_script = format!(
+                r#"model="$2"; prompt="$3"
+                case "$prompt" in
+                    *"ACE completion check:"*) echo "gated-check:$model" ;;
+                    *)
+                        : > '{started}'
+                        i=0
+                        while [ ! -f '{release}' ] && [ "$i" -lt 250 ]; do
+                            sleep 0.02
+                            i=$((i + 1))
+                        done
+                        echo "gated-run:$model"
+                        ;;
+                esac"#,
+                started = started.display(),
+                release = release.display(),
+            );
+            let alt_script = r#"model="$2"; echo "alt-run:$model""#;
+            for (id, script) in [("gated", gated_script.as_str()), ("alt", alt_script)] {
+                let launcher = serde_json::from_value(json!({
+                    "provider": "custom",
+                    "label": id,
+                    "command": ["/bin/sh", "-c", script, id],
+                    "model_flag": "--model"
+                }))
+                .unwrap();
+                f.state.launchers.lock().insert(id.into(), launcher);
+            }
+            f.state
+                .providers
+                .lock()
+                .iter_mut()
+                .find(|p| p.kind == AgentProviderKind::Antigravity)
+                .unwrap()
+                .installed = true;
+
+            let gated: ChatTarget = serde_json::from_value(json!({
+                "provider": "custom", "launcher": "gated", "model": "model-a"
+            }))
+            .unwrap();
+            let agy_full: ChatTarget = serde_json::from_value(json!({
+                "provider": "antigravity", "model": "gemini-4-neon-xhigh", "mode": "full-access"
+            }))
+            .unwrap();
+            let agy_default: ChatTarget = serde_json::from_value(json!({
+                "provider": "antigravity", "model": "gemini-4-carbon-medium", "mode": "default"
+            }))
+            .unwrap();
+            let alt: ChatTarget = serde_json::from_value(json!({
+                "provider": "custom", "launcher": "alt", "model": "model-b"
+            }))
+            .unwrap();
+
+            assert_eq!(
+                change(State(f.state.clone()), Path(Uuid::new_v4()), Json(alt.clone()))
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::NOT_FOUND
+            );
+
+            let chat = change(State(f.state.clone()), Path(f.chat.id), Json(gated.clone()))
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(chat.target, gated);
+
+            let first = dispatch_turn(
+                f.state.clone(),
+                f.chat.id,
+                Send {
+                    workspace_id: None,
+                    answer_to: None,
+                    target: gated.clone(),
+                    request_id: Uuid::new_v4(),
+                    text: "gated work".into(),
+                    dictated: false,
+                    task_id: None,
+                    new_task: true,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let first_task: Uuid = serde_json::from_value(first["task_id"].clone()).unwrap();
+            let first_reply = first["message_id"].as_i64().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !started.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // Switching into and out of Antigravity Full access or to another
+            // provider/model must succeed while a subagent is running.
+            for next in [&agy_full, &agy_default, &alt] {
+                let updated = change(State(f.state.clone()), Path(f.chat.id), Json(next.clone()))
+                    .await
+                    .unwrap()
+                    .0;
+                assert_eq!(updated.target, *next);
+                assert_eq!(updated.active_subagents, 1);
+            }
+            assert_eq!(
+                f.state
+                    .chat_runs
+                    .lock()
+                    .get(&(f.chat.id, RunId::Task(first_task)))
+                    .unwrap()
+                    .target,
+                gated
+            );
+
+            // Adjusting a locked subagent under different chat settings still requires matching settings.
+            let mismatch = dispatch_turn(
+                f.state.clone(),
+                f.chat.id,
+                Send {
+                    workspace_id: None,
+                    answer_to: None,
+                    target: alt.clone(),
+                    request_id: Uuid::new_v4(),
+                    text: "adjust gated".into(),
+                    dictated: false,
+                    task_id: Some(first_task),
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(mismatch.0, StatusCode::CONFLICT);
+            assert_eq!(mismatch.1.0["choose_task"], true);
+
+            // A new turn runs immediately on the new target while the first stays locked.
+            let second = dispatch_turn(
+                f.state.clone(),
+                f.chat.id,
+                Send {
+                    workspace_id: None,
+                    answer_to: None,
+                    target: alt.clone(),
+                    request_id: Uuid::new_v4(),
+                    text: "alt work".into(),
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let second_reply = second["message_id"].as_i64().unwrap();
+            let h = f
+                .wait_for(|h| {
+                    h.iter()
+                        .any(|m| m.id == second_reply && m.status == ReplyStatus::Completed)
+                })
+                .await;
+            let second_msg = h.iter().find(|m| m.id == second_reply).unwrap();
+            assert_eq!(second_msg.text.trim(), "alt-run:model-b");
+            assert_eq!(second_msg.target, alt);
+            assert_eq!(
+                h.iter().find(|m| m.id == first_reply).unwrap().status,
+                ReplyStatus::Running
+            );
+
+            std::fs::write(&release, "").unwrap();
+            let h = f
+                .wait_for(|h| {
+                    h.iter().any(|m| {
+                        m.role == "check"
+                            && m.task_id == Some(first_task)
+                            && m.status == ReplyStatus::Completed
+                    })
+                })
+                .await;
+            let first_msg = h.iter().find(|m| m.id == first_reply).unwrap();
+            let check_msg = h
+                .iter()
+                .find(|m| m.role == "check" && m.task_id == Some(first_task))
+                .unwrap();
+            assert_eq!(first_msg.text.trim(), "gated-run:model-a");
+            assert_eq!(first_msg.target, gated);
+            assert_eq!(check_msg.text.trim(), "gated-check:model-a");
+            assert_eq!(check_msg.target, gated);
+            assert_eq!(find(&f.state, f.chat.id).unwrap().target, alt);
+        }
+
+        #[tokio::test]
         async fn only_an_explicit_restart_can_replace_a_one_shot_worker() {
             let f = Fixture::new().await;
             f.state
                 .store
                 .set_completion_check(f.chat.id, false)
                 .unwrap();
-            let active = f.submit("new task hold", Uuid::new_v4()).unwrap();
+            let original = Uuid::new_v4();
+            let active = f.submit("new task hold", original).unwrap();
+            let mut waiting = std::pin::pin!(wait_for_request(&f.state, f.chat.id, original));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
             f.wait_for(|h| h[1].text.contains("progress")).await;
             let key = Uuid::new_v4();
             let err = f.submit("Use blue instead", key).unwrap_err();
@@ -3296,6 +3870,7 @@ mod tests {
             })).unwrap())
             };
             let sent = submit(key).unwrap();
+            assert!(futures_util::poll!(&mut waiting).is_ready());
             assert_eq!(sent["message_id"], submit(key).unwrap()["message_id"]);
             assert_eq!(sent["task_id"], active["task_id"]);
             assert_eq!(submit(Uuid::new_v4()).unwrap_err().0, StatusCode::CONFLICT);
@@ -3402,9 +3977,94 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_questions_are_independent_of_auto_proceed() {
+        for card in [
+            r#"{"kind":"clarify","questions":[{"label":"Title","type":"text"}]}"#,
+            r#"{"kind":"decision","requires_approval":true,"options":[{"name":"Yes"},{"name":"No"}]}"#,
+            r#"{"kind":"plan","steps":[{"title":"Check"}]}"#,
+        ] {
+            let reply = format!("```ace-ui\n{card}\n```");
+            assert!(asks_for_input(&reply));
+            assert!(extract_pending_clarification(&reply, 1, 1, Utc::now()).is_none());
+        }
+        assert!(asks_for_input("Which option would you prefer?"));
+        assert!(asks_for_input("Can you confirm the branch?"));
+        for text in [
+            "All done. Anything else?",
+            "```ace-ui\ninvalid\n```",
+            "```ace-ui\n{\"kind\":\"decision\",\"options\":[]}\n```",
+            "```ace-ui\n{\"kind\":\"findings\",\"title\":\"Review\"}\n```",
+        ] {
+            assert!(!asks_for_input(text));
+        }
+    }
+
+    #[test]
+    fn first_device_offer_waits_until_a_recommendation_exists() {
+        let now = Utc::now();
+        for (description, device) in [
+            ("my phone", "phone"),
+            ("the tablet", "tablet"),
+            ("Build-7", "Build-7"),
+            ("my Lab_2", "Lab_2"),
+        ] {
+            let card = install_offer(
+                &format!("Installed on {description}?"),
+                &intent::Choices::default(),
+            );
+            // First status offer has no recommendation yet, so Assumed Intent waits.
+            assert!(extract_pending_clarification(&card, 18, 15, now).is_none());
+
+            // Once a recommendation is added (e.g. from repeated choices), Assumed
+            // Intent automatically arms an approval countdown using the visible card.
+            let mut data = extract_ace_ui_blocks(&card).remove(0);
+            data["options"][0]["recommended"] = json!(true);
+            data["options"][0]["recommended_summary"] = data["options"][0]["summary"].clone();
+            let wrap = |v: &Value| format!("```ace-ui\n{v}\n```");
+            let pending = extract_pending_clarification(&wrap(&data), 18, 15, now).unwrap();
+            assert!(pending.approved);
+            assert!(pending.recommended_answer.contains(&format!("my {device}")));
+            assert!(pending.summary.contains(&format!("my {device}")));
+
+            // If the non-approval option is recommended instead, it arms as a routine choice.
+            data["options"][0]["recommended"] = json!(false);
+            data["options"][1]["recommended"] = json!(true);
+            let leave = extract_pending_clarification(&wrap(&data), 18, 15, now).unwrap();
+            assert!(!leave.approved);
+        }
+        for q in ["Is it installed?", "Installed on my phone and computer?"] {
+            let reply = install_offer(q, &intent::Choices::default());
+            assert!(extract_ace_ui_blocks(&reply)[0]["options"][0]["requires_approval"].is_null());
+        }
+    }
+
+    #[test]
+    fn approval_card_with_recommendation_arms_using_only_visible_action() {
+        let now = Utc::now();
+        let card = r#"```ace-ui
+{"kind":"decision","requires_approval":true,"title":"Share proof?","options":[{"name":"Send","recommended":true,"recommended_summary":"Editor only","prompt":"Hidden text"},{"name":"Wait"}]}
+```"#;
+        let approval = extract_pending_clarification(card, 7, 15, now).unwrap();
+        assert!(approval.approved);
+        assert_eq!(approval.message_id, 7);
+        assert_eq!(approval.summary, "Editor only");
+        assert!(approval.recommended_answer.contains("Share proof?\nSend\nEditor only"));
+        assert!(!approval.recommended_answer.contains("Hidden text"));
+        for rejected in [
+            card.replace(r#""title":"Share proof?","#, ""),
+            card.replace("recommended\":true", "recommended\":false"),
+            card.replace("\"Wait\"", "\"Wait\",\"recommended\":true"),
+            card.replace("Editor only", "Always allow updates"),
+            format!("{card}\n{card}"),
+        ] {
+            assert!(extract_pending_clarification(&rejected, 7, 15, now).is_none());
+        }
+    }
+
+    #[test]
     fn extracts_assumed_intent_clarifications_without_false_positives() {
         let now = Utc::now();
-        // 1. Structured GenUI clarify block with recommended option
+        // Structured clarification with a recommended option
         let clarify = r#"Quick check before I edit the DB:
 
 ```ace-ui
@@ -3415,21 +4075,34 @@ mod tests {
         assert_eq!(p.summary, "Migrate to PostgreSQL");
         assert!(p.recommended_answer.contains("PostgreSQL"));
 
-        // 2. Structured GenUI decision block picks highest score
+        // The timer resumes with the displayed action, not the hidden button prompt.
         let decision = r#"```ace-ui
-{"kind":"decision","title":"Queue backend","options":[{"name":"Redis","scores":[3,2]},{"name":"pg-boss","scores":[5,5]}]}
+{"kind":"decision","title":"Queue backend","options":[{"name":"Redis"},{"name":"pg-boss","recommended":true,"recommended_summary":"Use the existing database","prompt":"Hidden extra work"}]}
 ```"#;
         let d = extract_pending_clarification(decision, 8, 15, now).unwrap();
-        assert!(d.summary.contains("pg-boss"));
-        assert!(d.recommended_answer.contains("pg-boss"));
+        assert_eq!(d.summary, "Use the existing database");
+        assert!(d.recommended_answer.contains("go with pg-boss"));
+        assert!(d.recommended_answer.contains(&d.summary));
+        assert!(!d.recommended_answer.contains("Hidden extra work"));
+        for ambiguous in [
+            decision.replace(r#""name":"Redis""#, r#""name":"Redis","recommended":true"#),
+            decision.replace(r#""recommended":true"#, r#""scores":[5,5]"#),
+            decision.replace(
+                r#""recommended":true"#,
+                r#""recommended":true,"requires_approval":"true""#,
+            ),
+            format!("{decision}\n{clarify}"),
+        ] {
+            assert!(extract_pending_clarification(&ambiguous, 8, 15, now).is_none());
+        }
 
-        // 3. Plain-text clarification question with recommendation
+        // Plain-text clarification question with recommendation
         let plain = "Before I proceed, which approach do you prefer? I recommend using incremental migrations.";
         let q = extract_pending_clarification(plain, 9, 20, now).unwrap();
         assert!(q.summary.contains("incremental migrations"));
 
         for approval in [
-            "Should I install the update on your Fold?",
+            "Should I install the update on your phone?",
             "Should I always allow ACE updates on your phone?",
             "Should I enable automatic ACE updates?",
             "Would you like me to install it? I recommend proceeding.",
@@ -3449,17 +4122,449 @@ mod tests {
             assert!(extract_pending_clarification(approval, 1, 1, now).is_none());
         }
         for (q, a) in [
-            ("Installed on my Fold?", "Yes."),
-            ("Installed on my Fold?", "No. Should I install it?"),
-            ("Installed on my Fold? Status only.", "No."),
+            ("Installed on my phone?", "Yes."),
+            ("Installed on my phone?", "No. Should I install it?"),
+            ("Installed on my phone? Status only.", "No."),
             ("Does it work?", "No."),
         ] {
             assert!(!missing_install_offer(q, a));
         }
-        // 4. Normal completion ending with a polite closing MUST NOT arm timer
+        // A polite closing should never arm the timer.
         let normal =
             "All 47 tests pass and the patch is deployed. Let me know if you need anything else?";
         assert!(extract_pending_clarification(normal, 10, 30, now).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dismiss_needs_input_broadcasts_and_blocks_approval_replay() {
+        let dir = std::env::temp_dir().join(format!("ace-dismiss-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let state =
+            AppState::initialize(&dir.join("test.db"), 0, dir.display().to_string(), None).unwrap();
+        let launcher = serde_json::from_value(json!({
+            "provider": "custom", "label": "Fixture", "command": ["/bin/true"]
+        }))
+        .unwrap();
+        state.launchers.lock().insert("fixture".into(), launcher);
+        let req = serde_json::from_value(json!({
+            "workspace_id": state.scratch_id, "provider": "custom", "launcher": "fixture"
+        }))
+        .unwrap();
+        let chat = create(State(state.clone()), Json(req)).await.unwrap().0;
+        let reply = state
+            .store
+            .start_turn(chat.id, &chat.target, Uuid::new_v4(), "offer")
+            .unwrap();
+        state
+            .store
+            .append_reply(
+                reply,
+                "```ace-ui\n{\"kind\":\"decision\",\"requires_approval\":true,\"title\":\"Deploy?\",\"options\":[{\"name\":\"Deploy\"},{\"name\":\"Skip\"}]}\n```",
+            )
+            .unwrap();
+        state
+            .store
+            .finish_reply_with_input(reply, ReplyStatus::Completed, None, true)
+            .unwrap();
+
+        let mut events = state.events.subscribe();
+        let updated = dismiss_needs_input(
+            State(state.clone()),
+            Path(chat.id),
+            Some(Json(DismissNeedsInput {
+                message_id: Some(reply),
+                message_ids: None,
+            })),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(updated.pending_inputs.is_empty());
+        assert_eq!(updated.attention, None);
+        let ServerEvent::ChatUpdated(evt) = events.try_recv().unwrap() else {
+            panic!("expected ChatUpdated broadcast on dismiss")
+        };
+        assert_eq!(evt.id, chat.id);
+        assert!(evt.pending_inputs.is_empty());
+
+        // Empty message_ids or specifying both message_id and message_ids must fail with 400.
+        assert_eq!(
+            dismiss_needs_input(
+                State(state.clone()),
+                Path(chat.id),
+                Some(Json(DismissNeedsInput {
+                    message_id: None,
+                    message_ids: Some(Vec::new()),
+                })),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            dismiss_needs_input(
+                State(state.clone()),
+                Path(chat.id),
+                Some(Json(DismissNeedsInput {
+                    message_id: Some(reply),
+                    message_ids: Some(vec![reply]),
+                })),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Replaying the dismissed approval card is rejected with 409 Conflict.
+        let replay = dispatch_turn(
+            state.clone(),
+            chat.id,
+            Send {
+                workspace_id: None,
+                target: chat.target.clone(),
+                request_id: Uuid::new_v4(),
+                text: "Go with Deploy.".into(),
+                answer_to: Some(reply),
+                dictated: false,
+                task_id: None,
+                new_task: false,
+                replace_message_id: None,
+            },
+        );
+        assert_eq!(replay.unwrap_err().0, StatusCode::CONFLICT);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unmarked_decision_card_with_approval_keywords_never_arms_routine_timer() {
+        let now = Utc::now();
+        for unmarked in [
+            r#"Should I install this patch now?
+```ace-ui
+{"kind":"decision","title":"Next step","options":[{"name":"Install now","recommended":true,"recommended_summary":"Install the patch"},{"name":"Skip"}]}
+```"#,
+            r#"```ace-ui
+{"kind":"decision","title":"Deploy to production?","options":[{"name":"Deploy","recommended":true},{"name":"Wait"}]}
+```"#,
+            r#"```ace-ui
+{"kind":"decision","requires_approval":false,"title":"Grant permission","options":[{"name":"Approve","recommended":true},{"name":"Deny"}]}
+```"#,
+        ] {
+            assert!(
+                extract_pending_clarification(unmarked, 11, 15, now).is_none(),
+                "expected refusal for: {unmarked}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn card_reply_works_after_target_switch_while_timers_stay_target_locked() {
+        let dir = std::env::temp_dir().join(format!("ace-card-switch-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let state =
+            AppState::initialize(&dir.join("test.db"), 0, dir.display().to_string(), None).unwrap();
+        for id in ["alpha", "beta"] {
+            let launcher = serde_json::from_value(json!({
+                "provider": "custom", "label": id, "command": ["/bin/sh", "-c", "echo ok"]
+            }))
+            .unwrap();
+            state.launchers.lock().insert(id.into(), launcher);
+        }
+        let alpha: ChatTarget = serde_json::from_value(json!({
+            "provider": "custom", "launcher": "alpha"
+        }))
+        .unwrap();
+        let beta: ChatTarget = serde_json::from_value(json!({
+            "provider": "custom", "launcher": "beta"
+        }))
+        .unwrap();
+        let chat = create(
+            State(state.clone()),
+            Json(serde_json::from_value(json!({
+                "workspace_id": state.scratch_id,
+                "provider": "custom",
+                "launcher": "alpha",
+                "completion_check": false,
+                "assumed_intent": { "enabled": true, "timeout_minutes": 15 }
+            }))
+            .unwrap()),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        // Create a completed approval card and a completed routine card under `alpha`.
+        let approval_reply = state
+            .store
+            .start_turn(chat.id, &alpha, Uuid::new_v4(), "offer")
+            .unwrap();
+        state
+            .store
+            .append_reply(
+                approval_reply,
+                "```ace-ui\n{\"kind\":\"decision\",\"requires_approval\":true,\"title\":\"Deploy?\",\"options\":[{\"name\":\"Deploy\",\"recommended\":true},{\"name\":\"Skip\"}]}\n```",
+            )
+            .unwrap();
+        state
+            .store
+            .finish_reply_with_input(approval_reply, ReplyStatus::Completed, None, true)
+            .unwrap();
+        let due = Utc::now() - chrono::Duration::seconds(1);
+        let routine_reply = state
+            .store
+            .start_turn(chat.id, &alpha, Uuid::new_v4(), "layout")
+            .unwrap();
+        state
+            .store
+            .append_reply(
+                routine_reply,
+                "```ace-ui\n{\"kind\":\"decision\",\"title\":\"Layout\",\"options\":[{\"name\":\"Compact\",\"recommended\":true},{\"name\":\"Full\"}]}\n```",
+            )
+            .unwrap();
+        state
+            .store
+            .finish_reply_with_input(routine_reply, ReplyStatus::Completed, None, false)
+            .unwrap();
+        state
+            .store
+            .set_pending_clarification(
+                chat.id,
+                Some(&PendingClarification {
+                    message_id: routine_reply,
+                    approved: false,
+                    recommended_answer: "go with Compact.".into(),
+                    summary: "Compact".into(),
+                    proceed_at: due,
+                }),
+            )
+            .unwrap();
+
+        // Switch the chat's active model/launcher to `beta`.
+        let switched = change(State(state.clone()), Path(chat.id), Json(beta.clone()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(switched.target, beta);
+
+        // Auto-proceeding the due routine countdown must fail because settings changed,
+        // and must restore `needs_input` on `routine_reply` so the card stays open!
+        process_due_clarifications(&state).await;
+        let after_due = find(&state, chat.id).unwrap();
+        assert!(after_due.pending_clarification.is_none());
+        assert!(
+            after_due
+                .pending_inputs
+                .iter()
+                .any(|p| p.message_id == routine_reply),
+            "expected routine_reply to regain needs_input after failed auto-proceed"
+        );
+
+        // Manual click on both cards now succeeds under `beta`, and replay on approval still returns 409.
+        assert!(
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: beta.clone(),
+                    request_id: Uuid::new_v4(),
+                    text: "Go with Compact.".into(),
+                    answer_to: Some(routine_reply),
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .is_ok()
+        );
+        assert!(
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: beta.clone(),
+                    request_id: Uuid::new_v4(),
+                    text: "Go with Deploy.".into(),
+                    answer_to: Some(approval_reply),
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: beta.clone(),
+                    request_id: Uuid::new_v4(),
+                    text: "Go with Deploy.".into(),
+                    answer_to: Some(approval_reply),
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::CONFLICT
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn routine_countdown_cancel_restores_needs_input_and_newer_prompt_is_cleared_by_free_text() {
+        let dir = std::env::temp_dir().join(format!("ace-routine-cancel-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let state =
+            AppState::initialize(&dir.join("test.db"), 0, dir.display().to_string(), None).unwrap();
+        let launcher = serde_json::from_value(json!({
+            "provider": "custom", "label": "Fixture", "command": ["/bin/sh", "-c", "echo ok"]
+        }))
+        .unwrap();
+        state.launchers.lock().insert("fixture".into(), launcher);
+        let chat = create(
+            State(state.clone()),
+            Json(serde_json::from_value(json!({
+                "workspace_id": state.scratch_id,
+                "provider": "custom",
+                "launcher": "fixture",
+                "completion_check": false,
+                "assumed_intent": { "enabled": true, "timeout_minutes": 15 }
+            }))
+            .unwrap()),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        // 1. Cancelling a routine countdown restores needs_input on that card.
+        let r1 = state
+            .store
+            .start_turn(chat.id, &chat.target, Uuid::new_v4(), "ask 1")
+            .unwrap();
+        state
+            .store
+            .append_reply(
+                r1,
+                "```ace-ui\n{\"kind\":\"decision\",\"title\":\"Format\",\"options\":[{\"name\":\"Compact\",\"recommended\":true},{\"name\":\"Wide\"}]}\n```",
+            )
+            .unwrap();
+        state
+            .store
+            .finish_reply_with_input(r1, ReplyStatus::Completed, None, false)
+            .unwrap();
+        state
+            .store
+            .set_pending_clarification(
+                chat.id,
+                Some(&PendingClarification {
+                    message_id: r1,
+                    approved: false,
+                    recommended_answer: "go with Compact.".into(),
+                    summary: "Compact".into(),
+                    proceed_at: Utc::now() + chrono::Duration::minutes(15),
+                }),
+            )
+            .unwrap();
+        let cancelled = assumed_intent_cancel(
+            State(state.clone()),
+            Path(chat.id),
+            Some(Json(CountdownRequest {
+                message_id: Some(r1),
+                minutes: None,
+            })),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(cancelled.pending_clarification.is_none());
+        assert_eq!(
+            cancelled.attention,
+            Some(ace_protocol::ChatAttention::NeedsInput)
+        );
+        assert_eq!(
+            cancelled
+                .pending_inputs
+                .iter()
+                .map(|p| p.message_id)
+                .collect::<Vec<_>>(),
+            vec![r1]
+        );
+        state.store.dismiss_needs_input(chat.id, Some(&[r1])).unwrap();
+
+        // 2. Older routine countdown + newer needs_input: free-text reply in main chat
+        // clears the countdown AND clears the newer needs_input instead of leaving it stuck.
+        let older_timer = state
+            .store
+            .start_turn(chat.id, &chat.target, Uuid::new_v4(), "older timer")
+            .unwrap();
+        state
+            .store
+            .finish_reply_with_input(older_timer, ReplyStatus::Completed, None, false)
+            .unwrap();
+        state
+            .store
+            .set_pending_clarification(
+                chat.id,
+                Some(&PendingClarification {
+                    message_id: older_timer,
+                    approved: false,
+                    recommended_answer: "go with A.".into(),
+                    summary: "A".into(),
+                    proceed_at: Utc::now() + chrono::Duration::minutes(15),
+                }),
+            )
+            .unwrap();
+        let newer_question = state
+            .store
+            .start_turn(chat.id, &chat.target, Uuid::new_v4(), "newer question")
+            .unwrap();
+        state
+            .store
+            .append_reply(newer_question, "Which option would you prefer?")
+            .unwrap();
+        state
+            .store
+            .finish_reply_with_input(newer_question, ReplyStatus::Completed, None, true)
+            .unwrap();
+
+        dispatch_turn(
+            state.clone(),
+            chat.id,
+            Send {
+                workspace_id: None,
+                target: chat.target.clone(),
+                request_id: Uuid::new_v4(),
+                text: "Use option B".into(),
+                answer_to: None,
+                dictated: false,
+                task_id: None,
+                new_task: false,
+                replace_message_id: None,
+            },
+        )
+        .unwrap();
+        let after = find(&state, chat.id).unwrap();
+        assert!(after.pending_clarification.is_none());
+        assert!(
+            after.pending_inputs.is_empty(),
+            "newer needs_input should be cleared by main-chat free-text reply: {:?}",
+            after.pending_inputs
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 #[derive(Deserialize)]

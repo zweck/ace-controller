@@ -11,14 +11,6 @@ pub enum AgentTool {
     Inspect,
     /// List active main-chat replies and subagents across contexts, without their prompts
     Activity,
-    /// Recheck saved consent for this request's ACE update. Never grants access.
-    UpdatePermission {
-        #[arg(value_parser=["android", "computer"])]
-        target: String,
-        /// UUID read from the ACE app's ace-update-id file on the Android target
-        #[arg(long)]
-        installation_id: Option<Uuid>,
-    },
     /// Inspect loop configurations, history and manage runs
     #[command(subcommand)]
     Loops(Loops),
@@ -96,7 +88,6 @@ fn manifest() -> Value {
     const READ: &[&str] = &[
         "inspect",
         "activity",
-        "update-permission",
         "catalog",
         "workspace list",
         "workspace scratch",
@@ -191,31 +182,6 @@ impl Host<'_> {
                 "task_id": std::env::var("ACE_TASK_ID").ok(),
             })),
             AgentTool::Activity => self.get("activity").await,
-            AgentTool::UpdatePermission {
-                target,
-                installation_id,
-            } => {
-                ensure!(
-                    (target == "android") == installation_id.is_some(),
-                    "Supply --installation-id for Android only"
-                );
-                let (Ok(chat), Ok(ticket)) = (
-                    std::env::var("ACE_CONTEXT_ID")
-                        .unwrap_or_default()
-                        .parse::<Uuid>(),
-                    std::env::var("ACE_UPDATE_TICKET")
-                        .unwrap_or_default()
-                        .parse::<Uuid>(),
-                ) else {
-                    return Ok(json!({"allowed":false}));
-                };
-                self.request(
-                    Method::POST,
-                    &format!("chats/{chat}/update-permissions/check"),
-                    json!({ "target":target, "installation_id":installation_id, "ticket":ticket }),
-                )
-                .await
-            }
             AgentTool::Loops(cmd) => match cmd {
                 Loops::List => self.get("loops").await,
                 Loops::Configs => self.get("loop-configs").await,

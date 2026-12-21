@@ -39,15 +39,13 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.widget.Toast;
 
 
-import java.io.File;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Locale;
-import java.util.UUID;
 
 /**
  * ACE — Native-Enhanced Android Client Activity.
@@ -60,7 +58,10 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
     private static final int REQ_RECORD_AUDIO = 401;
     private static final int REQ_POST_NOTIFICATIONS = 402;
     private static final int REQ_FILE_CHOOSER = 403;
+    private static final int REQ_SAVE_FILE = 404;
     private ValueCallback<Uri[]> fileChooserCallback;
+    private final AceNativeBridge nativeBridge = new AceNativeBridge();
+    private volatile FileDownload pendingFile;
     private static final String CHANNEL_COMPLETIONS = "ace_completions";
     protected static final String EXTRA_CHAT_ID = "ace_chat_id";
     private Bitmap cachedLargeIcon;
@@ -104,13 +105,18 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
         settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
 
-        webView.addJavascriptInterface(new AceNativeBridge(), "AceNative");
+        webView.addJavascriptInterface(nativeBridge, "AceNative");
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri target = request.getUrl();
-                return !request.isForMainFrame() || currentHost.isEmpty() || !origin(target).equals(currentHost);
+                if (!request.isForMainFrame() || currentHost.isEmpty()) return true;
+                if (request.hasGesture() && !request.isRedirect() && "GET".equals(request.getMethod())) {
+                    openWebLink(target);
+                    return true;
+                }
+                return !origin(target).equals(currentHost);
             }
 
             @Override public void onPageFinished(WebView view, String url) {
@@ -353,11 +359,22 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
         return uri.getScheme() + "://" + uri.getEncodedAuthority();
     }
 
+    // Never give external pages access to the WebView's native interfaces.
+    protected void openWebLink(Uri url) {
+        if (isFinishing() || isDestroyed() || origin(url).isEmpty() || url.getHost().isEmpty()) return;
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, url).addCategory(Intent.CATEGORY_BROWSABLE));
+        } catch (android.content.ActivityNotFoundException | SecurityException e) {
+            Toast.makeText(this, "No browser available to open this link", Toast.LENGTH_LONG).show();
+        }
+    }
+
     protected void showSetup() {
         loadSetup("");
     }
 
     private void loadSetup(String hash) {
+        nativeBridge.discardDownloads();
         currentHost = "";
         enableHostDirectory();
         webView.loadUrl(SETUP + hash);
@@ -368,6 +385,7 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
     }
 
     protected void openHost(String value) {
+        nativeBridge.discardDownloads();
         Uri uri = Uri.parse(value);
         if (DirectActivity.isDirect(uri)) {
             if (!DirectActivity.valid(uri)) {
@@ -393,6 +411,32 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_SAVE_FILE) {
+            FileDownload content;
+            synchronized (nativeBridge) {
+                content = pendingFile;
+                pendingFile = null;
+            }
+            Uri destination = data == null ? null : data.getData();
+            if (resultCode != RESULT_OK || destination == null || content == null
+                    || !"content".equals(destination.getScheme())) {
+                if (content != null) content.close();
+                if (resultCode == RESULT_OK)
+                    Toast.makeText(this, "Reopen the link to save this file", Toast.LENGTH_LONG).show();
+                return;
+            }
+            new Thread(() -> {
+                try (content; OutputStream out = getContentResolver().openOutputStream(destination, "wt")) {
+                    if (out == null) throw new IOException();
+                    content.copyTo(out);
+                } catch (IOException | RuntimeException e) {
+                    runOnUiThread(() -> Toast.makeText(this, "Could not save file", Toast.LENGTH_LONG).show());
+                    return;
+                }
+                runOnUiThread(() -> Toast.makeText(this, "File saved", Toast.LENGTH_SHORT).show());
+            }, "ACE file save").start();
+            return;
+        }
         if (requestCode == REQ_FILE_CHOOSER) {
             ValueCallback<Uri[]> cb = fileChooserCallback;
             fileChooserCallback = null;
@@ -571,6 +615,7 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
 
     @Override
     protected void onDestroy() {
+        nativeBridge.discardDownloads();
         cancelRecognition();
         if (webView != null) {
             android.view.ViewGroup parent = (android.view.ViewGroup) webView.getParent();
@@ -620,24 +665,94 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
         }
     }
 
+    private void launchFilePicker(FileDownload ready) {
+        synchronized (nativeBridge) {
+            if (pendingFile != ready || isFinishing() || isDestroyed() || currentHost.isEmpty()) {
+                if (pendingFile == ready) pendingFile = null;
+                ready.close();
+                return;
+            }
+        }
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream")
+                    .putExtra(Intent.EXTRA_TITLE, ready.name), REQ_SAVE_FILE);
+        } catch (android.content.ActivityNotFoundException | SecurityException e) {
+            synchronized (nativeBridge) {
+                if (pendingFile == ready) pendingFile = null;
+            }
+            ready.close();
+            Toast.makeText(AceActivity.this, "File picker unavailable", Toast.LENGTH_LONG).show();
+        }
+    }
+
     private final class AceNativeBridge {
-        // Non-secret installation marker for matching an ADB transport. Never
-        // put host credentials, hardware IDs or consent in shared storage.
-        @JavascriptInterface
-        public synchronized String updateInstallationId() {
-            if (currentHost.isEmpty()) return "";
+        // The WebView bridge runs off the UI thread. Only a complete file
+        // can be handed to the system picker, which owns the destination URI.
+        private FileDownload download;
+
+        synchronized void discardDownload() {
+            if (download != null) download.close();
+            download = null;
+        }
+
+        synchronized void discardDownloads() {
+            discardDownload();
+            if (pendingFile != null) pendingFile.close();
+            pendingFile = null;
+        }
+
+        @JavascriptInterface public synchronized String beginFileSave(String name, long size) {
+            if (currentHost.isEmpty() || pendingFile != null || isFinishing() || isDestroyed()) return null;
+            discardDownload(); // A page reload may have interrupted an earlier transfer.
             try {
-                File dir = getExternalFilesDir(null);
-                if (dir == null) return "";
-                String id = prefs.getString("updateInstallationId", null);
-                if (id == null) {
-                    id = UUID.randomUUID().toString();
-                    if (!prefs.edit().putString("updateInstallationId", id).commit()) return "";
-                }
-                Files.write(new File(dir, "ace-update-id").toPath(), id.getBytes(StandardCharsets.US_ASCII));
-                return id;
-            } catch (IOException | SecurityException e) {
-                return "";
+                download = new FileDownload(getCacheDir(), name, size);
+                return download.id;
+            } catch (IOException | RuntimeException e) {
+                return null;
+            }
+        }
+
+        @JavascriptInterface public synchronized boolean appendFileChunk(String id, long offset, String data) {
+            if (download == null || !download.id.equals(id)) return false;
+            try {
+                download.append(offset, data);
+                return true;
+            } catch (IOException | RuntimeException e) {
+                discardDownload();
+                return false;
+            }
+        }
+
+        @JavascriptInterface public synchronized void cancelFileSave(String id) {
+            if (download != null && download.id.equals(id)) discardDownload();
+        }
+
+        @JavascriptInterface public synchronized boolean finishFileSave(String id) {
+            if (download == null || !download.id.equals(id) || !download.complete()
+                    || pendingFile != null || currentHost.isEmpty() || isFinishing() || isDestroyed()) {
+                return false;
+            }
+            FileDownload ready = download;
+            download = null;
+            pendingFile = ready;
+            runOnUiThread(() -> launchFilePicker(ready));
+            return true;
+        }
+
+        // A previous HTTP host may still use the original one-call bridge.
+        @JavascriptInterface public void saveFile(String name, String base64) {
+            if (base64 == null || base64.length() > 35 * 1024 * 1024) return;
+            int size = base64.length() / 4 * 3 - (base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0);
+            String id = beginFileSave(name, size);
+            int step = FileDownload.CHUNK / 3 * 4;
+            boolean ok = id != null;
+            for (int i = 0; ok && i < base64.length(); i += step) {
+                ok = appendFileChunk(id, i / 4 * 3, base64.substring(i, Math.min(i + step, base64.length())));
+            }
+            if (!ok || !finishFileSave(id)) {
+                cancelFileSave(id);
+                runOnUiThread(() -> Toast.makeText(AceActivity.this, "Could not save file", Toast.LENGTH_LONG).show());
             }
         }
 

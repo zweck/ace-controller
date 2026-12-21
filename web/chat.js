@@ -1,6 +1,6 @@
-import { permissionQueue, updateControls } from "./permissions.js";
+import { permissionQueue } from "./permissions.js";
 import { closeDrawer } from "./drawer.js";
-import { openComposerSheet, closeComposerSheet } from "./panel.js";
+import { openComposerSheet, closeComposerSheet, isComposerSheetOpen } from "./panel.js";
 import { internet, internetSettings, request } from "./internet.js";
 import {
   initialTarget,
@@ -37,10 +37,18 @@ import { editor as manageSchedule, initSchedules, loadSchedules, pendingSchedule
 import { runWorkspaceScript } from "./terminal.js";
 import markdownIt from "./vendor/markdown-it.min.js";
 import { icon } from "./icons.js";
+import { checkFile, chunkSize, decodeBase64Bytes, downloadFile, fileSize } from "./downloads.js";
 
 const $ = (id) => document.getElementById(id);
 const md = markdownIt({ html: false, breaks: true });
 md.validateLink = (url) => !/^(?:javascript|vbscript|data):/i.test(String(url || "").trim());
+// A live <img src> can start a remote request before the sanitizer runs.
+const renderImage = md.renderer.rules.image;
+md.renderer.rules.image = (tokens, index, ...args) => {
+  const token = tokens[index];
+  token.attrs[token.attrIndex("src")][0] = "data-src";
+  return renderImage(tokens, index, ...args);
+};
 const input = $("draft"),
   list = $("messages"),
   scroll = $("scrollback");
@@ -66,8 +74,8 @@ function stripFragmentQuery(raw) {
 
 function isLocalHref(raw) {
   const s = String(raw || "").trim();
-  if (!s || s.startsWith("#")) return false;
-  if (/^file:\/\//i.test(s)) return true;
+  if (!s || s.startsWith("#") || s.startsWith("//") || s.includes("\\")) return false;
+  if (/^file:\/\//i.test(s)) return /^file:\/\/(?:localhost)?\/[^/]/i.test(s);
   if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return false;
   return true;
 }
@@ -96,11 +104,25 @@ function mediaFileName(raw) {
   return parts.pop() || clean || "media";
 }
 
-function decodeBase64Bytes(b64) {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes;
+function webLink(anchor, href) {
+  if (!/^https?:\/\/[^/\\\s]/i.test(href)) return false;
+  let url;
+  try {
+    url = new URL(href);
+  } catch {
+    return false;
+  }
+  if (!url.hostname || url.username || url.password) return false;
+  anchor.rel = "noopener noreferrer";
+  // Embedded browsers intercept a main-frame tap. Android Direct cannot
+  // navigate at all, so hand the tap to the offline app's browser launcher.
+  anchor.target = window.AceNative ? "_self" : "_blank";
+  anchor.onclick = (event) => {
+    if (!window.AceDirect?.openWebLink) return;
+    event.preventDefault();
+    if (event.isTrusted) window.AceDirect.openWebLink(url.href);
+  };
+  return true;
 }
 
 function openMediaLightbox(src, title, pathText) {
@@ -146,9 +168,14 @@ function resolveMediaUrl(rawPath, workspaceId) {
   return p;
 }
 
-function createMediaCard(kind, rawPath, altText, wsId) {
+function createMediaCard(kind, rawPath, altText, wsId, message) {
   const label = (altText || "").trim() || mediaFileName(rawPath);
   const displayPath = prettyMediaPath(rawPath);
+  const save = fileButton(message, rawPath, "");
+  save.className = "icon-button";
+  save.setAttribute("aria-label", "Save " + label);
+  save.title = "Save file";
+  save.innerHTML = icon("download");
 
   const showFailure = (card, msg) => {
     card.classList.remove("is-loading");
@@ -160,6 +187,9 @@ function createMediaCard(kind, rawPath, altText, wsId) {
     const copy = text("div", "", "md-media-err-copy");
     copy.append(text("strong", label), text("small", msg || "Unable to load desktop media"));
     box.append(ico, copy);
+    // A file too large to play inline can still be saved through the
+    // message-scoped link API. Do not raise the media preview limits.
+    box.append(save);
     card.append(box);
   };
 
@@ -170,7 +200,7 @@ function createMediaCard(kind, rawPath, altText, wsId) {
     ico.innerHTML = icon("volume");
     const copy = text("div", "", "md-audio-meta");
     copy.append(text("strong", label), text("small", displayPath));
-    head.append(ico, copy);
+    head.append(ico, copy, save);
     const audio = document.createElement("audio");
     audio.controls = true;
     audio.preload = "metadata";
@@ -235,7 +265,7 @@ function createMediaCard(kind, rawPath, altText, wsId) {
   }
 
   const cap = text("figcaption", "", "md-media-cap");
-  cap.append(text("span", label), text("small", displayPath));
+  cap.append(text("span", label), text("small", displayPath), save);
   card.append(cap);
   return { card, openZoom };
 }
@@ -250,8 +280,6 @@ let loopSaveTimer = null;
 let newAssumedIntent = { enabled: false, timeout_minutes: 30 };
 let defaultAssumedIntent = { enabled: false, timeout_minutes: 30 };
 let newAssumedTouched = false;
-let assumedSaveTimer = null;
-let defaultAssumedSaveTimer = null;
 let assumedCountdownTimer = null;
 let voiceMode = false;
 let voicePhase = "off"; // "off" | "listening" | "sending" | "thinking" | "speaking" | "standby"
@@ -603,7 +631,9 @@ export async function devices() {
     return;
   }
   $("invite").hidden = false;
+  $("deviceIssue").textContent = "";
   const invite = async (path) => {
+    if (path === "pair") $("deviceIssue").textContent = "";
     try {
       const pair = await api(path);
       const online = path === "internet/pair";
@@ -614,13 +644,11 @@ export async function devices() {
       return pair.expires_at;
     } catch (e) {
       if (path === "internet/pair") throw e;
-      box.textContent = e.message;
+      $("deviceIssue").textContent = e.message;
     }
   };
-  try {
-    $("invite").onclick = () => invite("pair");
-    await internetSettings(api, invite, copyButton);
-    const rows = await api("devices");
+  $("invite").onclick = () => invite("pair");
+  await internetSettings(api, invite, copyButton, (rows, error) => {
     box.replaceChildren();
     for (const row of rows) {
       const el = text("div", row.label, "toggle-line");
@@ -632,16 +660,14 @@ export async function devices() {
           await api("devices/" + row.id, undefined, "DELETE");
           devices();
         } catch (e) {
-          box.textContent = e.message;
+          $("deviceIssue").textContent = e.message;
         }
       };
       el.append(revoke);
       box.append(el);
     }
-    if (!rows.length) box.textContent = "No devices paired yet.";
-  } catch (e) {
-    box.textContent = e.message;
-  }
+    if (!rows.length) box.textContent = error || "No devices paired yet.";
+  });
 }
 
 export const LOOP_PRESETS = {
@@ -796,25 +822,28 @@ function formatCountdown(ms) {
   return `${rem}s`;
 }
 
+function renderIntentTimeout(prefix, minutes) {
+  const slider = $(prefix + "AssumedSlider");
+  const label = minutes ? formatTimeoutLabel(minutes) : "Off";
+  slider.value = String(minutes);
+  slider.setAttribute("aria-valuetext", label);
+  $(prefix + "AssumedValue").textContent = label;
+  $(prefix + "AssumedPresets").querySelectorAll("button").forEach((btn) => {
+    const active = Number(btn.dataset.mins) === minutes;
+    btn.classList.toggle("is-selected", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+}
+
 function syncDefaultAssumedControls() {
   const cfg = defaultAssumedIntent;
-  const sw = $("defaultAssumedToggle");
-  if (sw) sw.setAttribute("aria-checked", String(Boolean(cfg.enabled)));
-  const slider = $("defaultAssumedSlider");
-  if (slider && document.activeElement !== slider) slider.value = String(cfg.timeout_minutes);
-  const valEl = $("defaultAssumedValue");
-  if (valEl) valEl.textContent = formatTimeoutLabel(cfg.timeout_minutes);
+  renderIntentTimeout("default", cfg.enabled ? cfg.timeout_minutes : 0);
   const meta = $("defaultAssumedMeta");
   if (meta) {
     meta.textContent = cfg.enabled
       ? `On · ${cfg.timeout_minutes >= 60 && cfg.timeout_minutes % 60 === 0 ? cfg.timeout_minutes / 60 + "h" : cfg.timeout_minutes + "m"}`
       : "Off";
   }
-  document.querySelectorAll("#defaultAssumedPresets .assumed-preset").forEach((btn) => {
-    const active = Number(btn.dataset.mins) === cfg.timeout_minutes;
-    btn.classList.toggle("is-selected", active);
-    btn.setAttribute("aria-pressed", String(active));
-  });
 }
 
 async function persistDefaultAssumedIntent(next) {
@@ -873,7 +902,7 @@ async function persistAssumedIntent(next) {
     const saved = await api("chats/" + id + "/assumed-intent", normalized, "PATCH");
     if (current?.id !== id) return null;
     current = saved;
-    if (!prev?.enabled && normalized.enabled) syncUpdateControls(true);
+    syncLoadedNeedsInput(saved);
     syncAssumedControls();
     renderAssumedIntentBanner();
     syncComposerSummary(target, current.completion_check !== false, current.assumed_intent);
@@ -889,24 +918,267 @@ async function persistAssumedIntent(next) {
   }
 }
 
-const syncUpdateControls = updateControls(api, () => live && current?.assumed_intent?.enabled && current.id, notice);
-
 function syncAssumedControls() {
-  syncUpdateControls();
   const cfg = activeAssumedIntent();
-  const sw = $("chatAssumedIntent");
-  if (sw) sw.setAttribute("aria-checked", String(cfg.enabled));
-  const opts = $("chatAssumedOptions");
-  if (opts) opts.hidden = !cfg.enabled;
-  const slider = $("chatAssumedSlider");
-  if (slider && document.activeElement !== slider) slider.value = String(cfg.timeout_minutes);
-  const valEl = $("chatAssumedValue");
-  if (valEl) valEl.textContent = formatTimeoutLabel(cfg.timeout_minutes);
-  document.querySelectorAll("#chatAssumedPresets .assumed-preset").forEach((btn) => {
-    const active = Number(btn.dataset.mins) === cfg.timeout_minutes;
-    btn.classList.toggle("is-selected", active);
-    btn.setAttribute("aria-pressed", String(active));
-  });
+  renderIntentTimeout("chat", cfg.enabled ? cfg.timeout_minutes : 0);
+}
+
+let needsInputIndex = 0;
+let inputFocusTimer = null;
+let jumpingUntil = 0;
+let jumpSeq = 0;
+let jumpFetch = Promise.resolve();
+
+function openPendingInputs(chat = current) {
+  const list = Array.isArray(chat?.pending_inputs) ? chat.pending_inputs : [];
+  const timedId = chat?.pending_clarification?.message_id ?? null;
+  return timedId == null ? list : list.filter((p) => p.message_id !== timedId);
+}
+
+function pendingInputFor(msgId) {
+  if (!Array.isArray(current?.pending_inputs)) return null;
+  return current.pending_inputs.find((p) => p.message_id === msgId) || null;
+}
+
+function focusMessageHighlight(target) {
+  if (!target) return;
+  clearTimeout(inputFocusTimer);
+  document.querySelectorAll(".is-input-focus").forEach((el) => el.classList.remove("is-input-focus"));
+  void target.offsetWidth;
+  target.classList.add("is-input-focus");
+  const clear = () => {
+    target.classList.remove("is-input-focus");
+    clearTimeout(inputFocusTimer);
+    inputFocusTimer = null;
+  };
+  target.addEventListener("animationend", clear, { once: true });
+  inputFocusTimer = setTimeout(clear, 2400);
+}
+
+async function jumpToMessage(messageId) {
+  if (!current || !messageId) return false;
+  const chatId = current.id;
+  const seq = ++jumpSeq;
+  pinned = false;
+  jumpingUntil = Date.now() + 2000;
+  await jumpFetch.catch(() => {});
+  if (seq !== jumpSeq || current?.id !== chatId) return false;
+  if (!rowById.has(messageId) && hasOlder && messages.length && messageId < messages[0].id) {
+    const fetchTask = (async () => {
+      let loaded = 0;
+      const fetched = [];
+      let before = messages[0].id;
+      let more = hasOlder;
+      while (more && loaded < 15 && before > messageId) {
+        if (seq !== jumpSeq || current?.id !== chatId) return false;
+        jumpingUntil = Date.now() + 2000;
+        const prev = await api("chats/" + chatId + "/messages?before=" + before);
+        if (current?.id !== chatId) return false;
+        loaded++;
+        if (!prev.length) {
+          more = false;
+          break;
+        }
+        fetched.unshift(...prev);
+        before = prev[0].id;
+        more = prev.length === 30;
+        if (prev.some((m) => m.id === messageId)) break;
+        if (seq !== jumpSeq) break;
+      }
+      if (fetched.length || more !== hasOlder) {
+        const existing = new Set(messages.map((m) => m.id));
+        const unique = fetched.filter((m) => !existing.has(m.id));
+        hasOlder = more;
+        if (unique.length) {
+          const height = scroll.scrollHeight;
+          messages.unshift(...unique);
+          applyAuthoritativeNeedsInput(current, unique);
+          cacheChatMessages(chatId, messages, hasOlder);
+          renderMessages(false, { prepending: true });
+          scroll.scrollTop += scroll.scrollHeight - height;
+        } else {
+          cacheChatMessages(chatId, messages, hasOlder);
+          $("older").hidden = !hasOlder;
+        }
+      }
+      return true;
+    })();
+    jumpFetch = fetchTask.catch(() => {});
+    try {
+      const ok = await fetchTask;
+      if (!ok || seq !== jumpSeq || current?.id !== chatId) return false;
+    } catch (e) {
+      if (current?.id === chatId && seq === jumpSeq) notice(e.message);
+      return false;
+    }
+  }
+  if (seq !== jumpSeq || current?.id !== chatId) return false;
+  const row = rowById.get(messageId);
+  if (!row) {
+    notice("Load earlier messages to view this older prompt, or dismiss it.");
+    return false;
+  }
+  if (row.classList.contains("check") && row.classList.contains("is-green") && !row.classList.contains("is-expanded")) {
+    row.querySelector(":scope > .check-bar")?.click();
+  }
+  const targetEl = row.querySelector(".genui-decision, .genui-clarify, .genui-plan, .msg-input-strip") || row;
+  pinned = false;
+  jumpingUntil = Date.now() + 900;
+  const scRect = scroll.getBoundingClientRect();
+  const topPad = Math.max(0, (topBar?.getBoundingClientRect().bottom || scRect.top) - scRect.top);
+  const botPad = Math.max(0, scRect.bottom - (composeArea?.getBoundingClientRect().top || scRect.bottom));
+  const visHeight = Math.max(80, scRect.height - topPad - botPad);
+  const elRect = targetEl.getBoundingClientRect();
+  const desiredTop = scroll.scrollTop + (elRect.top - scRect.top) - topPad - Math.max(12, (visHeight - elRect.height) / 2);
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  scroll.scrollTo({ top: Math.max(0, desiredTop), behavior: reduced ? "auto" : "smooth" });
+  focusMessageHighlight(targetEl);
+  return true;
+}
+
+function applyAuthoritativeNeedsInput(chat, list) {
+  if (!chat || !Array.isArray(list)) return;
+  const hasAuthoritative =
+    chat.attention !== "needs_input" || (Array.isArray(chat.pending_inputs) && chat.pending_inputs.length > 0);
+  if (!hasAuthoritative) return;
+  const openIds = new Set((chat.pending_inputs || []).map((p) => p.message_id));
+  for (const m of list) {
+    if (m.chat_id === chat.id) m.needs_input = openIds.has(m.id);
+  }
+}
+
+function syncLoadedNeedsInput(chat) {
+  if (!chat) return;
+  const cached = messagesByChat.get(chat.id);
+  if (cached) applyAuthoritativeNeedsInput(chat, cached.items);
+  if (current?.id !== chat.id) return;
+  applyAuthoritativeNeedsInput(chat, messages);
+  syncAllMessageInputRows();
+}
+
+function syncMessageInputRow(row, m) {
+  if (!row || !m) return;
+  const counting = Boolean(current?.pending_clarification?.message_id === m.id);
+  const open = Boolean(m.needs_input);
+  row.classList.toggle("is-needs-input", open || counting);
+  row.dataset.needsInput = open ? "true" : "";
+  const cards = row.querySelectorAll(".genui-card[data-input-card]");
+  if (cards.length) {
+    for (const card of cards) card._syncInput?.(m);
+    row.querySelector(":scope > .msg-input-strip, :scope > .check-details > .msg-input-strip")?.remove();
+    return;
+  }
+  const hostBox = m.role === "check" ? row.querySelector(":scope > .check-details") || row : row;
+  let strip = hostBox.querySelector(":scope > .msg-input-strip");
+  if (!open) {
+    strip?.remove();
+    return;
+  }
+  const meta = pendingInputFor(m.id);
+  if (!strip) {
+    strip = text("div", "", "msg-input-strip");
+    const copy = text("div", "", "msg-input-copy");
+    copy.append(text("span", "", "needs-input-dot"), text("strong", "Needs input"));
+    const stale = text("span", "May be superseded", "genui-stale-pill");
+    stale.hidden = !meta?.superseded;
+    copy.append(stale);
+    const acts = text("div", "", "msg-input-actions");
+    const replyBtn = text("button", "Reply", "genui-btn genui-btn-sm");
+    replyBtn.type = "button";
+    replyBtn.onclick = () => {
+      if (current?.id !== m.chat_id) return;
+      if (m.task_id) addressTask(m.task_id, taskTitle(taskRequest(m) || m));
+      else addressTask(null);
+      input.focus();
+    };
+    const dismissBtn = text("button", "Dismiss", "genui-btn genui-btn-sm genui-dismiss");
+    dismissBtn.type = "button";
+    dismissBtn.title = "Clear this needs-input flag without replying";
+    dismissBtn.onclick = async () => {
+      dismissBtn.disabled = true;
+      await dismissNeedsInput(m.id, m.chat_id);
+      dismissBtn.disabled = false;
+    };
+    acts.append(replyBtn, dismissBtn);
+    strip.append(copy, acts);
+    const bodyEl = hostBox.querySelector(":scope > .message-body");
+    if (bodyEl) bodyEl.after(strip);
+    else hostBox.append(strip);
+  } else {
+    const stale = strip.querySelector(".genui-stale-pill");
+    if (stale) stale.hidden = !meta?.superseded;
+  }
+}
+
+function syncAllMessageInputRows() {
+  for (const m of messages) {
+    if (m.chat_id !== current?.id) continue;
+    const row = rowById.get(m.id);
+    if (row) syncMessageInputRow(row, m);
+  }
+}
+
+async function dismissNeedsInput(targetIds = null, chatId = current?.id, { rethrow = false } = {}) {
+  if (!chatId || !live) {
+    if (rethrow) throw Error("Reconnect to ACE to dismiss input prompts.");
+    return false;
+  }
+  const payload =
+    typeof targetIds === "number"
+      ? { message_id: targetIds }
+      : Array.isArray(targetIds) && targetIds.length
+        ? { message_ids: targetIds }
+        : {};
+  try {
+    const saved = await api("chats/" + chatId + "/needs-input/dismiss", payload, "POST");
+    if (saved?.id !== chatId) throw Error("Update the ACE host to dismiss input prompts.");
+    if (current?.id === chatId) current = saved;
+    syncLoadedNeedsInput(saved);
+    const ws = spaceFor(saved);
+    const cached = ws && chatsBySpace.get(ws.id);
+    if (cached) cached.items = cached.items.map((c) => (c.id === saved.id ? saved : c));
+    renderHistory();
+    updateTools();
+    return true;
+  } catch (e) {
+    if (rethrow) throw e;
+    notice(e.message);
+    return false;
+  }
+}
+
+function renderNeedsInputBanner() {
+  const banner = $("needsInputBanner");
+  if (!banner) return;
+  const items = openPendingInputs(current);
+  if (items.length) {
+    needsInputIndex = ((needsInputIndex % items.length) + items.length) % items.length;
+    const item = items[needsInputIndex];
+    banner.hidden = false;
+    banner.dataset.mode = item.superseded ? "superseded" : "active";
+    const baseLabel = item.requires_approval ? "Approval needed" : "Needs input";
+    $("needsInputHeading").textContent =
+      items.length > 1 ? `${baseLabel} · ${needsInputIndex + 1} of ${items.length}` : baseLabel;
+    $("needsInputMeta").hidden = !item.superseded;
+    $("needsInputSummary").textContent =
+      item.title || (item.superseded ? "Earlier message · may be superseded" : "Waiting for your reply");
+    $("needsInputJumpBtn").disabled = false;
+    $("needsInputActions").hidden = false;
+    $("needsInputNextBtn").hidden = items.length <= 1;
+    $("needsInputDismissAllBtn").hidden = items.length <= 1;
+    return;
+  }
+  if (current && !current.pending_clarification && reviews.pending(current.id) && $("permissionBanner")?.hidden) {
+    banner.hidden = false;
+    banner.dataset.mode = "permission";
+    $("needsInputHeading").textContent = "Permission needed";
+    $("needsInputMeta").hidden = true;
+    $("needsInputSummary").textContent = "Approve or deny the pending Antigravity request on your paired device.";
+    $("needsInputJumpBtn").disabled = true;
+    $("needsInputActions").hidden = true;
+    return;
+  }
+  banner.hidden = true;
 }
 
 function renderAssumedIntentBanner() {
@@ -915,13 +1187,19 @@ function renderAssumedIntentBanner() {
   clearInterval(assumedCountdownTimer);
   assumedCountdownTimer = null;
   const pending = current?.pending_clarification || null;
+  // Cards can stay mounted across setting changes, reconnects and decisions
+  // made on another device. Keep their status tied to the server state.
+  syncAllMessageInputRows();
+  renderNeedsInputBanner();
   if (!pending) {
     banner.hidden = true;
     return;
   }
   banner.hidden = false;
   const summaryEl = $("assumedSummary");
-  if (summaryEl) summaryEl.textContent = "Recommended: " + (pending.summary || "Agent's best option");
+  if (summaryEl) summaryEl.textContent = (pending.approved ? "Auto-approving · " : "Recommended · ") +
+    (pending.summary || "Agent's best option");
+  banner.classList.toggle("is-approved", !!pending.approved);
   const deadline = new Date(pending.proceed_at).getTime();
   const tick = () => {
     const el = $("assumedCountdown");
@@ -1076,20 +1354,64 @@ function renderLiveLoopMonitor(loopId, title, fallbackCfg) {
 function renderClarifyCard(spec, msg) {
   const answeredKey = "ace.genui.answered." + msg.id;
   const savedAnswers = localStorage.getItem(answeredKey);
+  const counting = Boolean(current?.pending_clarification?.message_id === msg.id);
+  const active = Boolean(msg.needs_input || counting);
+  const closed = Boolean(savedAnswers || (!active && !msg._reopened));
   const form = document.createElement("form");
-  form.className = "genui-card genui-clarify" + (savedAnswers ? " is-done" : "");
+  form.dataset.msgId = String(msg.id);
+  form.dataset.inputCard = "clarify";
+  form.className = "genui-card genui-clarify" + (closed ? " is-done" : "") + (!closed && active ? " is-needs-input" : "");
   const head = text("div", "", "genui-head");
   const tagText = spec.badge || (/loop/i.test(spec.title || "") ? "Loop setup" : "Question");
-  head.append(
-    text("span", tagText, "genui-tag"),
-    text("span", savedAnswers ? "Answered ✓" : "Needs input", "genui-status-badge"),
-  );
+  const badgeText = savedAnswers
+    ? "Answered ✓"
+    : closed
+      ? "Closed"
+      : counting
+        ? "Auto-proceeding"
+        : "Needs input";
+  const badge = text("span", badgeText, "genui-status-badge");
+  const headRight = text("div", "", "genui-head-badges");
+  const stale = text("span", "May be superseded", "genui-stale-pill");
+  stale.hidden = closed || !pendingInputFor(msg.id)?.superseded;
+  headRight.append(stale, badge);
+  head.append(text("span", tagText, "genui-tag"), headRight);
   form.append(head, text("strong", spec.title || "Clarify details", "genui-title"));
   if (spec.subtitle) form.append(text("p", spec.subtitle, "genui-summary"));
+
+  form._syncInput = (latest) => {
+    const nextCounting = Boolean(current?.pending_clarification?.message_id === latest.id);
+    const nextActive = Boolean(latest.needs_input || nextCounting);
+    const nextSaved = localStorage.getItem(answeredKey);
+    const nextClosed = Boolean(nextSaved || (!nextActive && !latest._reopened));
+    if (nextClosed !== closed || nextSaved !== savedAnswers || Boolean(latest.needs_input) !== Boolean(msg.needs_input)) {
+      if (!nextClosed || form.dataset.edited !== "true" || !nextActive) {
+        form.replaceWith(renderClarifyCard(spec, latest));
+      }
+      return;
+    }
+    badge.textContent = nextSaved ? "Answered ✓" : nextClosed ? "Closed" : nextCounting ? "Auto-proceeding" : "Needs input";
+    stale.hidden = nextClosed || !pendingInputFor(latest.id)?.superseded;
+    form.classList.toggle("is-needs-input", !nextClosed && nextActive);
+  };
 
   if (savedAnswers) {
     const pre = text("div", savedAnswers, "genui-answered-summary");
     form.append(pre);
+    return form;
+  }
+
+  if (closed) {
+    const foot = text("div", "", "genui-closed-row");
+    foot.append(text("span", "Resolved or superseded.", "genui-closed-note"));
+    const reopen = text("button", "Show questions", "genui-reopen");
+    reopen.type = "button";
+    reopen.onclick = () => {
+      msg._reopened = true;
+      form.replaceWith(renderClarifyCard(spec, msg));
+    };
+    foot.append(reopen);
+    form.append(foot);
     return form;
   }
 
@@ -1110,10 +1432,9 @@ function renderClarifyCard(spec, msg) {
       sw.className = "turn-switch genui-switch";
       sw.role = "switch";
       sw.setAttribute("aria-checked", String(val));
-      sw.innerHTML =
-        '<span class="switch-copy"><strong>' +
-        (q.detail || "Enable") +
-        "</strong></span><i></i>";
+      const swCopy = text("span", "", "switch-copy");
+      swCopy.append(text("strong", String(q.detail || "Enable")));
+      sw.append(swCopy, document.createElement("i"));
       sw.onclick = () => {
         val = !val;
         sw.setAttribute("aria-checked", String(val));
@@ -1213,6 +1534,17 @@ function renderClarifyCard(spec, msg) {
   );
   submit.type = "submit";
   actions.append(submit);
+  if (msg.needs_input) {
+    const dismissBtn = text("button", "Dismiss", "genui-btn genui-dismiss");
+    dismissBtn.type = "button";
+    dismissBtn.title = "Mark this question as superseded without answering";
+    dismissBtn.onclick = async () => {
+      dismissBtn.disabled = true;
+      await dismissNeedsInput(msg.id, msg.chat_id);
+      dismissBtn.disabled = false;
+    };
+    actions.append(dismissBtn);
+  }
   form.append(actions);
 
   form.onsubmit = async (e) => {
@@ -1252,11 +1584,16 @@ function renderClarifyCard(spec, msg) {
     const summaryText = answers.map((a) => `- ${a.label}: ${a.value}`).join("\n");
     const reply = (curCfg ? "Loop setup answers:\n" : "Clarification answers:\n") + summaryText;
     submit.disabled = true;
-    const ok = await submitMessage(reply, { taskId: msg.task_id });
+    const ok = await submitMessage(reply, {
+      taskId: msg.task_id,
+      answerTo: msg.id,
+      onAccepted: () => {
+        localStorage.setItem(answeredKey, summaryText);
+        msg.needs_input = false;
+      },
+    });
     if (ok) {
-      localStorage.setItem(answeredKey, summaryText);
-      const doneCard = renderClarifyCard(spec, msg);
-      form.replaceWith(doneCard);
+      if (form.isConnected) form.replaceWith(renderClarifyCard(spec, msg));
     } else {
       submit.disabled = false;
     }
@@ -1406,14 +1743,32 @@ function renderLoopLaunchCard(spec, msg) {
 function renderPlanCard(spec, msg) {
   const doneKey = "ace.genui.plan." + msg.id;
   const approved = localStorage.getItem(doneKey);
-  const card = text("div", "", "genui-card genui-plan" + (approved ? " is-done" : ""));
+  const active = Boolean(msg.needs_input);
+  const closed = Boolean(approved || (!active && !msg._reopened));
+  const card = text("div", "", "genui-card genui-plan" + (closed ? " is-done" : "") + (!closed && active ? " is-needs-input" : ""));
+  card.dataset.msgId = String(msg.id);
+  card.dataset.inputCard = "plan";
   const head = text("div", "", "genui-head");
-  head.append(
-    text("span", spec.badge || "Plan", "genui-tag"),
-    text("span", approved ? "Approved ✓" : "Review plan", "genui-status-badge"),
-  );
+  const headRight = text("div", "", "genui-head-badges");
+  const stale = text("span", "May be superseded", "genui-stale-pill");
+  stale.hidden = closed || !pendingInputFor(msg.id)?.superseded;
+  const badge = text("span", approved ? "Approved ✓" : closed ? "Closed" : "Review plan", "genui-status-badge");
+  headRight.append(stale, badge);
+  head.append(text("span", spec.badge || "Plan", "genui-tag"), headRight);
   card.append(head, text("strong", spec.title || "Proposed plan", "genui-title"));
   if (spec.summary) card.append(text("p", spec.summary, "genui-summary"));
+
+  card._syncInput = (latest) => {
+    const nextApproved = localStorage.getItem(doneKey);
+    const nextActive = Boolean(latest.needs_input);
+    const nextClosed = Boolean(nextApproved || (!nextActive && !latest._reopened));
+    if (nextClosed !== closed || nextApproved !== approved || Boolean(latest.needs_input) !== Boolean(msg.needs_input)) {
+      card.replaceWith(renderPlanCard(spec, latest));
+      return;
+    }
+    stale.hidden = nextClosed || !pendingInputFor(latest.id)?.superseded;
+    card.classList.toggle("is-needs-input", !nextClosed && nextActive);
+  };
 
   const steps = Array.isArray(spec.steps) ? spec.steps : [];
   if (steps.length) {
@@ -1439,7 +1794,7 @@ function renderPlanCard(spec, msg) {
     card.append(listEl);
   }
 
-  if (!approved) {
+  if (!closed) {
     const actions = text("div", "", "genui-actions");
     const approveBtn = text("button", spec.approve_label || "Approve plan", "genui-btn genui-primary");
     approveBtn.type = "button";
@@ -1448,66 +1803,207 @@ function renderPlanCard(spec, msg) {
       approveBtn.disabled = true;
       const ok = await submitMessage(spec.approve_prompt || "Approved plan — go ahead and execute it.", {
         taskId: msg.task_id,
+        answerTo: msg.id,
+        onAccepted: () => {
+          localStorage.setItem(doneKey, "1");
+          msg.needs_input = false;
+        },
       });
       if (ok) {
-        localStorage.setItem(doneKey, "1");
-        card.replaceWith(renderPlanCard(spec, msg));
+        if (card.isConnected) card.replaceWith(renderPlanCard(spec, msg));
       } else approveBtn.disabled = false;
     };
     const editBtn = text("button", "Request changes", "genui-btn");
     editBtn.type = "button";
     editBtn.onclick = () => input.focus();
     actions.append(approveBtn, editBtn);
+    if (msg.needs_input) {
+      const dismissBtn = text("button", "Dismiss", "genui-btn genui-dismiss");
+      dismissBtn.type = "button";
+      dismissBtn.title = "Dismiss this plan prompt without replying";
+      dismissBtn.onclick = async () => {
+        dismissBtn.disabled = true;
+        await dismissNeedsInput(msg.id, msg.chat_id);
+        dismissBtn.disabled = false;
+      };
+      actions.append(dismissBtn);
+    }
     card.append(actions);
+  } else if (!approved) {
+    const foot = text("div", "", "genui-closed-row");
+    const reopen = text("button", "Show actions", "genui-reopen");
+    reopen.type = "button";
+    reopen.onclick = () => {
+      msg._reopened = true;
+      card.replaceWith(renderPlanCard(spec, msg));
+    };
+    foot.append(reopen);
+    card.append(foot);
   }
   return card;
 }
 
 function renderDecisionCard(spec, msg) {
   const pickKey = "ace.genui.pick." + msg.id;
-  const picked = localStorage.getItem(pickKey);
-  const card = text("div", "", "genui-card genui-decision" + (picked ? " is-done" : ""));
-  const head = text("div", "", "genui-head");
-  head.append(
-    text("span", spec.requires_approval ? "Approval required" : spec.badge || "Decision", "genui-tag"),
-    text("span", picked ? "Selected: " + picked : "Pick an option", "genui-status-badge"),
+  const opts = Array.isArray(spec.options) ? spec.options : [];
+  const approval = spec.requires_approval || opts.some((o) => o?.requires_approval);
+  const counting = Boolean(current?.pending_clarification?.message_id === msg.id);
+  const active = Boolean(msg.needs_input || counting);
+  const picked = approval && msg.needs_input ? null : localStorage.getItem(pickKey);
+  const closed = Boolean(
+    picked ||
+      (approval ? !msg.needs_input || msg.timed_approval : !active && !msg._reopened),
   );
+  const card = text(
+    "div",
+    "",
+    "genui-card genui-decision" + (closed ? " is-done" : "") + (!closed && active ? " is-needs-input" : ""),
+  );
+  card.dataset.msgId = String(msg.id);
+  card.dataset.inputCard = "decision";
+  if (approval) card.dataset.approval = msg.id;
+  const head = text("div", "", "genui-head");
+  const headRight = text("div", "", "genui-head-badges");
+  const stale = text("span", "May be superseded", "genui-stale-pill");
+  stale.hidden = closed || !pendingInputFor(msg.id)?.superseded;
+  const statusText = picked
+    ? "Selected: " + picked
+    : closed
+      ? approval
+        ? msg.timed_approval
+          ? "Closed"
+          : "Answered"
+        : "Closed"
+      : counting && current?.pending_clarification?.approved
+        ? "Auto-approving"
+        : counting
+          ? "Auto-proceeding"
+          : "Pick an option";
+  const badge = text("span", statusText, "genui-status-badge");
+  headRight.append(stale, badge);
+  head.append(text("span", approval ? "Approval required" : spec.badge || "Decision", "genui-tag"), headRight);
   card.append(head, text("strong", spec.title || "Choose an approach", "genui-title"));
   if (spec.summary) card.append(text("p", spec.summary, "genui-summary"));
 
-  const opts = Array.isArray(spec.options) ? spec.options : [];
+  card._syncInput = (latest) => {
+    const nextCounting = Boolean(current?.pending_clarification?.message_id === latest.id);
+    const nextActive = Boolean(latest.needs_input || nextCounting);
+    const nextPicked = approval && latest.needs_input ? null : localStorage.getItem(pickKey);
+    const nextClosed = Boolean(
+      nextPicked ||
+        (approval ? !latest.needs_input || latest.timed_approval : !nextActive && !latest._reopened),
+    );
+    if (nextClosed !== closed || nextPicked !== picked || Boolean(latest.needs_input) !== Boolean(msg.needs_input)) {
+      card.replaceWith(renderDecisionCard(spec, latest));
+      return;
+    }
+    badge.textContent = nextPicked
+      ? "Selected: " + nextPicked
+      : nextClosed
+        ? approval
+          ? latest.timed_approval
+            ? "Closed"
+            : "Answered"
+          : "Closed"
+        : nextCounting && current?.pending_clarification?.approved
+          ? "Auto-approving"
+          : nextCounting
+            ? "Auto-proceeding"
+            : "Pick an option";
+    stale.hidden = nextClosed || !pendingInputFor(latest.id)?.superseded;
+    card.classList.toggle("is-needs-input", !nextClosed && nextActive);
+  };
+
+  const compact =
+    opts.length <= 3 &&
+    opts.every((o) => !(Array.isArray(o?.pros) && o.pros.length) && !(Array.isArray(o?.cons) && o.cons.length));
+  if (compact) card.classList.add("genui-decision-compact");
   const grid = text("div", "", "genui-dec-grid");
+  const sharedActions = compact && !closed ? text("div", "", "genui-actions genui-dec-actions") : null;
   for (const opt of opts) {
     const name = String(opt?.name || opt?.title || "Option");
-    const box = text("div", "", "genui-dec-opt" + (picked === name ? " is-selected" : ""));
+    const summary = (opt.recommended && opt.recommended_summary) || opt.summary;
+    const isSimpleAction = compact && !closed && !summary && !opt.recommended;
+    const box = text(
+      "div",
+      "",
+      "genui-dec-opt" + (picked === name ? " is-selected" : "") + (isSimpleAction ? " is-simple-action" : ""),
+    );
     const top = text("div", "", "genui-dec-top");
     top.append(text("strong", name));
     if (opt.recommended) top.append(text("span", "Recommended", "genui-rec"));
     box.append(top);
-    if (opt.summary) box.append(text("p", String(opt.summary), "genui-step-detail"));
+    if (summary && (!spec.summary || String(summary).trim() !== String(spec.summary).trim())) {
+      box.append(text("p", String(summary), "genui-step-detail"));
+    }
     if (Array.isArray(opt.pros) && opt.pros.length) {
       for (const p of opt.pros.slice(0, 4)) box.append(text("div", "+ " + String(p), "genui-pro"));
     }
     if (Array.isArray(opt.cons) && opt.cons.length) {
       for (const c of opt.cons.slice(0, 4)) box.append(text("div", "− " + String(c), "genui-con"));
     }
-    if (!picked) {
-      const btn = text("button", "Choose " + name, "genui-btn" + (opt.recommended ? " genui-primary" : ""));
+    if (!closed) {
+      const btn = text("button", name, "genui-btn" + (opt.recommended ? " genui-primary" : ""));
       btn.type = "button";
+      btn.setAttribute("aria-label", "Choose " + name);
       btn.onclick = async () => {
         if (busy) return;
         btn.disabled = true;
-        const ok = await submitMessage(opt.prompt || `Go with ${name}.`, { taskId: msg.task_id });
+        const ok = await submitMessage(opt.prompt || `Go with ${name}.`, {
+          taskId: msg.task_id,
+          answerTo: msg.id,
+          onAccepted: () => {
+            localStorage.setItem(pickKey, name);
+            msg.needs_input = false;
+          },
+        });
         if (ok) {
-          localStorage.setItem(pickKey, name);
-          card.replaceWith(renderDecisionCard(spec, msg));
+          if (card.isConnected) card.replaceWith(renderDecisionCard(spec, msg));
         } else btn.disabled = false;
       };
-      box.append(btn);
+      const targetActions = sharedActions || text("div", "", "genui-opt-actions");
+      targetActions.append(btn);
+      if (!sharedActions) box.append(targetActions);
     }
-    grid.append(box);
+    if (!isSimpleAction) grid.append(box);
   }
-  card.append(grid);
+  if (grid.childElementCount) card.append(grid);
+  if (sharedActions && sharedActions.childElementCount) {
+    if (msg.needs_input) {
+      const dismissBtn = text("button", "Dismiss", "genui-btn genui-dismiss");
+      dismissBtn.type = "button";
+      dismissBtn.title = "Dismiss this decision prompt as superseded or no longer needed";
+      dismissBtn.onclick = async () => {
+        dismissBtn.disabled = true;
+        await dismissNeedsInput(msg.id, msg.chat_id);
+        dismissBtn.disabled = false;
+      };
+      sharedActions.append(dismissBtn);
+    }
+    card.append(sharedActions);
+  } else if (!closed && msg.needs_input) {
+    const foot = text("div", "", "genui-actions genui-dec-footer");
+    const dismissBtn = text("button", "Dismiss", "genui-btn genui-dismiss");
+    dismissBtn.type = "button";
+    dismissBtn.title = "Dismiss this decision prompt as superseded or no longer needed";
+    dismissBtn.onclick = async () => {
+      dismissBtn.disabled = true;
+      await dismissNeedsInput(msg.id, msg.chat_id);
+      dismissBtn.disabled = false;
+    };
+    foot.append(dismissBtn);
+    card.append(foot);
+  } else if (closed && !approval && !picked && !msg.timed_approval) {
+    const foot = text("div", "", "genui-closed-row");
+    const reopen = text("button", "Show options", "genui-reopen");
+    reopen.type = "button";
+    reopen.onclick = () => {
+      msg._reopened = true;
+      card.replaceWith(renderDecisionCard(spec, msg));
+    };
+    foot.append(reopen);
+    card.append(foot);
+  }
   return card;
 }
 
@@ -2322,6 +2818,118 @@ function copyButton(value, label = "Copy", selectable = null) {
   return btn;
 }
 
+function fileButton(msg, href, label) {
+  const button = text("button", label, "md-file-chip md-media-chip");
+  button.style.maxWidth = "100%";
+  button.style.overflowWrap = "anywhere";
+  button.type = "button";
+  button.title = prettyMediaPath(href);
+  button.setAttribute("aria-haspopup", "dialog");
+  button.onclick = () => openLinkedFile(msg, href);
+  return button;
+}
+
+async function openLinkedFile(msg, href) {
+  const dialog = document.createElement("dialog");
+  dialog.id = "linkedFile";
+  dialog.setAttribute("aria-labelledby", "linkedFileTitle");
+  dialog.style.width = "min(92%, 720px)";
+  const head = text("div", "", "card-head");
+  const title = text("h2", mediaFileName(href));
+  title.id = "linkedFileTitle";
+  title.style.overflowWrap = "anywhere";
+  const close = text("button", "", "icon-button");
+  close.setAttribute("aria-label", "Close file");
+  close.innerHTML = icon("close");
+  const controller = new AbortController();
+  close.onclick = () => {
+    controller.abort();
+    dialog.close();
+  };
+  head.append(title, close);
+  const path = text("p", prettyMediaPath(stripFragmentQuery(href)), "card-sub");
+  path.style.userSelect = "text";
+  const preview = text("pre", "");
+  preview.style.cssText = "max-height:52dvh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;" +
+    "padding:12px;border-radius:10px;background:var(--surface-well);font:13px/1.55 monospace;user-select:text";
+  preview.hidden = true;
+  const status = text("p", "Opening file…");
+  status.setAttribute("role", "status");
+  const actions = text("div", "", "btn-row");
+  const save = text("button", "Save file", "btn primary");
+  save.type = "button";
+  save.hidden = true;
+  const progress = document.createElement("progress");
+  progress.setAttribute("aria-label", "File download");
+  progress.style.cssText = "width:100%;accent-color:var(--sky)";
+  progress.hidden = true;
+  const cancel = text("button", "Cancel download", "btn");
+  cancel.type = "button";
+  cancel.hidden = true;
+  cancel.onclick = close.onclick;
+  actions.append(save, cancel, copyButton(path.textContent, "Copy path", path));
+  dialog.append(head, path, preview, status, progress, actions);
+  dialog.onclose = () => {
+    controller.abort();
+    dialog.remove();
+  };
+  document.body.append(dialog);
+  dialog.showModal();
+
+  const read = (offset, inspect = false) => api("chats/" + msg.chat_id + "/linked-file", {
+    message_id: msg.id, href, offset, inspect,
+  });
+  try {
+    const info = await read(0, true);
+    if (!dialog.open) return;
+    checkFile(info);
+    title.textContent = info.name;
+    const size = fileSize(info.size);
+    status.textContent = size;
+    if (info.size && info.size <= 256 * 1024 && !localMediaKind(href) &&
+        !/\.(apk|gz|tgz|tar|zip|pdf|docx|xlsx|pptx)$/i.test(info.name)) {
+      // Treat the contents as plain text. Never mount scripts, cards or nested media.
+      preview.textContent = new TextDecoder().decode(decodeBase64Bytes(info.data));
+      preview.hidden = false;
+    }
+    let share;
+    save.hidden = false;
+    save.onclick = async () => {
+      if (save.disabled) return;
+      save.disabled = true;
+      const update = offset => {
+        progress.value = offset;
+        status.textContent = "Downloading " + Math.floor(100 * offset / info.size) + "% · " + fileSize(offset) + " of " + size;
+      };
+      try {
+        if (share) return await share();
+        if (info.size > chunkSize) {
+          progress.max = info.size;
+          progress.hidden = cancel.hidden = false;
+          save.hidden = true;
+          update(0);
+        }
+        const result = await downloadFile(info, read, update, controller.signal);
+        if (typeof result === "function") {
+          share = result;
+          save.textContent = "Share file";
+          status.textContent = size + " · Ready to share";
+        } else {
+          status.textContent = size + " · " + result;
+        }
+      } catch (e) {
+        if (dialog.open && e.name !== "AbortError") status.textContent = e.message || "Download failed. Try again.";
+        else if (!share) status.textContent = size;
+      } finally {
+        progress.hidden = cancel.hidden = true;
+        save.hidden = save.disabled = false;
+      }
+    };
+  } catch (e) {
+    if (dialog.open) status.textContent = e.message || "Could not open file.";
+  }
+}
+
 function runButton(script, workspaceId) {
   const btn = text("button", "", "run-code");
   btn.type = "button";
@@ -2369,11 +2977,11 @@ function body(el, msg) {
     for (const att of attachments) {
       const mediaKind = localMediaKind(att.href);
       if (mediaKind) {
-        const { card } = createMediaCard(mediaKind, att.href, att.label, wsId);
+        const { card } = createMediaCard(mediaKind, att.href, att.label, wsId, msg);
         wrap.append(card);
       } else {
-        const chip = text("span", "", "md-file-chip user-file-chip");
-        chip.title = prettyMediaPath(att.href);
+        const chip = fileButton(msg, att.href, "");
+        chip.classList.add("user-file-chip");
         chip.innerHTML = icon("file");
         chip.append(text("span", att.label));
         wrap.append(chip);
@@ -2404,14 +3012,11 @@ function body(el, msg) {
 
   // 1. Render Markdown images/media (![alt](path)) from local host paths safely; keep remote images blocked.
   el.querySelectorAll("img").forEach((img) => {
-    const rawSrc = (img.getAttribute("src") || "").trim();
+    const rawSrc = (img.getAttribute("data-src") || "").trim();
     const alt = (img.getAttribute("alt") || "").trim();
-    img.removeAttribute("src");
     if (/^https?:\/\//i.test(rawSrc)) {
       const a = document.createElement("a");
       a.href = rawSrc;
-      a.target = "_blank";
-      a.rel = "noopener noreferrer";
       a.textContent = alt || rawSrc;
       img.replaceWith(a);
       return;
@@ -2421,7 +3026,7 @@ function body(el, msg) {
       return;
     }
     const kind = localMediaKind(rawSrc) || "image";
-    const { card } = createMediaCard(kind, rawSrc, alt, wsId);
+    const { card } = createMediaCard(kind, rawSrc, alt, wsId, msg);
     const parent = img.parentElement;
     if (
       parent?.tagName === "P" &&
@@ -2434,21 +3039,17 @@ function body(el, msg) {
     }
   });
 
-  // 2. Sanitize links: allow https(s), render inline previews for local media links, and chip non-media file links.
+  // 2. Web links leave ACE. Local files go through the authenticated chat.
   const embeddedByHref = new Map();
   el.querySelectorAll("a").forEach((a) => {
     const href = (a.getAttribute("href") || "").trim();
-    if (/^https?:\/\//i.test(href)) {
-      a.target = "_blank";
-      a.rel = "noopener noreferrer";
-      return;
-    }
+    if (webLink(a, href)) return;
     const mediaKind = localMediaKind(href);
     if (mediaKind) {
       const label = (a.textContent || "").trim() || mediaFileName(href);
       let entry = embeddedByHref.get(href);
       if (!entry) {
-        entry = createMediaCard(mediaKind, href, label, wsId);
+        entry = createMediaCard(mediaKind, href, label, wsId, msg);
         embeddedByHref.set(href, entry);
         const block = a.closest("p, li, blockquote") || a;
         if (block.tagName === "P" && block.childNodes.length === 1 && block.firstChild === a) {
@@ -2470,12 +3071,10 @@ function body(el, msg) {
       return;
     }
     if (isLocalHref(href)) {
-      const chip = text("span", (a.textContent || "").trim() || mediaFileName(href), "md-file-chip");
-      chip.title = prettyMediaPath(href);
-      a.replaceWith(chip);
+      a.replaceWith(fileButton(msg, href, (a.textContent || "").trim() || mediaFileName(href)));
       return;
     }
-    a.removeAttribute("href");
+    a.replaceWith(...a.childNodes);
   });
   el.querySelectorAll("pre").forEach((pre) => {
     const code = pre.querySelector("code");
@@ -2578,12 +3177,55 @@ function bottom() {
 scroll.addEventListener(
   "scroll",
   () => {
-    pinned = atEnd();
+    pinned = Date.now() >= jumpingUntil && atEnd();
+    scheduleRead();
   },
   { passive: true },
 );
 const topBar = document.querySelector(".top-bar");
 const composeArea = document.querySelector(".compose-area");
+// A background WebView, open terminal or phone drawer can leave a whole
+// transcript mounted. Acknowledge only finished replies actually in view.
+let readTimer, openedMarker;
+function scheduleRead() {
+  clearTimeout(readTimer);
+  if (openedMarker !== current?.unread_marker) openedMarker = null;
+  if (live && current && (openedMarker || messages.some((m) => m.unread)))
+    readTimer = setTimeout(markVisibleRead, 300);
+}
+async function markVisibleRead() {
+  if (!live || !current || document.hidden || !document.hasFocus() || !scroll.clientHeight ||
+      scroll.closest("[inert]") || isComposerSheetOpen() || document.querySelector("dialog[open]")) return;
+  // Only acknowledge the reminder seen when the user chose this context.
+  // A chat already open here or on another device must not consume a new mark.
+  if (openedMarker && openedMarker === current.unread_marker && messagesByChat.has(current.id)) {
+    const marker = openedMarker;
+    api("chats/" + current.id + "/read", { opened: marker }, "PATCH").then(() => {
+      if (openedMarker === marker) openedMarker = null;
+    }).catch(() => {}); // Retry on the next view change.
+  }
+  const top = Math.max(scroll.getBoundingClientRect().top, topBar.getBoundingClientRect().bottom);
+  const bottom = composeArea.getBoundingClientRect().top;
+  const visible = messages.filter((m) => {
+    if (!m.unread || m.chat_id !== current.id) return false;
+    const rect = rowById.get(m.id)?.getBoundingClientRect();
+    return rect && Math.min(rect.bottom, bottom) - Math.max(rect.top, top) >= 12;
+  });
+  if (!visible.length) return;
+  try {
+    await api("chats/" + current.id + "/read", visible.map((m) => m.id));
+    for (const m of visible) m.unread = false;
+  } catch {
+    // Reconnect or the next view change will retry. Never clear on failure.
+  }
+}
+window.addEventListener("focus", scheduleRead);
+document.addEventListener("visibilitychange", scheduleRead);
+document.addEventListener("close", scheduleRead, true);
+const readObserver = new MutationObserver(scheduleRead);
+for (const id of ["view-prism", "conversation", "composerSheet"])
+  readObserver.observe($(id), { attributeFilter: ["inert", "data-mode", "data-open"] });
+
 const chatResize = new ResizeObserver((entries) => {
   if (entries.some((entry) => entry.target === topBar)) {
     scroll.style.setProperty("--bar-height", topBar.offsetHeight + "px");
@@ -2592,6 +3234,7 @@ const chatResize = new ResizeObserver((entries) => {
     scroll.style.setProperty("--compose-height", composeArea.offsetHeight + "px");
   }
   if (pinned) bottom();
+  scheduleRead();
 });
 chatResize.observe(scroll);
 chatResize.observe(list);
@@ -2794,8 +3437,9 @@ function tickTaskTimer() {
 }
 
 // Read-only transcript. Don't duplicate interactive cards, media requests or chat element IDs.
-function taskMessage(m) {
+function taskMessage(m, previous) {
   const row = text("div", "", "task-message");
+  row.dataset.message = m.id;
   row.dataset.role = m.role;
   const name = m.role === "user" ? (m.dictated ? "You · Dictated" : "You")
     : m.role === "check" ? "Completion check" : agentName(m);
@@ -2805,7 +3449,8 @@ function taskMessage(m) {
   const copy = text("div", m.text, "task-copy");
   if (m.role !== "user" && hasProgress(m)) {
     copy.className = "progress-pass";
-    const stream = text("div", "", "progress-stream");
+    // Preserve open groups and scroll positions across a task refresh.
+    const stream = previous?.querySelector(".progress-stream") || text("div", "", "progress-stream");
     copy.replaceChildren(stream);
     renderTimeline(stream, m);
   } else if (!m.text && m.status === "running") {
@@ -2853,7 +3498,10 @@ function renderTaskDetail() {
       $("taskElapsed").textContent = "";
     }
   }
-  updateTaskTranscript((box) => box.replaceChildren(...thread.map(taskMessage)));
+  updateTaskTranscript((box) => {
+    const previous = new Map(Array.from(box.children, (row) => [row.dataset.message, row]));
+    box.replaceChildren(...thread.map((m) => taskMessage(m, previous.get(String(m.id)))));
+  });
   updateTaskStatus();
 }
 
@@ -2886,7 +3534,7 @@ const stepLabels = {
 };
 const stepTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
-function progressStep(step, running) {
+function progressStep(step, running, summary) {
   const row = text("li", "", "progress-step");
   const name = step.name || stepLabels[step.action] || "Tool call";
   const status = step.failed ? "Failed" : step.finished ? "Finished" :
@@ -2899,7 +3547,36 @@ function progressStep(step, running) {
   const time = text("time", stepTime.format(new Date(step.at)));
   time.dateTime = step.at;
   row.append(text("strong", name), time, text("span", meta.join(" · ")));
+  const pending = running && !step.finished;
+  if (step.action === "thinking") {
+    if (summary) {
+      const body = text("div", "", "message-body progress-summary");
+      progressMarkdown(body, summary);
+      row.append(body);
+    } else {
+      row.append(text("div", pending ? "Waiting for a reasoning summary…" : "No reasoning summary was shared.", "progress-note"));
+    }
+  } else if (step.has_output) {
+    row.append(text("pre", "Loading output…", "progress-result"));
+  } else {
+    row.append(text("div", pending ? "Waiting for output…" : "No text output was saved.", "progress-note"));
+  }
   return row;
+}
+
+// Fetch only expanded results. Async replies target the original nodes, never
+// a new task, chat or pass. Tool output is plain text even when it looks like HTML.
+async function loadStepOutputs(m, pending) {
+  const indices = [...pending.keys()];
+  const path = "chats/" + m.chat_id + "/messages/" + m.id + "/tool-output";
+  try {
+    const results = new Map(await api(path + "?first=" + indices[0] + "&last=" + indices.at(-1)));
+    for (const [index, box] of pending) {
+      box.textContent = results.get(index) ?? "Output is no longer available.";
+    }
+  } catch {
+    for (const box of pending.values()) box.textContent = "Couldn’t load output. Reopen Tool calls to retry.";
+  }
 }
 
 function progressGroup(cls, glyph) {
@@ -2907,7 +3584,7 @@ function progressGroup(cls, glyph) {
   const header = text("summary", "");
   header.innerHTML = icon(glyph) + "<span></span>" + icon("chevronRight");
   group.append(header);
-  if (cls === "progress-thinking") group.append(text("div", "", "message-body progress-summary"));
+  if (cls === "progress-thinking") group.append(text("div", "", "message-body progress-standalone"));
   group.append(text("ol", "", "progress-steps"));
   return group;
 }
@@ -2919,15 +3596,28 @@ function progressMarkdown(body, value) {
   body.innerHTML = value ? progressMd.render(value) : "";
 }
 
-function updateGroup(group, label, steps, running, summary) {
-  group.hidden = !steps.length && !summary;
+function updateGroup(group, label, entry, m, running) {
+  const { steps, summaries, first } = entry;
   group.querySelector("summary span").textContent = label;
-  const body = group.querySelector(".progress-summary");
-  if (body) progressMarkdown(body, summary);
+  const body = group.querySelector(".progress-standalone");
+  if (body) progressMarkdown(body, steps.length ? "" : summaries[0]);
   const list = group.querySelector(".progress-steps");
-  // Defer creating the list until it is requested. Keep the disclosure and
-  // its focus intact when a new tool finishes or a history page arrives.
-  group.ontoggle = () => list.replaceChildren(...(group.open ? steps.map((s) => progressStep(s, running)) : []));
+  group.ontoggle = () => {
+    if (!group.open) return list.replaceChildren();
+    const pending = new Map();
+    for (const [index, step] of steps.entries()) {
+      // A later call finishing shouldn't replace a result being read or selected.
+      const old = list.children[index];
+      const version = [step.finished, step.has_output, !step.finished && running, !step.finished && live, summaries[index]].join("/");
+      if (old?.stepVersion === version) continue;
+      const row = progressStep(step, running, summaries[index]);
+      row.stepVersion = version;
+      if (step.has_output && entry.kind === "tools") pending.set(first + index, row.querySelector(".progress-result"));
+      if (old) old.replaceWith(row);
+      else list.append(row);
+    }
+    if (pending.size) loadStepOutputs(m, pending);
+  };
   group.ontoggle();
 }
 
@@ -2951,13 +3641,14 @@ function timeline(m) {
     const at = groups.get(offset);
     const kind = step.action === "thinking" ? "thinking" : "tools";
     if (at.at(-1)?.kind !== kind) {
-      at.push({ kind, key: "step-" + (index + m.progress.omitted), steps: [], summaries: [] });
+      const first = index + m.progress.omitted;
+      at.push({ kind, first, key: "step-" + first, steps: [], summaries: [] });
     }
     const entry = at.at(-1);
     entry.steps.push(step);
     if (step.summary_range) {
       hasRanges = true;
-      entry.summaries.push(summary.slice(...step.summary_range).trim());
+      entry.summaries[entry.steps.length - 1] = summary.slice(...step.summary_range).trim();
     }
   }
   const positions = [...boundaries].sort((a, b) => a - b);
@@ -2967,7 +3658,7 @@ function timeline(m) {
     if (value.trim()) entries.push({ kind: "response", key: "text-" + offset, value });
   }
   // Replies saved before timeline support may have only a standalone summary.
-  if (summary && !hasRanges) {
+  if (summary && !hasRanges && !m.progress?.omitted) {
     let group = entries.findLast((e) => e.kind === "thinking");
     if (!group) {
       group = { kind: "thinking", key: "summary", steps: [], summaries: [] };
@@ -2998,9 +3689,9 @@ function renderTimeline(stream, m) {
       progressMarkdown(node, entry.value);
     } else if (node.dataset.version !== version) {
       node.dataset.version = version;
-      const summary = entry.summaries.join("\n\n");
+      const summary = entry.summaries.some(Boolean);
       const label = thinking ? (summary ? "Thinking summary" : "Thinking") : "Tool calls · " + entry.steps.length;
-      updateGroup(node, label, entry.steps, running, summary);
+      updateGroup(node, label, entry, m, running);
       const active = running && entry.steps.some((s) => !s.finished);
       node.dataset.state = active ? "running" : entry.steps.some((s) => s.failed) ? "failed" : "done";
     }
@@ -3088,7 +3779,7 @@ function renderTasks() {
   const pill = $("heartbeats");
   pill.hidden = !pulses.length;
   pill.replaceChildren(...pulses.map((job) => {
-    const button = text("button", "", "");
+    const button = text("button", "", "frosted-glass");
     button.type = "button";
     button.innerHTML = icon("calendar");
     button.append("Heartbeat · " + job.name + (job.paused ? " · Paused" : ""));
@@ -3199,6 +3890,12 @@ function buildMessageRow(m) {
   row.dataset.id = String(m.id);
   const timeLabel = new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const meta = text("div", "", "msg-meta");
+  if (m.role !== "user") {
+    const dot = text("i", "", "msg-prov-dot");
+    dot.setAttribute("aria-hidden", "true");
+    if (m.provider) dot.dataset.provider = m.provider;
+    meta.append(dot);
+  }
   meta.append(
     text(
       "strong",
@@ -3232,7 +3929,7 @@ function buildMessageRow(m) {
 }
 
 function renderMessages(reset = false, { prepending = false } = {}) {
-  const follow = reset || atEnd();
+  const follow = reset || (!prepending && Date.now() >= jumpingUntil && atEnd());
   const desired = [];
   const activeIds = new Set();
   const delegated = new Map();
@@ -3322,6 +4019,8 @@ function renderMessages(reset = false, { prepending = false } = {}) {
 
   for (const m of messages) seenIds.add(m.id);
   if (messages.length > 0) hydratingThread = false;
+  syncAllMessageInputRows();
+  scheduleRead();
 
   setThreadMode(Boolean(current || messages.length > 0), true);
   $("older").hidden = !hasOlder;
@@ -3375,6 +4074,17 @@ function updateTools() {
     ? (space.root !== space.path ? "Isolated · " : "") + space.name
     : "Choose workspace";
   $("workspace").title = space?.path || "Open workspace";
+  const header = $("contextHeader");
+  if (header) {
+    const spaceLabel = space ? (space.root !== space.path ? "Isolated · " : "") + space.name : "";
+    const titleLabel = current ? (current.title || "New context") : "New context";
+    header.hidden = !space;
+    header.dataset.hasContext = String(Boolean(current));
+    $("contextCrumbSpace").textContent = spaceLabel;
+    $("contextCrumbTitle").textContent = titleLabel;
+    header.title = current ? `${spaceLabel} · ${titleLabel} — Context details` : `${spaceLabel} — Switch workspace`;
+    header.setAttribute("aria-label", current ? `Context details for ${titleLabel} in ${spaceLabel}` : `Workspace ${spaceLabel}`);
+  }
   input.placeholder = dictating ? "Listening…" : target ? "Message " + agentName(target) + "…" : "Install a coding agent to chat";
 }
 
@@ -3382,8 +4092,30 @@ const contextTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute
 const contextDate = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" });
 
 let editingContext;
-function contextDetails(id, original) {
+const contextRead = $("contextRead");
+const contextDismissInput = $("contextDismissInput");
+function syncContextRead(chat) {
+  contextRead.hidden = typeof chat.unread !== "boolean";
+  editingContext.unread = chat.unread;
+  contextRead.innerHTML = icon(chat.unread ? "mailOpen" : "mail");
+  contextRead.append(chat.unread ? "Mark as read" : "Mark as unread");
+}
+function syncContextInput(chat) {
+  if (!contextDismissInput) return;
+  const count = Array.isArray(chat.pending_inputs) ? chat.pending_inputs.length : 0;
+  editingContext.pendingInputCount = count;
+  contextDismissInput.hidden = count === 0;
+  if (!count) return;
+  contextDismissInput.innerHTML = icon("check");
+  contextDismissInput.append(count === 1 ? "Dismiss needs input" : `Dismiss ${count} input prompts`);
+}
+function contextDetails(chat) {
+  const { id, title: original } = chat;
   editingContext = { id, original };
+  contextRead.disabled = false;
+  syncContextRead(chat);
+  if (contextDismissInput) contextDismissInput.disabled = false;
+  syncContextInput(chat);
   const code = $("contextId");
   code.textContent = id;
   $("copyContextId").replaceChildren(copyButton(id, "Copy context ID", code));
@@ -3393,6 +4125,41 @@ function contextDetails(id, original) {
   $("contextError").textContent = "";
   $("renameContext").disabled = true;
   $("contextDialog").showModal();
+}
+
+contextRead.onclick = async () => {
+  const editing = editingContext;
+  contextRead.disabled = true;
+  $("contextError").textContent = "";
+  try {
+    const chat = await api("chats/" + editing.id + "/read", { unread: !editing.unread }, "PATCH");
+    if (chat?.id !== editing.id) throw Error("Update the ACE host to change read status.");
+    if (editing === editingContext && $("contextName").value === editing.original)
+      $("contextDialog").close();
+  } catch (e) {
+    if (editing === editingContext && $("contextDialog").open) $("contextError").textContent = e.message;
+    else notice(e.message);
+  } finally {
+    if (editing === editingContext) contextRead.disabled = false;
+  }
+};
+
+if (contextDismissInput) {
+  contextDismissInput.onclick = async () => {
+    const editing = editingContext;
+    contextDismissInput.disabled = true;
+    $("contextError").textContent = "";
+    try {
+      const ok = await dismissNeedsInput(null, editing.id, { rethrow: true });
+      if (ok && editing === editingContext && $("contextName").value === editing.original)
+        $("contextDialog").close();
+    } catch (e) {
+      if (editing === editingContext && $("contextDialog").open) $("contextError").textContent = e.message;
+      else notice(e.message);
+    } finally {
+      if (editing === editingContext) contextDismissInput.disabled = false;
+    }
+  };
 }
 
 $("contextName").oninput = () => {
@@ -3449,8 +4216,29 @@ async function loadSpaceChats(id) {
   renderHistory();
 }
 
+const statusLabels = {
+  needs_input: "Needs input",
+  error: "Failed",
+  unread: "Unread",
+  working: "Working",
+};
+function sidebarStatus(c) {
+  if (reviews.pending(c.id) || c.pending_clarification || c.attention === "needs_input") return "needs_input";
+  if (c.attention === "error") return "error";
+  if (c.active_message || c.active_subagents) return "working";
+  return c.attention === "unread" ? "unread" : "";
+}
+
 function renderSpaceHistory(id, group) {
   const { items: chats = [], hasMore, loading, error } = chatsBySpace.get(id) || {};
+  if ($("contextDialog").open) {
+    const editing = chats.find((c) => c.id === editingContext?.id);
+    if (editing) {
+      if (editing.unread !== editingContext.unread) syncContextRead(editing);
+      const count = Array.isArray(editing.pending_inputs) ? editing.pending_inputs.length : 0;
+      if (count !== editingContext.pendingInputCount) syncContextInput(editing);
+    }
+  }
   const today = new Date().toDateString();
   const host = group.querySelector(".history-list");
   host.setAttribute("aria-busy", String(!!loading));
@@ -3469,7 +4257,7 @@ function renderSpaceHistory(id, group) {
     chats
       .map(
         (c) =>
-          `${c.id}\t${c.title || ""}\t${c.updated_at || ""}\t${c.active_message || ""}\t${c.active_subagents || 0}\t${pendingSchedules(c.id).length}\t${display(c)}`,
+          `${c.id}\t${c.title || ""}\t${c.updated_at || ""}\t${c.active_message || ""}\t${c.active_subagents || 0}\t${pendingSchedules(c.id).length}\t${display(c)}\t${sidebarStatus(c)}\t${!!c.unread_marker}\t${(c.pending_inputs || []).map((p) => p.message_id).join(",")}`,
       )
       .join("\n");
   if (listSig === historySignatures.get(host) && host.children.length === chats.length) {
@@ -3489,8 +4277,31 @@ function renderSpaceHistory(id, group) {
       const label =
         updated.toDateString() === today ? contextTime.format(updated) : contextDate.format(updated);
       el.title = (c.title || "New context") + " · " + display(c);
-      const meta = text("small", c.active_subagents ? agentName(c) :
-        c.active_message ? "●  " + agentName(c) + "  ·  Working" : agentName(c) + "  ·  " + label);
+      const status = sidebarStatus(c);
+      const meta = text("small", "");
+      if (status) {
+        el.dataset.status = status;
+        const firstInput = status === "needs_input" ? (c.pending_inputs || [])[0] : null;
+        el.title +=
+          " · " +
+          statusLabels[status] +
+          (firstInput?.title ? ": " + firstInput.title : "") +
+          (firstInput?.superseded ? " (may be superseded)" : "") +
+          " · " +
+          label;
+        const mark = text("i", "", "chat-status");
+        mark.setAttribute("aria-hidden", "true");
+        if (status !== "unread") mark.innerHTML = icon(status);
+        el.append(mark);
+        if (status !== "working" || !c.active_subagents)
+          meta.append(text("strong", statusLabels[status], "chat-status-label"), " · ");
+        if (c.unread_marker && status !== "unread") {
+          el.dataset.unread = "";
+          el.title += " · Unread";
+          el.setAttribute("aria-description", "Marked as unread");
+        }
+      }
+      meta.append(agentName(c) + (status ? "" : " · " + label));
       const scheduled = pendingSchedules(c.id).length;
       if (scheduled) {
         const badge = text("b", "", "schedule-badge");
@@ -3502,11 +4313,15 @@ function renderSpaceHistory(id, group) {
       }
       showSubagents(meta, c.active_subagents);
       el.append(text("span", c.title || "New context"), meta);
+      const latest = () => chatsBySpace.get(id)?.items.find((item) => item.id === c.id);
       el.onclick = () => {
-        const latest = chatsBySpace.get(id)?.items.find((item) => item.id === c.id);
-        if (latest) openInWorkspace(id, latest);
+        const chat = latest();
+        if (chat) openInWorkspace(id, chat);
       };
-      return sidebarRow(el, "Manage context " + (c.title || "New context"), "Rename or copy context ID", () => contextDetails(c.id, c.title));
+      return sidebarRow(el, "Manage context " + (c.title || "New context"), "Manage context", () => {
+        const chat = latest();
+        if (chat) contextDetails(chat);
+      });
     }),
   );
 }
@@ -3600,6 +4415,31 @@ function saveDraft(key, value, dictated) {
   if (value && dictated) localStorage.setItem(key + ".dictated", "1");
   else localStorage.removeItem(key + ".dictated");
 }
+// Another tab may have selected a different chat or edited the same draft.
+// Never overwrite its localStorage or navigate away from unsaved work.
+export function canRefreshChat() {
+  if (!live || restoring || busy || dictating || finishingSend || voiceMode || pendingAttachments.length ||
+      current?.active_message || messages.some((m) => m.status === "running") ||
+      !$("loopQuickMenu").hidden || !atEnd() || list.querySelector("[data-edited]")) return false;
+  if (!current && (!newCheck || newLoopConfig || newAssumedTouched ||
+      (target && !same(target, initialTarget())))) return false;
+  const key = draftKey();
+  return String(activeSpace()?.id) === localStorage.getItem("ace.workspace") &&
+    (current?.id || "") === localStorage.getItem("ace.active") &&
+    (localStorage.getItem(key) || "") === input.value &&
+    (localStorage.getItem(key + ".dictated") === "1") === draftDictated &&
+    (JSON.parse(localStorage.getItem(key + ".task"))?.task || null) === taskRecipient;
+}
+
+// In-chat forms keep unsubmitted choices in the DOM until the card is replaced.
+for (const event of ["input", "click"]) {
+  list.addEventListener(event, (e) => {
+    if (event === "click" && !e.target.closest(".genui-opt, .genui-switch, .genui-chip")) return;
+    const card = e.target.closest(".genui-clarify, .genui-loop-launch");
+    if (card) card.dataset.edited = "true";
+  });
+}
+
 function restoreDraft() {
   const key = draftKey();
   input.value = localStorage.getItem(key) || "";
@@ -3670,6 +4510,19 @@ async function refresh(reset = false) {
   }
   const prior = count && newest.length ? messages.filter((m) => m.id < newest[0].id) : [];
   if (!prior.length) hasOlder = fullPage;
+  applyAuthoritativeNeedsInput(current, prior);
+  // An open approval can be older than the page refreshed by an answer.
+  // Recheck just its request so another device can't keep a stale button.
+  for (const m of prior) {
+    if (!m.needs_input || m.timed_approval || !m.text.includes("requires_approval")) continue;
+    const pass = await api(path + "?request_id=" + encodeURIComponent(m.request_id));
+    if (current?.id !== id || seq !== revision) return;
+    const saved = pass.find((item) => item.id === m.id);
+    if (saved) {
+      m.needs_input = saved.needs_input;
+      m.timed_approval = saved.timed_approval;
+    }
+  }
   // A live event can overtake the history snapshot, especially on a slow connection.
   for (const m of newest) {
     if (m.status !== "running") continue;
@@ -3710,12 +4563,15 @@ $("older").onclick = async () => {
     notice(e.message);
   }
 };
-function open(c) {
+function open(c, explicit = true) {
   if (busy || dictating) return;
+  openedMarker = explicit ? c?.unread_marker : null;
   const wasRestoring = restoring;
   restoring = false;
   epoch++;
   revision++;
+  jumpSeq++;
+  jumpingUntil = 0;
   closeComposerSheet({ restoreFocus: false });
   onChatFocus?.();
   closeDrawer();
@@ -3723,6 +4579,7 @@ function open(c) {
   const nextId = c?.id || null;
   const sameContext = Boolean(c && prevId === nextId && !wasRestoring && messages.length > 0);
   if (prevId !== nextId) {
+    needsInputIndex = 0;
     $("taskDialog").close();
     clearTimeout(voiceAutoTimer);
     resetStreamVoice({ abort: true });
@@ -3756,6 +4613,7 @@ function open(c) {
   }
   const cached = c ? messagesByChat.get(c.id) : null;
   messages = cached ? cached.items.slice() : [];
+  if (c && messages.length) applyAuthoritativeNeedsInput(c, messages);
   hasOlder = cached ? cached.hasOlder : false;
   revokeMediaBlobs();
   rowById.clear();
@@ -3769,6 +4627,10 @@ function open(c) {
   if (c) refresh(!cached).catch((e) => notice(e.message));
 }
 $("newButton").onclick = () => open(null);
+$("contextHeader")?.addEventListener("click", () => {
+  if (current) contextDetails(current);
+  else if (!$("workspace").disabled) $("workspace").click();
+});
 $("autoCheck").onclick = async () => {
   const enabled = $("autoCheck").getAttribute("aria-checked") !== "true";
   busy = true;
@@ -3925,114 +4787,99 @@ $("chatLoopWorktree")?.addEventListener("click", () => {
   if (!cfg) return;
   persistLoopConfig({ ...cfg, isolate_worktree: !cfg.isolate_worktree });
 });
-$("chatAssumedIntent")?.addEventListener("click", () => {
-  const cfg = activeAssumedIntent();
-  const next = { ...cfg, enabled: !cfg.enabled };
-  persistAssumedIntent(next);
-  notice(
-    next.enabled
-      ? `Assumed intent on (${formatTimeoutLabel(next.timeout_minutes)}). A timeout cannot grant permission.`
-      : "Assumed intent off for this context.",
-  );
-});
-$("chatAssumedSlider")?.addEventListener("input", (e) => {
-  const mins = Math.max(1, Math.min(120, Math.round(Number(e.target.value) || 30)));
-  if ($("chatAssumedValue")) $("chatAssumedValue").textContent = formatTimeoutLabel(mins);
-  document.querySelectorAll("#chatAssumedPresets .assumed-preset").forEach((btn) => {
-    const active = Number(btn.dataset.mins) === mins;
-    btn.classList.toggle("is-selected", active);
-    btn.setAttribute("aria-pressed", String(active));
+function bindIntentTimeout(prefix, config, save) {
+  const slider = $(prefix + "AssumedSlider");
+  const apply = (minutes) => save({ enabled: minutes > 0, timeout_minutes: minutes || config().timeout_minutes });
+  slider.addEventListener("input", () => renderIntentTimeout(prefix, slider.valueAsNumber));
+  slider.addEventListener("change", () => apply(slider.valueAsNumber));
+  $(prefix + "AssumedPresets").querySelectorAll("button").forEach((btn) => {
+    btn.addEventListener("click", () => apply(Number(btn.dataset.mins)));
   });
-  clearTimeout(assumedSaveTimer);
-  assumedSaveTimer = setTimeout(() => {
-    const cfg = activeAssumedIntent();
-    if (!cfg.enabled) return;
-    persistAssumedIntent({ enabled: true, timeout_minutes: mins });
-  }, 200);
-});
-document.querySelectorAll("#chatAssumedPresets .assumed-preset").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const mins = Math.max(1, Math.min(120, Number(btn.dataset.mins) || 30));
-    clearTimeout(assumedSaveTimer);
-    if ($("chatAssumedSlider")) $("chatAssumedSlider").value = String(mins);
-    persistAssumedIntent({ enabled: true, timeout_minutes: mins });
-  });
-});
-$("assumedProceedBtn")?.addEventListener("click", async () => {
-  if (!current || busy) return;
-  const btn = $("assumedProceedBtn");
-  if (btn) btn.disabled = true;
-  try {
-    await api("chats/" + current.id + "/assumed-intent/proceed", {}, "POST");
-    current = await api("chats/" + current.id);
-    renderAssumedIntentBanner();
-    await refresh(true);
-    renderHistory();
-    updateTools();
-  } catch (e) {
-    notice(e.message);
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-});
-$("assumedSnoozeBtn")?.addEventListener("click", async () => {
-  if (!current || busy) return;
-  const btn = $("assumedSnoozeBtn");
-  if (btn) btn.disabled = true;
-  try {
-    current = await api("chats/" + current.id + "/assumed-intent/snooze", { minutes: 15 }, "POST");
-    renderAssumedIntentBanner();
-    updateTools();
-    notice("Snoozed Assumed intent by 15 min.");
-  } catch (e) {
-    notice(e.message);
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-});
-$("assumedCancelBtn")?.addEventListener("click", async () => {
-  if (!current) return;
-  try {
-    current = await api("chats/" + current.id + "/assumed-intent/cancel", {}, "POST");
-    renderAssumedIntentBanner();
-    updateTools();
-    notice("Auto-proceed cancelled for this question.");
-  } catch (e) {
-    notice(e.message);
-  }
-});
-$("defaultAssumedToggle")?.addEventListener("click", () => {
-  const next = { ...defaultAssumedIntent, enabled: !defaultAssumedIntent.enabled };
-  persistDefaultAssumedIntent(next);
-  notice(
-    next.enabled
-      ? `New contexts will start with Assumed intent on (${formatTimeoutLabel(next.timeout_minutes)}).`
-      : "Assumed intent default turned off for new contexts.",
-  );
-});
-$("defaultAssumedSlider")?.addEventListener("input", (e) => {
-  const mins = Math.max(1, Math.min(120, Math.round(Number(e.target.value) || 30)));
-  if ($("defaultAssumedValue")) $("defaultAssumedValue").textContent = formatTimeoutLabel(mins);
-  document.querySelectorAll("#defaultAssumedPresets .assumed-preset").forEach((btn) => {
-    const active = Number(btn.dataset.mins) === mins;
-    btn.classList.toggle("is-selected", active);
-    btn.setAttribute("aria-pressed", String(active));
-  });
-  clearTimeout(defaultAssumedSaveTimer);
-  defaultAssumedSaveTimer = setTimeout(() => {
-    persistDefaultAssumedIntent({ ...defaultAssumedIntent, timeout_minutes: mins });
-  }, 200);
-});
-document.querySelectorAll("#defaultAssumedPresets .assumed-preset").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const mins = Math.max(1, Math.min(120, Number(btn.dataset.mins) || 30));
-    clearTimeout(defaultAssumedSaveTimer);
-    if ($("defaultAssumedSlider")) $("defaultAssumedSlider").value = String(mins);
-    persistDefaultAssumedIntent({ ...defaultAssumedIntent, timeout_minutes: mins });
-  });
-});
+}
+bindIntentTimeout("chat", activeAssumedIntent, persistAssumedIntent);
+bindIntentTimeout("default", () => defaultAssumedIntent, persistDefaultAssumedIntent);
 
-async function submitMessage(rawText, { fromVoice = false, fromComposer = false, taskId } = {}) {
+async function controlCountdown(action) {
+  const chat = current;
+  const pending = chat?.pending_clarification;
+  if (!pending || (busy && action !== "cancel")) return;
+  const path = "chats/" + chat.id;
+  const buttons = $("assumedIntentBanner").querySelectorAll("button");
+  buttons.forEach((btn) => btn.disabled = true);
+  try {
+    const result = await api(path + "/assumed-intent/" + action, {
+      message_id: pending.message_id, ...(action === "snooze" ? { minutes: 15 } : {}),
+    });
+    if (current?.id !== chat.id) return;
+    const saved = action === "proceed" ? await api(path) : result;
+    if (current?.id !== chat.id) return;
+    current = saved;
+    syncLoadedNeedsInput(saved);
+    if (action === "proceed") await refresh(true);
+    if (action === "snooze") notice("Snoozed Assumed Intent by 15 min.");
+    if (action === "cancel") notice(pending.approved ? "Auto-approval cancelled." : "Countdown cancelled.");
+    renderHistory();
+  } catch (e) {
+    if (current?.id === chat.id) notice(e.message);
+  } finally {
+    buttons.forEach((btn) => btn.disabled = false);
+    updateTools();
+  }
+}
+$("assumedProceedBtn")?.addEventListener("click", () => controlCountdown("proceed"));
+$("assumedSnoozeBtn")?.addEventListener("click", () => controlCountdown("snooze"));
+$("assumedCancelBtn")?.addEventListener("click", () => controlCountdown("cancel"));
+$("assumedJumpBtn")?.addEventListener("click", () => {
+  const mid = current?.pending_clarification?.message_id;
+  if (mid) jumpToMessage(mid);
+});
+$("needsInputJumpBtn")?.addEventListener("click", () => {
+  const items = openPendingInputs(current);
+  const item = items[needsInputIndex] || items[0];
+  if (item) jumpToMessage(item.message_id);
+});
+$("needsInputShowBtn")?.addEventListener("click", () => {
+  const items = openPendingInputs(current);
+  const item = items[needsInputIndex] || items[0];
+  if (item) jumpToMessage(item.message_id);
+});
+$("needsInputNextBtn")?.addEventListener("click", () => {
+  const items = openPendingInputs(current);
+  if (items.length <= 1) return;
+  needsInputIndex = (needsInputIndex + 1) % items.length;
+  renderNeedsInputBanner();
+  const item = items[needsInputIndex];
+  if (item) jumpToMessage(item.message_id);
+});
+$("needsInputDismissBtn")?.addEventListener("click", async () => {
+  const items = openPendingInputs(current);
+  const item = items[needsInputIndex] || items[0];
+  if (!item) return;
+  const btns = $("needsInputBanner").querySelectorAll("button");
+  btns.forEach((b) => (b.disabled = true));
+  try {
+    await dismissNeedsInput(item.message_id, current.id);
+  } finally {
+    btns.forEach((b) => (b.disabled = false));
+    renderNeedsInputBanner();
+  }
+});
+$("needsInputDismissAllBtn")?.addEventListener("click", async () => {
+  const items = openPendingInputs(current);
+  if (!items.length) return;
+  const btns = $("needsInputBanner").querySelectorAll("button");
+  btns.forEach((b) => (b.disabled = true));
+  try {
+    await dismissNeedsInput(
+      items.map((p) => p.message_id),
+      current.id,
+    );
+  } finally {
+    btns.forEach((b) => (b.disabled = false));
+    renderNeedsInputBanner();
+  }
+});
+async function submitMessage(rawText, { fromVoice = false, fromComposer = false, taskId, answerTo, onAccepted } = {}) {
   const recipient = fromComposer ? taskRecipient : null;
   const newTask = recipient === "new";
   if (fromComposer) taskId = newTask ? undefined : recipient || undefined;
@@ -4078,14 +4925,27 @@ async function submitMessage(rawText, { fromVoice = false, fromComposer = false,
     const key = "ace.retry." + current.id;
     const prior = JSON.parse(localStorage.getItem(key) || "null");
     const request =
-      prior?.text === draft && prior.task_id === taskId && !!prior.new_task === newTask && !!prior.dictated === dictated && same(prior, target)
+      prior?.text === draft && prior.task_id === taskId && prior.answer_to === answerTo &&
+        !!prior.new_task === newTask && !!prior.dictated === dictated && same(prior, target)
         ? prior
-        : { ...target, text: draft, request_id: uuid(), task_id: taskId, ...(newTask ? { new_task: true } : {}), ...(dictated ? { dictated: true } : {}) };
+        : { ...target, text: draft, request_id: uuid(), task_id: taskId, answer_to: answerTo,
+            ...(newTask ? { new_task: true } : {}), ...(dictated ? { dictated: true } : {}) };
     request.workspace_id = space.id;
     localStorage.setItem(key, JSON.stringify(request));
     const path = "chats/" + current.id;
     await sendToAgent(path, request, key);
     localStorage.removeItem(key);
+    if (answerTo != null) {
+      const answered = messages.find((m) => m.id === answerTo);
+      if (answered) answered.needs_input = false;
+      if (current?.pending_inputs?.length) {
+        current.pending_inputs = current.pending_inputs.filter((p) => p.message_id !== answerTo);
+      }
+      if (current?.pending_clarification?.message_id === answerTo) {
+        current.pending_clarification = null;
+      }
+    }
+    onAccepted?.();
     if (fromComposer && recipient === taskRecipient) addressTask(null);
     if (fromComposer && input.value === rawText && draftDictated === dictated) {
       input.value = "";
@@ -4100,6 +4960,7 @@ async function submitMessage(rawText, { fromVoice = false, fromComposer = false,
     api(path).then((chat) => {
       if (current !== submitted) return;
       current = chat;
+      syncLoadedNeedsInput(chat);
       renderHistory();
       updateTools();
     }).catch(() => {});
@@ -4198,7 +5059,10 @@ async function syncCatalog() {
     notice(e.message);
   }
 }
-const reviews = permissionQueue(api);
+const reviews = permissionQueue(api, () => {
+  renderHistory();
+  renderNeedsInputBanner();
+});
 export async function connected() {
   reviews.refresh();
   const nonce = epoch;
@@ -4239,10 +5103,13 @@ export async function connected() {
           saveDraft("ace.draft.new", "", false);
         }
       }
-      open(restored && inView(restored) ? restored : null);
+      open(restored && inView(restored) ? restored : null, !!pendingChat);
     } else {
       current = restored;
-      if (current) target = targetOf(current);
+      if (current) {
+        target = targetOf(current);
+        syncLoadedNeedsInput(current);
+      }
       showTarget(target);
       renderHistory();
       await refresh();
@@ -4264,6 +5131,8 @@ export function disconnected() {
   }
   epoch++;
   loadId++;
+  jumpSeq++;
+  jumpingUntil = 0;
   updateTools();
   if (!internet) authorize();
 }
@@ -4382,6 +5251,7 @@ export function chatEvent(evt) {
       }
     }
     renderHistory();
+    if (evt.id !== current?.id) syncLoadedNeedsInput(evt);
     if (!inView(evt)) {
       if (!busy && evt.id === current?.id && isScratchChat(current) && chatPath(evt) !== chatPath(current)) {
         // A paired device moved the open chat, possibly to a brand-new folder.
@@ -4392,6 +5262,10 @@ export function chatEvent(evt) {
       return;
     }
     if (evt.id === current?.id) {
+      const inputSig = (c) =>
+        `${c.attention || ""}|${(c.pending_inputs || []).map((p) => `${p.message_id}:${p.superseded ? 1 : 0}`).join(",")}|${c.pending_clarification?.message_id || ""}:${c.pending_clarification?.approved ? 1 : 0}`;
+      const prevSig = inputSig(current);
+      const nextSig = inputSig(evt);
       const changed = evt.active_message !== current.active_message || evt.active_subagents !== current.active_subagents ||
         evt.updated_at !== current.updated_at ||
         evt.active_messages?.join() !== current.active_messages?.join();
@@ -4400,6 +5274,7 @@ export function chatEvent(evt) {
         target = targetOf(evt);
         showTarget(target);
       }
+      if (prevSig !== nextSig) syncLoadedNeedsInput(evt);
       updateTools();
       if (changed) refresh().catch((e) => notice(e.message));
     }
@@ -4440,7 +5315,7 @@ export function chatEvent(evt) {
       updateProgress(msg);
       const el = $("msg" + msg.id);
       if (el) {
-        const follow = atEnd();
+        const follow = Date.now() >= jumpingUntil && atEnd();
         body(el, msg);
         const row = rowById.get(msg.id);
         if (row) row.dataset.sig = msgSig(msg);

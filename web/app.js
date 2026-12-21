@@ -1,8 +1,10 @@
-import { internet, connectInternet, onReturn, request } from "./internet.js";
-import { direct, openPeer, closePeer } from "./peer.js";
+import { desktopRefresh, uiRevision } from "./refresh.js";
+import { internet, connectInternet, onReturn, request, hasPendingRequest } from "./internet.js";
+import { direct, openPeer, closePeer, hasPendingPeerCall } from "./peer.js";
 import {
   api,
   authorize,
+  canRefreshChat,
   connected,
   disconnected,
   chatEvent,
@@ -20,7 +22,7 @@ import {
 } from "./chat.js";
 import { copyLoopRun, initLoopConfigs, loadLoopConfigs, setLoopProviders } from "./loops.js";
 import { closeDrawer } from "./drawer.js";
-import { configurePanels, openPanel } from "./panel.js";
+import { configurePanels, openPanel, isPanelOpen, isComposerSheetOpen } from "./panel.js";
 import { display, onProviderReauth } from "./profiles.js";
 import {
   initTerminalUI,
@@ -28,6 +30,7 @@ import {
   startProviderReauth,
   terminalEvent,
   exitTerminalMode,
+  isTerminalMode,
 } from "./terminal.js";
 import { PrismRenderer } from "./prism.js";
 
@@ -117,6 +120,13 @@ setChatFocusListener(() => exitTerminalMode());
 onProviderReauth((provider, launcher, trigger) => startProviderReauth(provider, launcher, trigger));
 initTerminalUI({ onEnter: stopBackgroundDictation });
 
+const uiRefresh = IS_MOBILE_APP || internet ? null : desktopRefresh(() =>
+  !state.listening && !speakingSourceId && !activeQueue && !hasPendingRequest() && !hasPendingPeerCall() &&
+  !isTerminalMode() && $("termActiveDot").hidden && !isPanelOpen() && !isComposerSheetOpen() &&
+  $("loopForm").hidden && $("loopConfirm").hidden && ($("hostPage").hidden || $("hostEditor").hidden) &&
+  !$("memTitle").value && !$("memLesson").value && $("permissionBanner").hidden && canRefreshChat()
+);
+
 // --- WebSocket Real-Time Bus ---
 let wsRetry,
   lastFrame,
@@ -154,7 +164,9 @@ function connectWS() {
     $("connLabel").textContent = direct ? "P2P" : "Live";
     $("connection").dataset.state = "live";
     loadLoopConfigs();
-    connected();
+    uiRefresh?.connected();
+    await connected();
+    if (state.ws === ws) uiRefresh?.restored();
   };
 
   ws.onclose = () => dropWS(ws);
@@ -205,6 +217,7 @@ function handleServerEvent(evt) {
     case "telemetry":
       $("rssPill").textContent = `${evt.rss_mb.toFixed(1)} MB`;
       updateLoopIndicators(evt.active_loops);
+      uiRefresh?.telemetry(evt, state.ws);
       break;
     case "prism":
       if (!state.listening) {
@@ -1526,7 +1539,7 @@ function escapeHtml(str) {
 }
 
 if (!internet && "serviceWorker" in navigator) {
-  navigator.serviceWorker.register("/sw.js").catch(() => {});
+  navigator.serviceWorker.register(uiRevision ? "/sw.js?ui=" + uiRevision : "/sw.js").catch(() => {});
 }
 
 // Ignore results from a prior request, particularly when switching into auto-send.

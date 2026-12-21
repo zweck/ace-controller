@@ -11,10 +11,10 @@ import { closePanel, closeComposerSheet } from "./panel.js";
 const $ = (id) => document.getElementById(id);
 
 const XTERM_THEME = {
-  background: "#090b12",
-  foreground: "#e4e7f2",
-  cursor: "#6ceef0",
-  cursorAccent: "#090b12",
+  background: "#0a0d14",
+  foreground: "#e6eaf4",
+  cursor: "#72eff2",
+  cursorAccent: "#0a0d14",
   selectionBackground: "rgba(108, 238, 240, 0.28)",
   selectionForeground: "#ffffff",
   black: "#2a2e3d",

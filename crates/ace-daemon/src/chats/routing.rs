@@ -134,6 +134,67 @@ fn words(text: &str) -> String {
         .join(" ")
 }
 
+fn request_start(msg: &str) -> &str {
+    msg.trim_start_matches("please ")
+        .trim_start_matches("can you ")
+        .trim_start_matches("could you ")
+        .trim_start_matches("would you ")
+        .trim_start_matches("can we ")
+        .trim_start_matches("let s ")
+        .trim_start_matches("please ")
+}
+
+// A full build or a change plus its tests is normally one long task. Only
+// skip the estimate for a single, unambiguous instruction. Leave other
+// commands, questions and possible split points to the selected model.
+pub(super) fn single_workflow(text: &str) -> bool {
+    let text = text.trim().trim_end_matches(['.', '!']);
+    if text.len() > 512 || text.contains(['.', '?', '!', ';', '\n', ':', '&', '|', '/']) {
+        return false;
+    }
+    // Allow commas between leading verbs, never between possible tasks.
+    let text = text
+        .to_lowercase()
+        .replace("implement, test", "implement test")
+        .replace("test, and stage", "test and stage");
+    if text.contains(',') || text.split_whitespace().count() > 32 {
+        return false;
+    }
+    let msg = words(&text);
+    let start = request_start(&msg);
+    if matches!(
+        start,
+        "run the full test suite"
+            | "run the entire test suite"
+            | "run all integration tests"
+            | "run a full build"
+            | "build the release apk"
+            | "build a release apk"
+    ) {
+        return true;
+    }
+    let Some((verb, rest)) = start.split_once(' ') else {
+        return false;
+    };
+    if !matches!(verb, "implement" | "build" | "refactor" | "fix") {
+        return false;
+    }
+    let scope = rest
+        .strip_prefix("and test ")
+        .or_else(|| rest.strip_prefix("test and stage "))
+        .or_else(|| rest.strip_prefix("and package "))
+        .or_else(|| rest.strip_suffix(" and test it"))
+        .or_else(|| rest.strip_suffix(" and add tests"))
+        .or_else(|| rest.strip_suffix(" and run the full test suite"));
+    const AMBIGUOUS: &str =
+        "and also then separately parallel or instead but only if unless first another later";
+    scope.is_some_and(|scope| {
+        !scope
+            .split_whitespace()
+            .any(|word| AMBIGUOUS.split_whitespace().any(|w| word == w))
+    })
+}
+
 fn topics(text: &str) -> HashSet<&str> {
     const COMMON: &str = "the for and can you please could would that this make from with also instead just use add change fix update new task one same but actually only not your our should want need don let now how what work more than able says all these those them were are have has needs must";
     text.split_whitespace()
@@ -143,14 +204,7 @@ fn topics(text: &str) -> HashSet<&str> {
 
 pub(super) fn assess<'a>(text: &str, candidates: impl Iterator<Item = (Uuid, &'a str)>) -> Route {
     let msg = words(text);
-    let start = msg
-        .trim_start_matches("please ")
-        .trim_start_matches("can you ")
-        .trim_start_matches("could you ")
-        .trim_start_matches("would you ")
-        .trim_start_matches("can we ")
-        .trim_start_matches("let s ")
-        .trim_start_matches("please ");
+    let start = request_start(&msg);
     let starts = |phrases: &[&str]| {
         phrases.iter().any(|p| {
             start == *p
@@ -281,6 +335,40 @@ pub(super) fn assess<'a>(text: &str, candidates: impl Iterator<Item = (Uuid, &'a
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn skip_estimation_only_for_clear_single_workflows() {
+        for text in [
+            "Please run the full test suite.",
+            "Build and test the desktop client!",
+            "Implement, test and stage offline search",
+            "Implement offline search and add tests",
+            "Fix the menu and run the full test suite",
+            "Could you please implement and test offline search",
+            "Let's build a release APK",
+        ] {
+            assert!(single_workflow(text), "{text}");
+        }
+        for text in [
+            "Run git status",
+            "Run the tests",
+            "Fix a typo",
+            "Build a settings panel",
+            "How do I build and test the client?",
+            "Can you build and test it?",
+            "Build and test it if the plan is approved",
+            "Build and test later",
+            "Implement and test search. Audit logs.",
+            "Build and test app; write docs",
+            "Build and test search and audit logs",
+            "Build and test search, audit logs",
+            "Build and test search\nUpdate the docs",
+            "Implement and test search, also update the docs",
+            "Build and test it instead",
+        ] {
+            assert!(!single_workflow(text), "{text}");
+        }
+    }
+
     #[test]
     fn model_can_only_split_at_unique_ordered_boundaries_or_select_an_offered_task() {
         let id = Uuid::new_v4();

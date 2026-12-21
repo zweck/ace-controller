@@ -282,7 +282,10 @@ async fn get_hardware(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn get_metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.telemetry())
+    (
+        [("x-ace-ui", crate::static_ui::UI_REVISION.as_str())],
+        Json(state.telemetry()),
+    )
 }
 
 async fn get_providers(State(state): State<Arc<AppState>>) -> impl IntoResponse {

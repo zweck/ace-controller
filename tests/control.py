@@ -107,6 +107,11 @@ if prompt.endswith("Schedule a smoke test"):
     assert job["chat_id"] == env["ACE_CONTEXT_ID"]
     answer = job["id"]
 if live:
+    if answer.startswith("[[ACE_DELEGATE_"):
+        for delta in (" " * 150, answer[:2], answer[2:8], answer[8:]):
+            print(json.dumps({"method":"item/agentMessage/delta","params":{
+                "threadId":"test","turnId":"live","itemId":"msg","delta":delta}}),flush=True)
+        answer = " " * 150 + answer
     if prompt.endswith("build the menu"):
         assert auto
         steer=receive("turn/steer")
@@ -136,7 +141,7 @@ if live:
         for change in ("prepare a banner","widen the border","align right"):
             assert prompt.count(change)==1
         answer="Resumed once"
-    print(json.dumps({"method":"item/completed","params":{"threadId":"test","turnId":"live","item":{"type":"agentMessage","text":answer}}}))
+    print(json.dumps({"method":"item/completed","params":{"threadId":"test","turnId":"live","item":{"type":"agentMessage","id":"msg","text":answer}}}))
     print(json.dumps({"method":"turn/completed","params":{"threadId":"test","turn":{"id":"live","status":"completed"}}}),flush=True)
 else:
     print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":answer}}))
@@ -275,6 +280,10 @@ with tempfile.TemporaryDirectory() as d:
         quick = call("context", "send", cid, "Run git status", "--wait")
         assert "task_id" not in quick and len(quick["messages"]) == 2
         assert quick["messages"][-1]["text"] == "Working tree clean"
+        fast = call("context", "send", cid, "Implement and test offline search", "--wait")
+        assert fast["task_id"] and [m["role"] for m in fast["messages"]] == ["user", "assistant", "check"]
+        assert fast["messages"][-1]["text"] == "Completed remaining work"
+        assert (folder / "work.txt").read_text() == cid * 2
         call("context", "set", cid, "--mode", "danger-full-access")
         full = call("context", "send", cid, "Check full access", "--wait")
         assert full["messages"][-1]["status"] == "completed"
@@ -286,7 +295,11 @@ with tempfile.TemporaryDirectory() as d:
         assert call("context", "set", cid, "--mode", "read-only", "--thinking", "cli").get("effort") is None
         failed = call("context", "send", cid, "fail", "--wait")["messages"]
         assert len(failed) == 2 and failed[-1]["status"] == "failed"
-        message = call("thread", "send", cid, "pause")["message_id"]
+        held = uuid4()
+        timeout = call("thread", "send", cid, "pause", "--request-id", held,
+                       "--wait", "--timeout", 1, reject=True)
+        assert f"Stopped waiting for {held}" in timeout
+        message = call("thread", "send", cid, "pause", "--request-id", held)["message_id"]
         active = call("activity")
         assert len(active) == 1 and active[0]["message_id"] == message
         assert active[0]["context_id"] == cid and "subject" not in active[0]
@@ -303,6 +316,8 @@ with tempfile.TemporaryDirectory() as d:
                 break
             time.sleep(.05)
         assert call("context", "messages", cid)[-1]["status"] == "stopped"
+        stopped = call("thread", "send", cid, "pause", "--request-id", held, "--wait", "--timeout", 0)
+        assert stopped["messages"][-1]["status"] == "stopped"
         assert not call("activity")
         call("context", "auto-check", cid, "off")
         server.terminate()
@@ -331,7 +346,7 @@ with tempfile.TemporaryDirectory() as d:
         other_chat = call("context", "create", "--workspace", "scratch", "--provider", "codex")
         assert "not in the current context" in call("thread", "send", other_chat["id"], "wrong task",
                                                     "--task", task, reject=True)
-        assert (folder / "work.txt").read_text() == cid
+        assert (folder / "work.txt").read_text() == cid * 2
         sid=other_chat["id"]
         call("context", "auto-check", sid, "off")
         call("context", "set", sid, "--mode", "auto-review")

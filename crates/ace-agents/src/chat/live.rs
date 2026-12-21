@@ -1,9 +1,10 @@
 //! One private stdio app server per Codex task. Only the parent thread's
-//! assistant messages, public summaries and action labels are exposed.
+//! assistant messages, public summaries and task activity are exposed.
 use super::{Output, Session, activity, read_record};
 use ace_protocol::{ChatTarget, ReplyStatus};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
@@ -46,6 +47,10 @@ pub(super) async fn run(
     let mut pending = false;
     let mut has_text = false;
     let mut streaming: Option<(String, String)> = None;
+    // Some server versions only supply the text in deltas. Prefer the final
+    // record, and keep separate, bounded fallbacks per item until completion.
+    let mut commands = HashMap::<String, activity::output::Buffer>::new();
+    let mut summaries = HashMap::<String, (u64, activity::output::Buffer)>::new();
     let mut line = Vec::new();
     loop {
         tokio::select! {
@@ -112,7 +117,7 @@ pub(super) async fn run(
                         "threadId":thread,"effort":target.options.effort,"input":[{"type":"text","text":prompt}]
                     });
                     if session.task.is_some() {
-                        params["summary"] = json!("auto");
+                        params["summary"] = json!("detailed");
                     }
                     write(
                         &mut stdin,
@@ -131,6 +136,8 @@ pub(super) async fn run(
                     pending = false;
                     has_text = false;
                     streaming = None;
+                    commands.clear();
+                    summaries.clear();
                     emit(Output::Adjusted)?;
                 }
                 _ => {}
@@ -142,9 +149,34 @@ pub(super) async fn run(
             continue;
         }
         match event["method"].as_str() {
-            Some("item/agentMessage/delta")
-                if session.task.is_some() && !turn.is_empty() && params["turnId"] == turn =>
-            {
+            Some(
+                method @ ("item/reasoning/summaryTextDelta" | "item/commandExecution/outputDelta"),
+            ) if session.task.is_some() && !turn.is_empty() && params["turnId"] == turn => {
+                let (Some(id), Some(delta)) = (
+                    params["itemId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty() && id.len() <= 256),
+                    params["delta"].as_str(),
+                ) else {
+                    continue;
+                };
+                if method == "item/reasoning/summaryTextDelta" {
+                    if summaries.len() < activity::MAX_STEPS || summaries.contains_key(id) {
+                        let (index, text) = summaries.entry(id.to_owned()).or_default();
+                        let part = params["summaryIndex"].as_u64().unwrap_or_default();
+                        if *index != part {
+                            text.push("\n\n");
+                            *index = part;
+                        }
+                        text.push(delta);
+                    }
+                } else if commands.len() < activity::MAX_STEPS || commands.contains_key(id) {
+                    commands.entry(id.to_owned()).or_default().push(delta);
+                }
+            }
+            // Main chat uses the same public text stream. The daemon holds
+            // possible handoff prefixes before persisting or broadcasting.
+            Some("item/agentMessage/delta") if !turn.is_empty() && params["turnId"] == turn => {
                 if let (Some(id), Some(delta)) =
                     (params["itemId"].as_str(), params["delta"].as_str())
                     && !delta.is_empty()
@@ -188,20 +220,30 @@ pub(super) async fn run(
                 if !turn.is_empty() && params["turnId"] == turn =>
             {
                 let item = &params["item"];
-                // Only explicit public summaries are displayable. A reasoning
-                // item without one still supplies a thinking interval.
+                let id = item["id"].as_str().unwrap_or_default();
                 if session.task.is_some()
                     && method == "item/completed"
                     && item["type"] == "reasoning"
-                    && let Some(parts) = item["summary"].as_array()
                 {
-                    for part in parts.iter().filter_map(Value::as_str) {
-                        if !part.trim().is_empty() {
-                            emit(Output::Summary(part.trim()))?;
-                        }
+                    let fallback = summaries.remove(id);
+                    let mut parts = activity::public_summary(item).peekable();
+                    if parts.peek().is_none()
+                        && let Some(text) = fallback.and_then(|(_, b)| b.finish())
+                    {
+                        emit(Output::Summary(&text))?;
+                    }
+                    for part in parts {
+                        emit(Output::Summary(part))?;
                     }
                 }
-                if let Some(activity) = activity::codex(method, item) {
+                if let Some(mut activity) = activity::codex(method, item) {
+                    if method == "item/completed"
+                        && item["type"] == "commandExecution"
+                        && let Some(buffer) = commands.remove(id)
+                        && activity.output.is_none()
+                    {
+                        activity.output = buffer.finish();
+                    }
                     emit(Output::Activity(activity))?;
                 }
             }

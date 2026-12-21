@@ -2,6 +2,9 @@
 //! Serves allowlisted images, audio, and video over raw HTTP (with Range support)
 //! or bounded base64 JSON for Android Direct TLS and WebRTC P2P channels.
 
+#[cfg(unix)]
+mod links;
+
 use crate::chats::{App, Error, bad, err, internal};
 use crate::state::AppState;
 use axum::{
@@ -23,7 +26,13 @@ const MAX_P2P_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_RANGE_CHUNK: u64 = 4 * 1024 * 1024;
 
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/api/media", get(serve_media))
+    let routes = Router::new().route("/api/media", get(serve_media));
+    #[cfg(unix)]
+    let routes = routes.route(
+        "/api/chats/{id}/linked-file",
+        axum::routing::post(links::read),
+    );
+    routes
 }
 
 #[derive(Deserialize)]

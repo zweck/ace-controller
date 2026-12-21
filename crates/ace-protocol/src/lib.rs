@@ -603,13 +603,38 @@ impl Default for AssumedIntentConfig {
     }
 }
 
-/// Active countdown waiting for user clarification before auto-proceeding.
+/// A routine recommendation or an action explicitly approved for one delayed run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingClarification {
     pub message_id: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approved: bool,
     pub recommended_answer: String,
     pub summary: String,
     pub proceed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatAttention {
+    NeedsInput,
+    Error,
+    Unread,
+}
+
+/// Summary of a message currently waiting for user input in a chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingInput {
+    pub message_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_approval: bool,
+    /// True when newer user turns exist after this prompt, so it may be superseded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub superseded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -637,6 +662,18 @@ pub struct Chat {
     pub assumed_intent: Option<AssumedIntentConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_clarification: Option<PendingClarification>,
+    /// Open messages in this chat that still have a `needs_input` attention marker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_inputs: Vec<PendingInput>,
+    /// Highest priority outstanding reply, shared by clients of this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<ChatAttention>,
+    /// Includes unread results hidden behind a higher-priority notification.
+    #[serde(default)]
+    pub unread: bool,
+    /// Only an explicit visit that saw this marker may acknowledge it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_marker: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -672,8 +709,8 @@ pub struct TaskActivity {
     pub at: DateTime<Utc>,
 }
 
-/// A public step in a single subagent reply. Only structured tool identifiers
-/// and numeric metadata are displayable. Provider item IDs stay on the host.
+/// A public step in a single subagent reply. Tool result text is fetched
+/// separately when expanded. Provider item IDs stay on the host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskStep {
     /// Browser string offsets place this step between public response fragments.
@@ -681,6 +718,8 @@ pub struct TaskStep {
     pub text_offset: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_range: Option<[usize; 2]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_output: bool,
     #[serde(flatten)]
     pub activity: TaskActivity,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -712,6 +751,14 @@ pub struct ChatMessage {
     pub target: ChatTarget,
     pub text: String,
     pub status: ReplyStatus,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
+    /// The host is still waiting for an answer to this specific message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_input: bool,
+    /// This card has already been used for a one-time countdown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_approval: bool,
     /// Last tool event for a live reply, supplied on reconnect and never persisted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<TaskActivity>,

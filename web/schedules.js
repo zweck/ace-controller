@@ -10,7 +10,8 @@ let api, select, getCurrent, notify, onChange, session, version = 0;
 let schedules = [], pendingTitles;
 const byChat = new Map();
 export const pendingSchedules = (id) => byChat.get(id)?.pending || [];
-let collapsed = localStorage.getItem("ace.schedulesCollapsed") === "true";
+let collapsed = false;
+let loaded = false;
 
 function describe(job) {
   if (job.run_now) return "Queued";
@@ -58,6 +59,11 @@ function render() {
   $("scheduleToggle").setAttribute("aria-expanded", String(!collapsed));
   $("scheduleList").hidden = collapsed;
   $("scheduleCount").textContent = schedules.length || "";
+  const badge = $("sidebarScheduleBadge");
+  if (badge) {
+    badge.hidden = !schedules.length;
+    badge.textContent = schedules.length > 9 ? "9+" : String(schedules.length);
+  }
   // Keep the host's due-time order, including siblings in the same context.
   $("scheduleList").replaceChildren(...schedules.map((job) => {
     const link = document.createElement("button");
@@ -91,7 +97,14 @@ export async function loadSchedules() {
     const list = await api("schedules");
     if (revision !== version) return;
     // Older hosts return the app shell for unrecognised routes.
-    if (!Array.isArray(list)) return;
+    if (!Array.isArray(list)) {
+      $("schedules").dataset.state = "unsupported";
+      $("addSchedule").disabled = true;
+      return;
+    }
+    loaded = true;
+    delete $("schedules").dataset.state;
+    $("addSchedule").disabled = false;
     schedules = list;
     byChat.clear();
     for (const job of list) {
@@ -108,7 +121,10 @@ export async function loadSchedules() {
     if (dialog.open && $("scheduleHistory").open) loadRuns();
     onChange();
   } catch (error) {
-    if (revision === version && !$("schedules").hidden) notify(error.message);
+    if (revision === version) {
+      if (!loaded) $("schedules").dataset.state = "error";
+      else notify(error.message);
+    }
   } finally {
     if (revision === version) pendingTitles = null;
   }
@@ -298,7 +314,6 @@ async function change(action) {
       if (!saved?.id) throw Error("Update the ACE host to use schedules.");
       if (!job) {
         collapsed = false;
-        localStorage.setItem("ace.schedulesCollapsed", "false");
       }
     }
     if (active === session) dialog.close();
@@ -317,9 +332,15 @@ export function initSchedules(request, open, notice, refresh, current) {
   select = open;
   notify = notice;
   onChange = refresh;
+  $("addSchedule").disabled = !loaded;
+  $("history")?.addEventListener("ace-sidebar-section", (event) => {
+    if (event.detail === "schedules" && collapsed) {
+      collapsed = false;
+      render();
+    }
+  });
   $("scheduleToggle").onclick = () => {
     collapsed = !collapsed;
-    localStorage.setItem("ace.schedulesCollapsed", String(collapsed));
     render();
   };
   $("addSchedule").onclick = () => editor();

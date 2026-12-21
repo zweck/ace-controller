@@ -2,6 +2,7 @@
 // request on failure: the UI can retry it with the original request ID.
 export const direct = !window.AceDirect && localStorage.getItem("ace.transport") === "peer";
 const pending = new Map();
+export const hasPendingPeerCall = () => pending.size > 0;
 let pc,
   channel,
   sequence = 0;

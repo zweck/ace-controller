@@ -8,6 +8,7 @@ module.exports = async (page, host, reconnect) => {
   const chat = host("chats", { ...target, title: "Read example", completion_check: false,
     assumed_intent: { enabled: true, timeout_minutes: 1 } });
   const path = "chats/" + chat.id;
+  const needsInput = page.locator('#spaces .history-row[data-chat-id="' + chat.id + '"][data-status="needs_input"]');
   const send = (text) => host(path + "/messages", { ...target, text, new_task: true, request_id: randomUUID() });
   const rpc = (route, decision) => page.evaluate(async ({route,decision}) => {
     try { return await (await import("/chat.js")).api(route, decision ? {decision} : undefined); }
@@ -23,7 +24,7 @@ module.exports = async (page, host, reconnect) => {
     await box.waitFor();
     const content = await box.innerText();
     assert.match(content,/Approval required/);
-    assert.match(content,/\/example\/Omarchy\/<SKILL>.md/);
+    assert.match(content,/\/example\/SampleTool\/<SKILL>.md/);
     assert.doesNotMatch(content,/private|foreign|Always allow|Auto-proceed/);
     assert(await box.evaluate(e => e.scrollWidth <= e.clientWidth));
     return box;
@@ -46,6 +47,8 @@ module.exports = async (page, host, reconnect) => {
   for (let i=0; i<3; i++) {
     const {message_id} = send(i===2 ? "Deny this read" : "Read a file");
     await page.waitForSelector("#permissionBanner");
+    await needsInput.waitFor({state:"attached"});
+    assert.deepEqual(host("chats/permission-contexts"), [chat.id]);
     const [item] = await rpc("chats/permissions");
     assert.equal(item.message_id,message_id);
     assert.equal(item.chat_id,chat.id);
@@ -54,6 +57,7 @@ module.exports = async (page, host, reconnect) => {
     if (!i) {
       await reconnect();
       await page.waitForSelector("#permissionBanner");
+      await needsInput.waitFor({state:"attached"});
       assert.equal((await rpc("chats/permissions"))[0].id,item.id);
       assert((await rpc("chats/permissions/"+item.id,"allow_always")).error);
     }
@@ -69,8 +73,10 @@ module.exports = async (page, host, reconnect) => {
     await box.getByRole("button",{name:i===2 ? "Deny" : "Allow once"}).click();
     await box.waitFor({state:"hidden"});
     await waitFor(() => !host(path).active_message);
+    await needsInput.waitFor({state:"detached"});
+    assert.deepEqual(host("chats/permission-contexts"), []);
     const transcript = host(path + "/messages");
-    assert.doesNotMatch(JSON.stringify(transcript), /private|foreign|Omarchy/);
+    assert.doesNotMatch(JSON.stringify(transcript), /private|foreign|SampleTool/);
     const response = transcript.at(-1);
     assert.equal(response.status, i===2 ? "failed" : "completed",JSON.stringify(response));
     assert.match(JSON.stringify(response), i===2 ? /I skipped it/ : /Continued in the same ACP session/);
@@ -95,5 +101,19 @@ module.exports = async (page, host, reconnect) => {
   host("loops/" + denied.id + "/stop", {});
   assert.equal(await page.inputValue("#draft"),"unsent text");
   assert.equal((await rpc("chats/permissions")).length,0);
+  // Opening the chat with an active paired permission request must show only #permissionBanner, never #needsInputBanner.
+  const prevChatId = await page.evaluate(() => localStorage.getItem("ace.active"));
+  await page.click("#historyButton");
+  await page.click('#sidebarSwitcher [data-sidebar-tab="chats"]');
+  await page.locator('#spaces .history-row[data-chat-id="' + chat.id + '"]').click();
+  const {message_id: noDupId} = send("Stop pending read");
+  await page.waitForSelector("#permissionBanner:visible");
+  assert(await page.isHidden("#needsInputBanner"), "Paired device showed duplicate #needsInputBanner under #permissionBanner");
+  host(path + "/stop",{message_id: noDupId, active_only:true});
+  await page.waitForSelector("#permissionBanner", {state:"hidden"});
+  if (prevChatId && prevChatId !== chat.id) {
+    await page.click("#historyButton");
+    await page.locator('#spaces .history-row[data-chat-id="' + prevChatId + '"]').click();
+  }
   console.log("PASS paired ACP approval, same process, denial, reconnect, Stop, replay protection, Assumed Intent and loop");
 };

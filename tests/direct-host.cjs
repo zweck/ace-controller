@@ -64,6 +64,8 @@ async function check() {
     await page.setViewportSize({ width: 1280, height: 840 });
     // Use the same UI with a macOS host report. No firewall rules run.
     let connections = { private: 0, public: 0 };
+    const devices = [{ id: "web", label: "Android · ACE" }];
+    await page.route("**/api/devices", (route) => route.fulfill({ json: devices }));
     await page.route("**/api/internet", async (route) => {
       if (route.request().method() !== "GET") return route.continue();
       const response = await route.fetch();
@@ -82,6 +84,8 @@ async function check() {
     await page.click("#phoneSetup");
     await page.waitForSelector("#firewallHelp code");
     assert.equal(await page.textContent("#firewallHelp code"), "/Applications/ACE/ace");
+    assert.equal(await page.innerText("#pairedSummary"), "View 1 saved pairing");
+    assert.equal(await page.innerText("#setupState"), "Address ready");
     assert((await page.innerText("#firewallHelp")).includes("System Settings"));
     assert(await page.locator("#firewallKind").isHidden());
     await shot("mac");
@@ -91,14 +95,41 @@ async function check() {
     await page.click("#internetInvite");
     await page.locator("#internetCard #qrMount svg").waitFor();
     assert((await page.textContent("#pairUrlText")).startsWith("ace://direct?"));
-    // Simulated private and public sessions drive different test results.
+    // A pairing can outlast the connection. Both lists update without reopening settings.
+    devices.unshift({ id: "phone", label: "Android · Direct TLS" });
     connections = { private: 1, public: 0 };
     await page.waitForSelector("#testResult");
     assert((await page.innerText("#testResult")).includes("only a private connection"));
+    await page.waitForSelector("#deviceList .toggle-line:nth-child(2)");
+    assert.equal(await page.innerText("#pairedSummary"), "View 2 saved pairings");
     await shot("test");
+    connections = { private: 0, public: 0 };
+    await page.goto(host + "?setup=phone");
+    await page.waitForSelector("#testResult");
+    assert.equal(await page.innerText("#setupState"), "Paired · Disconnected");
+    assert.equal(await page.getAttribute("#setupState", "data-live"), "idle");
+    assert.match(await page.innerText("#testResult"), /remembers your pairing/);
+    assert(await page.isHidden("#mobileTestSteps"));
+    await shot("paired");
+    await page.click("#pairedSummary");
+    assert(await page.locator("#pairedTitle").evaluate((el) => document.activeElement === el));
+    await page.route("**/api/pair", (route) => route.fulfill({ status: 400, json: { error: "Local access only" } }));
+    await page.click("#invite");
+    await page.waitForSelector("#deviceIssue");
+    assert.equal(await page.locator("#deviceList .toggle-line").count(), 2);
+    const revoke = page.locator("#deviceList button").first();
+    await revoke.focus();
     connections = { private: 0, public: 1 };
     await page.waitForFunction(() => document.querySelector("#setupState").dataset.live === "public");
+    assert(await revoke.evaluate((el) => document.activeElement === el));
     assert((await page.innerText("#testResult")).includes("public address"));
+    assert(await page.isVisible("#mobileTestSteps"));
+    await page.click('[data-step="pair"]');
+    devices.shift();
+    connections = { private: 0, public: 0 };
+    await page.waitForFunction(() => document.querySelector("#deviceList").childElementCount === 1);
+    assert.equal(await page.innerText("#setupState"), "Address ready");
+    assert(await page.isVisible("#internetInvite"));
     await page.click("#disableInternet");
     await page.locator("#enableInternet").waitFor();
     assert(await page.locator("#qrPanel").isHidden());

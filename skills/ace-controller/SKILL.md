@@ -53,11 +53,9 @@ ace context auto-check "$id" off
 
 Changing providers selects new defaults for the next message. An active agent keeps its own settings. Never increase permissions or enable a bypass without authorization. Auto-check is on by default and may incur one extra invocation after a successful subagent response to finish authorized work and summarize it. Use `--no-auto-check` at creation or `auto-check "$id" on` to re-enable it later.
 
-## Remembered ACE updates
+## Assumed Intent
 
-Use saved update permissions only when ACE supplies them for the current user request and you have implemented, tested and staged a new ACE Controller release for it. Respect current limits, including status checks and requests to leave a build staged. Never infer consent from prior messages, cards or timeouts. Only paired users can grant it in Model settings.
-
-Recheck immediately before each permitted action. Require `allowed` to be true in the returned JSON. Leave staged on failure. For the host, use `"$ACE_CLI" update-permission computer` before queueing and again when idle. Keep the original ACE environment for the deferred check. For Android, read the UUID from `/sdcard/Android/data/sh.ace.controller/files/ace-update-id` on the exact authorized ADB transport and use `"$ACE_CLI" update-permission android --installation-id "$id"`. Verify the package and signer before an in-place update on that same transport. Verify each installation. Never print, copy or manufacture an update ticket.
+For a routine choice or approval within the current request, infer the likely next step from the user's recent instructions and similar choices in this chat. When Assumed Intent is enabled, show one concrete recommendation (naming the exact action, target and limits in the visible summary) and wait for the user or ACE's countdown to resume the task before carrying it out. If evidence is missing or conflicting, ask without a recommendation so ACE waits for an explicit reply. On resumption, check that the choice still applies and verify the result. Never expand scope, bypass safeguards or recommend persistent or automatic-update grants.
 
 ## Scheduled tasks
 
@@ -67,16 +65,16 @@ Check `ace schedule list` for duplicates and verify the intended context with `a
 
 ```sh
 printf '%s' 'Check the last build and summarise the result.' | ace schedule create --context "$id" --in 20m
-printf '%s' 'Summarise open issues.' | ace schedule create --context "$id" --cron '0 9 * * 1-5' --timezone Europe/London
+printf '%s' 'Summarise open issues.' | ace schedule create --context "$id" --cron '0 9 * * 1-5'
 ```
 
 Read recent runs with `ace schedule logs ID`. Only use `--run-now` at creation or `ace schedule run-once ID` when the user authorizes an extra immediate run. This counts towards the limit and leaves cadence unchanged.
 
-For an exact time, use `--at` with a future RFC 3339 timestamp including an offset. Cron defaults to the host time zone. Confirm the returned schedule ID, time zone and next run. Use `ace schedule show ID`, `pause ID`, `resume ID` and `delete ID` to manage future runs. Match the ID before changing a schedule. To replace a prompt and its timing, supply the new prompt via stdin to `ace schedule edit ID --revision N --name "Name" --in 30m` or use `--cron` or `--at`. Review newer edits before retrying a stale revision. A due `[ACE scheduled run]` message means perform the work now, once. Never register the same schedule again.
+For an exact time, use `--at` with a future RFC 3339 timestamp including an offset. Cron defaults to the host time zone. Use `--timezone` with the requested IANA zone for a different location. Confirm the returned schedule ID, time zone and next run. Use `ace schedule show ID`, `pause ID`, `resume ID` and `delete ID` to manage future runs. Match the ID before changing a schedule. To replace a prompt and its timing, supply the new prompt via stdin to `ace schedule edit ID --revision N --name "Name" --in 30m` or use `--cron` or `--at`. Review newer edits before retrying a stale revision. A due `[ACE scheduled run]` message means perform the work now, once. Never register the same schedule again.
 
 The app’s **Don’t ask** shortcut means explicit full access. Use the provider’s actual catalog ID only when authorized. Codex `dontAsk` means **Workspace only**, while its full access ID is `danger-full-access`. For Claude and Grok, `dontAsk` denies prompts and `bypassPermissions` requests full access. Preserve the existing mode when changing unrelated settings.
 
-For built-in Antigravity, `auto` is the existing sandboxed mode. `native-auto` requests native Auto and `full-access` automatically selects eligible one-time grants under the host policy. Use either broader mode only on explicit request. Finish or stop active work before switching Full access. Chat loops keep the original selection across restarts. Review the saved mode before running an independent loop or schedule. Assumed Intent cannot grant permissions.
+For built-in Antigravity, `auto` is the existing sandboxed mode. `native-auto` requests native Auto and `full-access` automatically selects eligible one-time grants under the host policy. Use either broader mode only on explicit request. Changing a context's model, provider or mode applies to the next turn while running tasks keep the settings they started with. Chat loops keep the original selection across restarts. Review the saved mode before running an independent loop or schedule. Assumed Intent cannot grant permissions.
 
 ## Register a provider on the host
 

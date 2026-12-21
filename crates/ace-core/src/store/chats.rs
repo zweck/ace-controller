@@ -1,7 +1,7 @@
 use super::AceStore;
 use ace_protocol::{
-    AssumedIntentConfig, Chat, ChatLoopConfig, ChatMessage, ChatTarget, PairedDevice,
-    PendingClarification, ReplyStatus, TaskProgress,
+    AssumedIntentConfig, Chat, ChatAttention, ChatLoopConfig, ChatMessage, ChatTarget,
+    PairedDevice, PendingClarification, PendingInput, ReplyStatus, TaskProgress,
 };
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
@@ -42,8 +42,15 @@ pub fn concise_reply(text: &str) -> Cow<'_, str> {
 #[derive(Default)]
 pub struct Assignment {
     pub task_id: Option<Uuid>,
+    /// True when `task_id` was freshly generated for a new delegated worker
+    /// rather than resuming an existing task.
+    pub new_task: bool,
     pub adjusts: Option<i64>,
     pub dictated: bool,
+    /// An ordinary user reply can dismiss a question. Independent tasks and
+    /// scheduled runs must leave other tasks' questions alone.
+    pub answers_input: bool,
+    pub answer_to: Option<i64>,
 }
 
 /// Short, task-visible exchanges for matching user selections to their cards.
@@ -53,15 +60,6 @@ pub struct IntentTurn {
     pub task: Option<String>,
     pub request: String,
     pub reply_tail: String,
-}
-
-/// Explicit consent belongs to one pairing in one chat. Rotating the revision
-/// invalidates earlier decisions, including jobs waiting for an idle computer.
-#[derive(Clone, Default)]
-pub struct UpdatePermissions {
-    pub revision: Uuid,
-    pub android_hash: Option<String>,
-    pub computer: bool,
 }
 
 pub(super) fn migrate(db: &Connection) -> Result<()> {
@@ -93,7 +91,8 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
             pending_answer TEXT,
             pending_summary TEXT,
             proceed_at TEXT,
-            reminder_sent INTEGER NOT NULL DEFAULT 0
+            reminder_sent INTEGER NOT NULL DEFAULT 0,
+            pending_approved INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS chat_assumed_due
             ON chat_assumed_intent(proceed_at) WHERE proceed_at IS NOT NULL;
@@ -107,7 +106,22 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
             status TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL, request_id TEXT NOT NULL,
             UNIQUE(chat_id,request_id,role)
         );
+        -- Receipt for a consumed decision card. No prompt, permission or
+        -- deadline lives here. Only a currently pending timer can run.
+        CREATE TABLE IF NOT EXISTS timed_approval_cards(
+            message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+        );
         CREATE INDEX IF NOT EXISTS chat_page ON messages(chat_id,id);
+        CREATE TABLE IF NOT EXISTS chat_attention(
+            message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+            chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK(kind IN ('needs_input','error','unread'))
+        );
+        CREATE INDEX IF NOT EXISTS attention_by_chat ON chat_attention(chat_id,kind);
+        CREATE TABLE IF NOT EXISTS chat_unread_markers(
+            chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+            marker TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS chat_summaries(
             message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
             summary TEXT NOT NULL
@@ -115,6 +129,11 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS chat_progress(
             message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
             progress TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS chat_tool_outputs(
+            message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            step INTEGER NOT NULL, output TEXT NOT NULL,
+            PRIMARY KEY(message_id,step)
         );
         DROP INDEX IF EXISTS single_turn;
         CREATE INDEX IF NOT EXISTS running_passes ON messages(chat_id,id) WHERE status='running';
@@ -150,32 +169,47 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS devices(
             id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, label TEXT NOT NULL, created_at TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS ace_update_permissions(
-            chat_id TEXT NOT NULL REFERENCES chat_assumed_intent(chat_id) ON DELETE CASCADE,
-            device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-            revision TEXT NOT NULL UNIQUE, android_hash TEXT, computer INTEGER NOT NULL,
-            PRIMARY KEY(chat_id, device_id)
-        );
-        CREATE TABLE IF NOT EXISTS ace_update_requests(
-            message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
-            revision TEXT NOT NULL REFERENCES ace_update_permissions(revision) ON DELETE CASCADE,
-            ticket TEXT UNIQUE NOT NULL
-        );
+        -- Retire per-device grants and invalidate any outstanding tickets.
+        DROP TABLE IF EXISTS ace_update_requests;
+        DROP TABLE IF EXISTS ace_update_permissions;
         CREATE TABLE IF NOT EXISTS invitations(token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL);
     ")?;
-    let has_reminder_col = {
+    let cols = {
         let mut stmt = db.prepare("PRAGMA table_info(chat_assumed_intent)")?;
-        let cols = stmt
-            .query_map([], |r| r.get::<_, String>(1))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        cols.iter().any(|c| c == "reminder_sent")
+        stmt.query_map([], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    if !has_reminder_col {
+    if !cols.iter().any(|c| c == "reminder_sent") {
         db.execute(
             "ALTER TABLE chat_assumed_intent ADD COLUMN reminder_sent INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
+    if !cols.iter().any(|c| c == "pending_approved") {
+        db.execute(
+            "ALTER TABLE chat_assumed_intent ADD COLUMN pending_approved INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+        db.execute(
+            "UPDATE chat_assumed_intent SET pending_approved=1
+             WHERE pending_message_id IS NOT NULL
+               AND EXISTS(SELECT 1 FROM timed_approval_cards WHERE message_id=pending_message_id)",
+            [],
+        )?;
+    }
+    // Clear older needs_input markers on delegated tasks that already continued.
+    db.execute(
+        "DELETE FROM chat_attention
+         WHERE kind='needs_input'
+           AND EXISTS (
+             SELECT 1 FROM messages m
+             JOIN chat_assignments cur ON cur.chat_id=m.chat_id AND cur.request_id=m.request_id
+             JOIN chat_assignments later
+               ON later.chat_id=cur.chat_id AND later.task_id=cur.task_id AND later.reply_id>cur.reply_id
+             WHERE m.id=chat_attention.message_id AND cur.task_id IS NOT NULL
+           )",
+        [],
+    )?;
     Ok(())
 }
 const CHATS: &str = "SELECT chats.id,chats.title,chats.target,chats.workspace_path,chats.worktree_path,chats.updated_at,
@@ -190,8 +224,158 @@ const CHATS: &str = "SELECT chats.id,chats.title,chats.target,chats.workspace_pa
        JOIN messages u ON u.chat_id=a.chat_id AND u.request_id=coalesce(root.request_id,a.request_id)
        WHERE a.chat_id=chats.id AND a.status='running' AND u.role='user'),
     (SELECT count(t.task_id) FROM messages m JOIN chat_assignments t USING(chat_id,request_id)
-       WHERE m.chat_id=chats.id AND m.status='running')
+       WHERE m.chat_id=chats.id AND m.status='running'),
+    (SELECT kind FROM chat_attention WHERE chat_id=chats.id
+       ORDER BY CASE kind WHEN 'needs_input' THEN 0 WHEN 'error' THEN 1 ELSE 2 END LIMIT 1),
+    coalesce(ai.pending_approved, 0) != 0,
+    (SELECT marker FROM chat_unread_markers WHERE chat_id=chats.id),
+    EXISTS(SELECT 1 FROM chat_attention WHERE chat_id=chats.id AND kind IN ('unread','error')),
+    CASE WHEN EXISTS(SELECT 1 FROM chat_attention WHERE chat_id=chats.id AND kind='needs_input') THEN
+      (SELECT json_group_array(json_object(
+          'message_id', a.message_id,
+          'task_id', t.task_id,
+          'body', substr(m.body, -32768),
+          'superseded', EXISTS(
+              SELECT 1 FROM messages newer
+              WHERE newer.chat_id=a.chat_id AND newer.id>a.message_id AND newer.role='user'
+          )
+      ))
+      FROM (
+          SELECT message_id, chat_id FROM chat_attention
+          WHERE chat_id=chats.id AND kind='needs_input'
+          ORDER BY message_id DESC LIMIT 20
+      ) a
+      JOIN messages m ON m.id=a.message_id
+      LEFT JOIN chat_assignments t ON t.chat_id=m.chat_id AND t.request_id=m.request_id)
+    END
     FROM chats LEFT JOIN chat_assumed_intent ai ON ai.chat_id=chats.id";
+
+fn truncate_label(raw: &str, max_chars: usize) -> Option<String> {
+    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (i, ch) in clean.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    Some(out)
+}
+
+fn value_requires_approval(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items.iter().any(value_requires_approval),
+        serde_json::Value::Object(fields) => {
+            fields
+                .get("requires_approval")
+                .is_some_and(|v| v != false)
+                || fields.values().any(value_requires_approval)
+        }
+        _ => false,
+    }
+}
+
+fn extract_pending_input_meta(body: &str) -> (Option<String>, bool) {
+    let mut blocks = Vec::new();
+    let mut lines = body.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed == "```ace-ui" || trimmed == "```ace-loop" {
+            let mut raw = String::new();
+            for next in lines.by_ref() {
+                if next.trim() == "```" {
+                    break;
+                }
+                raw.push_str(next);
+                raw.push('\n');
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
+                blocks.push(val);
+            }
+        }
+    }
+    let requires_approval = blocks.iter().any(value_requires_approval);
+    let interactive = blocks.iter().rev().find(|card| match card["kind"].as_str() {
+        Some("decision") => card["options"].as_array().is_some_and(|o| !o.is_empty()),
+        Some("clarify") => card["questions"].as_array().is_some_and(|q| !q.is_empty()),
+        Some("plan") => true,
+        _ => false,
+    });
+    if let Some(card) = interactive {
+        let title = card["title"]
+            .as_str()
+            .and_then(|s| truncate_label(s, 96))
+            .or_else(|| {
+                if card["kind"] == "clarify" {
+                    card["questions"]
+                        .as_array()
+                        .and_then(|qs| qs.first())
+                        .and_then(|q| q["label"].as_str().or_else(|| q["question"].as_str()))
+                        .and_then(|s| truncate_label(s, 96))
+                } else {
+                    None
+                }
+            });
+        return (title, requires_approval);
+    }
+    let fallback_line = body
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .find(|l| l.contains('?'))
+        .or_else(|| {
+            body.lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with("```"))
+        });
+    let title = fallback_line.and_then(|line| {
+        let stripped: String = line
+            .trim_start_matches(['#', '>', '-', '*', ' '])
+            .chars()
+            .filter(|c| !matches!(c, '*' | '_' | '`'))
+            .collect();
+        truncate_label(&stripped, 96)
+    });
+    (title, requires_approval)
+}
+
+#[derive(serde::Deserialize)]
+struct PendingInputRow {
+    message_id: i64,
+    task_id: Option<String>,
+    body: String,
+    superseded: i64,
+}
+
+fn parse_pending_inputs(raw: Option<String>) -> rusqlite::Result<Vec<PendingInput>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let rows: Vec<PendingInputRow> = serde_json::from_str(&raw).map_err(decode)?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let task_id = row
+            .task_id
+            .map(|t| t.parse().map_err(decode))
+            .transpose()?;
+        let (title, requires_approval) = extract_pending_input_meta(&row.body);
+        items.push(PendingInput {
+            message_id: row.message_id,
+            task_id,
+            title,
+            requires_approval,
+            superseded: row.superseded != 0,
+        });
+    }
+    items.sort_by(|a, b| b.message_id.cmp(&a.message_id));
+    Ok(items)
+}
 
 fn decode<E: std::error::Error + Send + Sync + 'static>(e: E) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e))
@@ -218,11 +402,13 @@ fn chat(r: &Row<'_>) -> rusqlite::Result<Chat> {
         r.get::<_, Option<String>>(14)?,
     ) {
         (Some(message_id), Some(recommended_answer), Some(summary), Some(proceed_raw)) => {
+            let approved = r.get(18)?;
             proceed_raw
                 .parse::<DateTime<Utc>>()
                 .ok()
                 .map(|proceed_at| PendingClarification {
                     message_id,
+                    approved,
                     recommended_answer,
                     summary,
                     proceed_at,
@@ -232,6 +418,10 @@ fn chat(r: &Row<'_>) -> rusqlite::Result<Chat> {
     };
     let active_messages: Vec<i64> =
         serde_json::from_str(&r.get::<_, String>(6)?).map_err(decode)?;
+    let unread_marker = r
+        .get::<_, Option<String>>(19)?
+        .map(|v| v.parse().map_err(decode))
+        .transpose()?;
     Ok(Chat {
         id: r.get::<_, String>(0)?.parse().map_err(decode)?,
         title: r.get(1)?,
@@ -247,6 +437,14 @@ fn chat(r: &Row<'_>) -> rusqlite::Result<Chat> {
         loop_config,
         assumed_intent,
         pending_clarification,
+        pending_inputs: parse_pending_inputs(r.get(21)?)?,
+        attention: r
+            .get::<_, Option<String>>(17)?
+            .map(|kind| serde_json::from_value(kind.into()).map_err(decode))
+            .transpose()?
+            .or(unread_marker.map(|_| ChatAttention::Unread)),
+        unread: unread_marker.is_some() || r.get::<_, bool>(20)?,
+        unread_marker,
     })
 }
 fn message(r: &Row<'_>) -> rusqlite::Result<ChatMessage> {
@@ -257,6 +455,9 @@ fn message(r: &Row<'_>) -> rusqlite::Result<ChatMessage> {
         target: serde_json::from_str(&r.get::<_, String>(3)?).map_err(decode)?,
         text: r.get(4)?,
         status: serde_json::from_value(r.get::<_, String>(5)?.into()).map_err(decode)?,
+        unread: r.get(14)?,
+        needs_input: r.get(15)?,
+        timed_approval: r.get(16)?,
         activity: None,
         error: r.get(6)?,
         created_at: r.get::<_, String>(7)?.parse().map_err(decode)?,
@@ -276,10 +477,122 @@ fn message(r: &Row<'_>) -> rusqlite::Result<ChatMessage> {
 }
 impl AceStore {
     pub fn recover_chats(&self) -> Result<()> {
-        self.conn.lock().execute(
+        let mut db = self.conn.lock();
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO chat_attention SELECT id,chat_id,'error' FROM messages
+             WHERE status IN ('running','queued')",
+            [],
+        )?;
+        tx.execute(
             "UPDATE messages SET status='interrupted',error='Daemon restarted'
              WHERE status IN ('running','queued')",
             [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    /// A late task can finish with a lower id than a reply already on screen.
+    /// Only acknowledge the exact results shown, never a high-water mark.
+    pub fn mark_read(&self, id: Uuid, messages: &[i64]) -> Result<bool> {
+        Ok(self.conn.lock().execute(
+            "DELETE FROM chat_attention WHERE chat_id=? AND kind!='needs_input'
+             AND message_id IN (SELECT value FROM json_each(?))",
+            params![id.to_string(), serde_json::to_string(messages)?],
+        )? > 0)
+    }
+    /// A manual reminder belongs to the chat, even when there are no messages.
+    /// Reading the whole chat acknowledges all finished results, never questions.
+    pub fn set_chat_unread(&self, id: Uuid, unread: bool) -> Result<bool> {
+        let key = id.to_string();
+        let mut db = self.conn.lock();
+        if unread {
+            return Ok(db.execute(
+                "INSERT INTO chat_unread_markers(chat_id,marker) VALUES(?,?)
+                 ON CONFLICT(chat_id) DO NOTHING",
+                params![key, Uuid::new_v4().to_string()],
+            )? > 0);
+        }
+        let tx = db.transaction()?;
+        let markers = tx.execute("DELETE FROM chat_unread_markers WHERE chat_id=?", [&key])?;
+        let results = tx.execute(
+            "DELETE FROM chat_attention WHERE chat_id=? AND kind IN ('unread','error')",
+            [&key],
+        )?;
+        tx.commit()?;
+        Ok(markers + results > 0)
+    }
+    /// A delayed open from another client must leave newer reminders intact.
+    pub fn acknowledge_unread_marker(&self, id: Uuid, marker: Uuid) -> Result<bool> {
+        Ok(self.conn.lock().execute(
+            "DELETE FROM chat_unread_markers WHERE chat_id=? AND marker=?",
+            params![id.to_string(), marker.to_string()],
+        )? > 0)
+    }
+    /// Dismiss specific (or all) open `needs_input` markers without touching
+    /// unread/error notifications, sidebar ordering, or unrelated countdowns.
+    pub fn dismiss_needs_input(&self, id: Uuid, message_ids: Option<&[i64]>) -> Result<bool> {
+        let key = id.to_string();
+        let mut db = self.conn.lock();
+        let tx = db.transaction()?;
+        let pending_msg: Option<i64> = tx
+            .query_row(
+                "SELECT pending_message_id FROM chat_assumed_intent WHERE chat_id=?",
+                [&key],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let (deleted, clear_pending) = match message_ids {
+            Some(ids) => {
+                let json_ids = serde_json::to_string(ids)?;
+                let clear_pending = pending_msg.is_some_and(|mid| ids.contains(&mid));
+                let deleted = tx.execute(
+                    "DELETE FROM chat_attention WHERE chat_id=? AND kind='needs_input'
+                     AND message_id IN (SELECT value FROM json_each(?))",
+                    params![key, json_ids],
+                )?;
+                (deleted, clear_pending)
+            }
+            None => {
+                let clear_pending = match pending_msg {
+                    Some(mid) => tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM chat_attention
+                         WHERE chat_id=? AND kind='needs_input' AND message_id=?)",
+                        params![key, mid],
+                        |r| r.get::<_, bool>(0),
+                    )?,
+                    None => false,
+                };
+                let deleted = tx.execute(
+                    "DELETE FROM chat_attention WHERE chat_id=? AND kind='needs_input'",
+                    [&key],
+                )?;
+                (deleted, clear_pending)
+            }
+        };
+        let mut cleared_timer = 0;
+        if clear_pending {
+            cleared_timer = tx.execute(
+                "UPDATE chat_assumed_intent
+                 SET pending_message_id=NULL, pending_answer=NULL, pending_summary=NULL,
+                     proceed_at=NULL, reminder_sent=0, pending_approved=0
+                 WHERE chat_id=? AND pending_message_id=?",
+                params![key, pending_msg],
+            )?;
+        }
+        tx.commit()?;
+        Ok(deleted + cleared_timer > 0)
+    }
+    /// Restore `needs_input` on a completed reply when its Assumed Intent
+    /// countdown is cancelled, turned off, or cannot auto-proceed.
+    pub fn mark_needs_input(&self, id: Uuid, message_id: i64) -> Result<()> {
+        self.conn.lock().execute(
+            "INSERT INTO chat_attention(message_id,chat_id,kind)
+             SELECT id, chat_id, 'needs_input' FROM messages
+             WHERE id=?1 AND chat_id=?2 AND status='completed'
+             ON CONFLICT(message_id) DO UPDATE SET kind='needs_input'",
+            params![message_id, id.to_string()],
         )?;
         Ok(())
     }
@@ -443,50 +756,87 @@ impl AceStore {
                 params![id.to_string(), minutes],
             )?;
         } else {
-            conn.execute(
-                "DELETE FROM ace_update_permissions WHERE chat_id=?",
-                [id.to_string()],
-            )?;
             conn.execute("DELETE FROM acp_choices WHERE chat_id=?", [id.to_string()])?;
             conn.execute(
-                "INSERT INTO chat_assumed_intent(chat_id,enabled,timeout_minutes,pending_message_id,pending_answer,pending_summary,proceed_at,reminder_sent)
-                 VALUES(?,0,?,NULL,NULL,NULL,NULL,0)
+                "INSERT INTO chat_assumed_intent(chat_id,enabled,timeout_minutes,pending_message_id,pending_answer,pending_summary,proceed_at,reminder_sent,pending_approved)
+                 VALUES(?,0,?,NULL,NULL,NULL,NULL,0,0)
                  ON CONFLICT(chat_id) DO UPDATE SET enabled=0, timeout_minutes=excluded.timeout_minutes,
-                 pending_message_id=NULL, pending_answer=NULL, pending_summary=NULL, proceed_at=NULL, reminder_sent=0",
+                 pending_message_id=NULL, pending_answer=NULL, pending_summary=NULL, proceed_at=NULL, reminder_sent=0, pending_approved=0",
                 params![id.to_string(), minutes],
             )?;
         }
         Ok(())
     }
+
+    /// A decision submitted from a second device can outlive its attention
+    /// marker. Return the saved card and its current state under the chat lock.
+    pub fn card_reply(
+        &self,
+        chat: Uuid,
+        reply: i64,
+        task: Option<Uuid>,
+    ) -> Result<Option<(String, bool)>> {
+        Ok(self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT m.body, EXISTS(SELECT 1 FROM chat_attention
+              WHERE message_id=m.id AND kind='needs_input')
+             FROM messages m JOIN chats c ON c.id=m.chat_id
+             LEFT JOIN chat_assignments t ON t.chat_id=m.chat_id AND t.request_id=m.request_id
+             WHERE c.id=? AND m.id=? AND m.role IN ('assistant','check')
+               AND m.status='completed' AND t.task_id IS ?",
+                params![chat.to_string(), reply, task.map(|id| id.to_string())],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn timed_approval(&self, chat: Uuid, reply: i64) -> Result<bool> {
+        Ok(self.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM timed_approval_cards t JOIN messages m ON m.id=t.message_id
+              WHERE m.chat_id=? AND m.id=?)",
+            params![chat.to_string(), reply],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn set_pending_clarification(
         &self,
         id: Uuid,
         pending: Option<&PendingClarification>,
     ) -> Result<()> {
-        let conn = self.conn.lock();
+        let mut db = self.conn.lock();
+        let conn = db.transaction()?;
         if let Some(p) = pending {
-            conn.execute(
-                "UPDATE chat_assumed_intent
+            ensure!(
+                conn.execute(
+                    "UPDATE chat_assumed_intent
                  SET pending_message_id=?, pending_answer=?, pending_summary=?, proceed_at=?,
+                     pending_approved=?,
                      reminder_sent=CASE WHEN timeout_minutes <= 5 THEN 1 ELSE 0 END
-                 WHERE chat_id=? AND enabled=1",
-                params![
-                    p.message_id,
-                    p.recommended_answer,
-                    p.summary,
-                    p.proceed_at
-                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    id.to_string()
-                ],
-            )?;
+                 WHERE chat_id=? AND enabled=1 AND pending_message_id IS NULL",
+                    params![
+                        p.message_id,
+                        p.recommended_answer,
+                        p.summary,
+                        p.proceed_at
+                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                        i64::from(p.approved),
+                        id.to_string()
+                    ],
+                )? == 1,
+                "Assumed Intent is off or already counting down"
+            );
         } else {
             conn.execute(
                 "UPDATE chat_assumed_intent
-                 SET pending_message_id=NULL, pending_answer=NULL, pending_summary=NULL, proceed_at=NULL, reminder_sent=0
+                 SET pending_message_id=NULL, pending_answer=NULL, pending_summary=NULL, proceed_at=NULL, reminder_sent=0, pending_approved=0
                  WHERE chat_id=?",
                 [id.to_string()],
             )?;
         }
+        conn.commit()?;
         Ok(())
     }
     /// Extend an active pending clarification's `proceed_at` by `extra` (clamped by `max_cap` from `now`),
@@ -500,16 +850,17 @@ impl AceStore {
     ) -> Result<Option<PendingClarification>> {
         let mut db = self.conn.lock();
         let tx = db.transaction()?;
-        let row: Option<(i64, String, String, String)> = tx
+        let row: Option<(i64, String, String, String, bool)> = tx
             .query_row(
-                "SELECT pending_message_id, pending_answer, pending_summary, proceed_at
+                "SELECT pending_message_id, pending_answer, pending_summary, proceed_at,
+                        pending_approved != 0
                  FROM chat_assumed_intent
                  WHERE chat_id=? AND enabled=1 AND pending_message_id IS NOT NULL AND proceed_at IS NOT NULL",
                 [id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let Some((message_id, recommended_answer, summary, proceed_raw)) = row else {
+        let Some((message_id, recommended_answer, summary, proceed_raw, approved)) = row else {
             return Ok(None);
         };
         let current_deadline: DateTime<Utc> = proceed_raw.parse()?;
@@ -527,6 +878,7 @@ impl AceStore {
         tx.commit()?;
         Ok(Some(PendingClarification {
             message_id,
+            approved,
             recommended_answer,
             summary,
             proceed_at: next_deadline,
@@ -546,7 +898,8 @@ impl AceStore {
         let mut due = Vec::new();
         {
             let mut q = tx.prepare(
-                "SELECT chat_id, pending_message_id, pending_answer, pending_summary, proceed_at
+                "SELECT chat_id, pending_message_id, pending_answer, pending_summary, proceed_at,
+                        pending_approved != 0
                  FROM chat_assumed_intent
                  WHERE enabled=1 AND reminder_sent=0
                    AND pending_message_id IS NOT NULL AND proceed_at IS NOT NULL
@@ -560,6 +913,7 @@ impl AceStore {
                     chat_id,
                     PendingClarification {
                         message_id: r.get(1)?,
+                        approved: r.get(5)?,
                         recommended_answer: r.get(2)?,
                         summary: r.get(3)?,
                         proceed_at,
@@ -587,7 +941,8 @@ impl AceStore {
         let mut due = Vec::new();
         {
             let mut q = tx.prepare(
-                "SELECT chat_id, pending_message_id, pending_answer, pending_summary, proceed_at
+                "SELECT chat_id, pending_message_id, pending_answer, pending_summary, proceed_at,
+                        pending_approved != 0
                  FROM chat_assumed_intent
                  WHERE enabled=1 AND pending_message_id IS NOT NULL AND proceed_at IS NOT NULL AND proceed_at <= ?",
             )?;
@@ -599,6 +954,7 @@ impl AceStore {
                     chat_id,
                     PendingClarification {
                         message_id: r.get(1)?,
+                        approved: r.get(5)?,
                         recommended_answer: r.get(2)?,
                         summary: r.get(3)?,
                         proceed_at,
@@ -609,7 +965,7 @@ impl AceStore {
         for (chat_id, _) in &due {
             tx.execute(
                 "UPDATE chat_assumed_intent
-                 SET pending_message_id=NULL, pending_answer=NULL, pending_summary=NULL, proceed_at=NULL, reminder_sent=0
+                 SET pending_message_id=NULL, pending_answer=NULL, pending_summary=NULL, proceed_at=NULL, reminder_sent=0, pending_approved=0
                  WHERE chat_id=?",
                 [chat_id.to_string()],
             )?;
@@ -715,7 +1071,6 @@ impl AceStore {
         if changed != 1 {
             return Ok(None);
         }
-        tx.execute("DELETE FROM ace_update_permissions WHERE chat_id=?", [&key])?;
         let moved = tx.query_row(&format!("{CHATS} WHERE chats.id=?"), [key], chat)?;
         tx.commit()?;
         Ok(Some(moved))
@@ -741,6 +1096,20 @@ impl AceStore {
     pub fn messages(&self, id: Uuid, before: Option<i64>) -> Result<Vec<ChatMessage>> {
         self.message_page(id, before, None)
     }
+    /// Resolve a file link against the stored message and its actual checkout.
+    pub fn link_context(&self, chat: Uuid, message: i64) -> Result<Option<(String, String, bool)>> {
+        Ok(self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT coalesce(c.worktree_path,c.workspace_path), m.body, m.role='user'
+                 FROM messages m JOIN chats c ON c.id=m.chat_id
+                 WHERE c.id=?1 AND m.id=?2 AND m.status='completed'",
+                params![chat.to_string(), message],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?)
+    }
     pub fn message_page(
         &self,
         id: Uuid,
@@ -753,7 +1122,10 @@ impl AceStore {
                       coalesce(root.request_id,m.request_id),
                       CASE WHEN m.role!='user' OR p.reply_id IS NULL THEN t.task_id END,
                       m.role='user' AND coalesce(t.dictated,0), s.summary,
-                      CASE WHEN m.role!='user' THEN p.scope END, progress.progress
+                      CASE WHEN m.role!='user' THEN p.scope END, progress.progress,
+                      EXISTS(SELECT 1 FROM chat_attention WHERE message_id=m.id AND kind!='needs_input'),
+                      EXISTS(SELECT 1 FROM chat_attention WHERE message_id=m.id AND kind='needs_input'),
+                      EXISTS(SELECT 1 FROM timed_approval_cards WHERE message_id=m.id)
                       FROM messages m LEFT JOIN chat_assignments t USING(chat_id,request_id)
                       LEFT JOIN chat_parts p ON p.reply_id=t.reply_id
                       LEFT JOIN chat_assignments root ON root.reply_id=p.root_reply
@@ -958,6 +1330,92 @@ impl AceStore {
         let target = serde_json::to_string(target)?;
         ensure!(tx.execute("UPDATE chats SET updated_at=?,title=CASE WHEN title='' THEN ? ELSE title END WHERE id=? AND target=?",params![now,title,key,target])?==1,"Agent changed on another device. Check the selection and resend.");
         let task = assignment.task_id.map(|t| t.to_string());
+        let answer_task = (!assignment.new_task).then_some(task.as_deref()).flatten();
+        if assignment.answers_input {
+            if let Some(target_task) = answer_task {
+                // Continuing an existing task supersedes all earlier open questions
+                // on that same task. Verify answer_to (when present) belongs to it.
+                let allowed = match assignment.answer_to {
+                    Some(mid) => tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM messages m
+                           JOIN chat_assignments t ON t.chat_id=m.chat_id AND t.request_id=m.request_id
+                         WHERE m.chat_id=?1 AND m.id=?2 AND t.task_id=?3)",
+                        params![key, mid, target_task],
+                        |r| r.get::<_, bool>(0),
+                    )?,
+                    None => true,
+                };
+                if allowed {
+                    tx.execute(
+                        "DELETE FROM chat_attention
+                         WHERE chat_id=?1 AND kind='needs_input'
+                           AND message_id IN (
+                             SELECT a.message_id FROM chat_attention a
+                             JOIN messages m ON m.id=a.message_id
+                             JOIN chat_assignments t ON t.chat_id=m.chat_id AND t.request_id=m.request_id
+                             WHERE a.chat_id=?1 AND a.kind='needs_input' AND t.task_id=?2
+                           )",
+                        params![key, target_task],
+                    )?;
+                }
+            } else if let Some(mid) = assignment.answer_to {
+                // Answering a specific card in the main chat (or a timed clarification)
+                // clears that message plus any earlier open questions on that message's task.
+                tx.execute(
+                    "DELETE FROM chat_attention
+                     WHERE chat_id=?1 AND kind='needs_input'
+                       AND (
+                         message_id=?2
+                         OR message_id IN (
+                           SELECT a.message_id FROM chat_attention a
+                           JOIN messages m ON m.id=a.message_id
+                           JOIN chat_assignments t ON t.chat_id=m.chat_id AND t.request_id=m.request_id
+                           WHERE a.chat_id=?1 AND a.kind='needs_input' AND a.message_id<=?2
+                             AND t.task_id=(
+                               SELECT t2.task_id FROM messages m2
+                               JOIN chat_assignments t2 ON t2.chat_id=m2.chat_id AND t2.request_id=m2.request_id
+                               WHERE m2.chat_id=?1 AND m2.id=?2 AND t2.task_id IS NOT NULL
+                             )
+                         )
+                       )",
+                    params![key, mid],
+                )?;
+            } else {
+                // A free-text reply in the main chat addresses the most recent question,
+                // even from a delegated task, and clears any older questions on that task.
+                let latest: Option<(i64, Option<String>)> = tx
+                    .query_row(
+                        "SELECT a.message_id, t.task_id FROM chat_attention a
+                         JOIN messages m ON m.id=a.message_id
+                         LEFT JOIN chat_assignments t ON t.chat_id=m.chat_id AND t.request_id=m.request_id
+                         WHERE a.chat_id=?1 AND a.kind='needs_input'
+                         ORDER BY a.message_id DESC LIMIT 1",
+                        [&key],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((mid, latest_task)) = latest {
+                    if let Some(lt) = latest_task {
+                        tx.execute(
+                            "DELETE FROM chat_attention
+                             WHERE chat_id=?1 AND kind='needs_input'
+                               AND message_id IN (
+                                 SELECT a.message_id FROM chat_attention a
+                                 JOIN messages m ON m.id=a.message_id
+                                 JOIN chat_assignments t ON t.chat_id=m.chat_id AND t.request_id=m.request_id
+                                 WHERE a.chat_id=?1 AND a.kind='needs_input' AND t.task_id=?2
+                               )",
+                            params![key, lt],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "DELETE FROM chat_attention WHERE chat_id=?1 AND kind='needs_input' AND message_id=?2",
+                            params![key, mid],
+                        )?;
+                    }
+                }
+            }
+        }
         if let Some(old) = assignment.adjusts {
             ensure!(tx.execute(
                 "UPDATE messages SET status='adjusted' WHERE id=?1 AND chat_id=?2 AND status='running'
@@ -1066,14 +1524,56 @@ impl AceStore {
         tx.commit()?;
         Ok(replies)
     }
-    pub fn set_task_progress(&self, id: i64, progress: &TaskProgress) -> Result<()> {
+    pub fn set_task_progress(
+        &self,
+        id: i64,
+        progress: &TaskProgress,
+        output: Option<(usize, String)>,
+    ) -> Result<()> {
         let json = serde_json::to_string(progress)?;
-        self.conn.lock().execute(
+        let mut db = self.conn.lock();
+        let tx = db.transaction()?;
+        tx.execute(
             "INSERT INTO chat_progress(message_id, progress) VALUES(?,?)
              ON CONFLICT(message_id) DO UPDATE SET progress=excluded.progress",
             params![id, json],
         )?;
+        if let Some((step, text)) = output {
+            tx.execute(
+                "INSERT INTO chat_tool_outputs(message_id,step,output) VALUES(?,?,?)",
+                params![id, step, text],
+            )?;
+        }
+        if progress.omitted > 0 {
+            tx.execute(
+                "DELETE FROM chat_tool_outputs WHERE message_id=? AND step<?",
+                params![id, progress.omitted],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    // Keep tool text out of message pages, broadcasts and agent context.
+    pub fn tool_outputs(
+        &self,
+        chat: Uuid,
+        message: i64,
+        first: usize,
+        last: usize,
+    ) -> Result<Vec<(usize, String)>> {
+        let db = self.conn.lock();
+        let mut q = db.prepare(
+            "SELECT o.step, o.output FROM chat_tool_outputs o
+             JOIN messages m ON m.id=o.message_id
+             WHERE m.chat_id=? AND o.message_id=? AND o.step BETWEEN ? AND ? ORDER BY o.step",
+        )?;
+        Ok(
+            q.query_map(params![chat.to_string(), message, first, last], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?,
+        )
     }
     pub fn set_reasoning_summary(&self, id: i64, summary: &str) -> Result<()> {
         self.conn.lock().execute(
@@ -1093,15 +1593,46 @@ impl AceStore {
         );
         Ok(())
     }
+    pub fn reply_tail(&self, id: i64) -> Result<String> {
+        Ok(self.conn.lock().query_row(
+            "SELECT substr(body,-32768) FROM messages WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
     pub fn finish_reply(&self, id: i64, status: ReplyStatus, error: Option<&str>) -> Result<()> {
+        self.finish_reply_with_input(id, status, error, false)
+    }
+    pub fn finish_reply_with_input(
+        &self,
+        id: i64,
+        status: ReplyStatus,
+        error: Option<&str>,
+        needs_input: bool,
+    ) -> Result<()> {
         let value = serde_json::to_value(status)?;
+        let mut db = self.conn.lock();
+        let tx = db.transaction()?;
         ensure!(
-            self.conn.lock().execute(
+            tx.execute(
                 "UPDATE messages SET status=?,error=? WHERE id=? AND status='running'",
                 params![value.as_str(), error, id],
             )? == 1,
             "Reply already ended"
         );
+        let kind = match status {
+            ReplyStatus::Completed if needs_input => Some("needs_input"),
+            ReplyStatus::Completed => Some("unread"),
+            ReplyStatus::Interrupted | ReplyStatus::Failed => Some("error"),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            tx.execute(
+                "INSERT INTO chat_attention SELECT id,chat_id,? FROM messages WHERE id=?",
+                params![kind, id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1146,85 +1677,6 @@ impl AceStore {
                 Ok(())
             })
             .is_ok()
-    }
-
-    pub fn update_permissions(&self, chat: Uuid, device_hash: &str) -> Result<UpdatePermissions> {
-        let row = self
-            .conn
-            .lock()
-            .query_row(
-                "SELECT revision,android_hash,computer FROM ace_update_permissions p
-             JOIN devices d ON d.id=p.device_id JOIN chat_assumed_intent USING(chat_id)
-             WHERE chat_id=? AND d.token_hash=? AND enabled=1",
-                params![chat.to_string(), device_hash],
-                |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        match row {
-            Some((id, android_hash, computer)) => Ok(UpdatePermissions {
-                revision: id.parse()?,
-                android_hash,
-                computer,
-            }),
-            None => Ok(UpdatePermissions::default()),
-        }
-    }
-
-    pub fn save_update_permissions(
-        &self,
-        chat: Uuid,
-        device_hash: &str,
-        expected: Uuid,
-        next: &UpdatePermissions,
-    ) -> Result<bool> {
-        // Re-check the pairing, chat setting and revision in the write itself.
-        // REPLACE deletes the previous revision and cascades to all tickets
-        // issued for it. A stale screen cannot restore an old grant.
-        Ok(self.conn.lock().execute(
-            "INSERT OR REPLACE INTO ace_update_permissions(chat_id,device_id,revision,android_hash,computer)
-             SELECT ai.chat_id,d.id,?3,?4,?5 FROM chat_assumed_intent ai CROSS JOIN devices d
-             LEFT JOIN ace_update_permissions p ON p.chat_id=ai.chat_id AND p.device_id=d.id
-             WHERE ai.chat_id=?1 AND ai.enabled=1 AND d.token_hash=?2 AND coalesce(p.revision,?6)=?7",
-            params![chat.to_string(), device_hash, Uuid::new_v4().to_string(),
-                    next.android_hash, next.computer, Uuid::nil().to_string(), expected.to_string()],
-        )? == 1)
-    }
-
-    // The provider receives only this random request reference. Neither a
-    // transcript, a settings revision nor a different message can be used.
-    pub fn register_update_request(&self, message: i64, revision: Uuid) -> Result<Option<Uuid>> {
-        let ticket = Uuid::new_v4();
-        let inserted = self.conn.lock().execute(
-            "INSERT INTO ace_update_requests(message_id,revision,ticket)
-             SELECT m.id,p.revision,?3 FROM messages m JOIN ace_update_permissions p USING(chat_id)
-             WHERE m.id=?1 AND p.revision=?2 AND m.role='assistant' AND m.status='running'
-               AND (p.computer=1 OR p.android_hash IS NOT NULL)",
-            params![message, revision.to_string(), ticket.to_string()],
-        )?;
-        Ok((inserted == 1).then_some(ticket))
-    }
-
-    pub fn allows_update(
-        &self,
-        chat: Uuid,
-        ticket: Uuid,
-        android_hash: Option<&str>,
-    ) -> Result<bool> {
-        // Completed work may have queued an idle restart. A stop, interruption,
-        // adjustment or split assignment must never continue that job.
-        Ok(self.conn.lock().query_row(
-            "SELECT EXISTS(SELECT 1 FROM ace_update_requests r
-             JOIN ace_update_permissions p USING(revision) JOIN chat_assumed_intent ai USING(chat_id)
-             JOIN messages m ON m.id=r.message_id AND m.chat_id=p.chat_id
-             WHERE p.chat_id=?1 AND ai.enabled=1 AND r.ticket=?2
-               AND m.status IN ('running','completed')
-               AND NOT EXISTS(SELECT 1 FROM chat_parts WHERE reply_id=m.id)
-               AND NOT EXISTS(SELECT 1 FROM messages c WHERE c.chat_id=m.chat_id AND c.request_id=m.request_id
-                              AND c.role='check' AND c.status NOT IN ('running','completed'))
-               AND CASE WHEN ?3 IS NULL THEN p.computer=1 ELSE p.android_hash=?3 END)",
-            params![chat.to_string(), ticket.to_string(), android_hash],
-            |r| r.get(0),
-        )?)
     }
 
     pub fn devices(&self) -> Result<Vec<PairedDevice>> {
@@ -1273,109 +1725,455 @@ mod tests {
             loop_config: None,
             assumed_intent: None,
             pending_clarification: None,
+            pending_inputs: Vec::new(),
+            attention: None,
+            unread: false,
+            unread_marker: None,
         };
         db.create_chat(&c).unwrap();
         c
     }
     #[test]
-    fn standing_updates_follow_one_pairing_chat_and_request() {
+    fn attention_tracks_exact_replies_across_parallel_tasks_and_recovery() {
+        use ace_protocol::ChatAttention::{Error, Unread};
         let db = AceStore::open_in_memory().unwrap();
-        let a = thread(&db);
-        let b = thread(&db);
-        for device in ["fold", "other"] {
-            db.issue_invite(device, Utc::now().timestamp() + 60)
-                .unwrap();
-            assert!(db.redeem(device, device, device).unwrap());
-        }
-        let consent = UpdatePermissions {
-            android_hash: Some("installation".into()),
-            computer: true,
-            ..Default::default()
-        };
-        let grant = || {
-            db.save_update_permissions(a.id, "fold", Uuid::nil(), &consent)
-                .unwrap()
-        };
-        assert!(!grant());
-        let ai = AssumedIntentConfig {
-            enabled: true,
-            timeout_minutes: 15,
-        };
-        db.set_assumed_intent(a.id, &ai).unwrap();
-        db.set_assumed_intent(b.id, &ai).unwrap();
-        assert!(grant());
-        assert!(!grant());
-        assert!(
-            db.update_permissions(b.id, "fold")
-                .unwrap()
-                .revision
-                .is_nil()
-        );
-        assert!(
-            db.update_permissions(a.id, "other")
-                .unwrap()
-                .revision
-                .is_nil()
-        );
-        let rev = db.update_permissions(a.id, "fold").unwrap().revision;
-        assert!(!db.allows_update(a.id, rev, None).unwrap());
+        let c = thread(&db);
+        let other = thread(&db);
         let start = || {
-            let message = db
-                .start_turn(a.id, &a.target, Uuid::new_v4(), "Build ACE")
-                .unwrap();
-            let ticket = db.register_update_request(message, rev).unwrap().unwrap();
-            assert!(db.allows_update(a.id, ticket, None).unwrap());
-            assert!(!db.allows_update(b.id, ticket, None).unwrap());
-            assert!(
-                db.allows_update(a.id, ticket, Some("installation"))
-                    .unwrap()
-            );
-            assert!(!db.allows_update(a.id, ticket, Some("wrong phone")).unwrap());
-            (message, ticket)
-        };
-        for status in [
-            ReplyStatus::Stopped,
-            ReplyStatus::Failed,
-            ReplyStatus::Interrupted,
-            ReplyStatus::Adjusted,
-        ] {
-            let (msg, ticket) = start();
-            db.finish_reply(msg, status, None).unwrap();
-            assert!(!db.allows_update(a.id, ticket, None).unwrap());
-        }
-        let (msg, ticket) = start();
-        let (check, _) = db.begin_completion_check(msg).unwrap();
-        db.finish_reply(check, ReplyStatus::Stopped, None).unwrap();
-        assert!(!db.allows_update(a.id, ticket, None).unwrap());
-        let (msg, queued) = start();
-        db.finish_reply(msg, ReplyStatus::Completed, None).unwrap();
-        assert!(db.allows_update(a.id, queued, None).unwrap());
-        assert!(
-            db.save_update_permissions(a.id, "fold", rev, &consent)
+            db.start_turn(c.id, &c.target, Uuid::new_v4(), "go")
                 .unwrap()
-        );
-        assert!(!db.allows_update(a.id, queued, None).unwrap());
-        let rev = db.update_permissions(a.id, "fold").unwrap().revision;
-        let msg = db
-            .start_turn(a.id, &a.target, Uuid::new_v4(), "Next build")
+        };
+        let attention = || db.chat(c.id).unwrap().unwrap().attention;
+        let slow = start();
+        let fast = start();
+        db.finish_reply(fast, ReplyStatus::Completed, None).unwrap();
+        assert_eq!(attention(), Some(Unread));
+        assert!(!db.mark_read(other.id, &[fast]).unwrap());
+        assert!(db.mark_read(c.id, &[fast]).unwrap());
+        assert_eq!(attention(), None);
+        db.finish_reply(slow, ReplyStatus::Failed, Some("failed"))
             .unwrap();
-        let ticket = db.register_update_request(msg, rev).unwrap().unwrap();
-        db.revoke(
-            db.devices()
+        let check = db.begin_completion_check(start()).unwrap().0;
+        db.finish_reply(check, ReplyStatus::Completed, None)
+            .unwrap();
+        assert!(!db.mark_read(c.id, &[fast]).unwrap());
+        assert_eq!(attention(), Some(Error));
+        let unread: Vec<_> = db
+            .messages(c.id, None)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.unread)
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(unread, vec![slow, check]);
+        let updated = db.chat(c.id).unwrap().unwrap().updated_at;
+        assert!(db.mark_read(c.id, &[slow]).unwrap());
+        assert_eq!(attention(), Some(Unread));
+        assert!(db.mark_read(c.id, &[check]).unwrap());
+        assert_eq!(db.chat(c.id).unwrap().unwrap().updated_at, updated);
+        db.finish_reply(start(), ReplyStatus::Stopped, None)
+            .unwrap();
+        assert_eq!(attention(), None);
+        let interrupted = start();
+        db.recover_chats().unwrap();
+        db.recover_chats().unwrap();
+        assert_eq!(attention(), Some(Error));
+        assert!(db.mark_read(c.id, &[interrupted]).unwrap());
+        assert_eq!(attention(), None);
+    }
+
+    #[test]
+    fn manual_unread_survives_passive_reads_and_stale_opens() {
+        let db = AceStore::open_in_memory().unwrap();
+        let c = thread(&db);
+        let other = thread(&db);
+        let chat = || db.chat(c.id).unwrap().unwrap();
+        assert!(!chat().unread);
+        assert!(db.set_chat_unread(c.id, true).unwrap());
+        let marker = chat().unread_marker.unwrap();
+        assert!(chat().unread);
+        assert_eq!(chat().attention, Some(ChatAttention::Unread));
+        assert!(!db.set_chat_unread(c.id, true).unwrap());
+        assert!(!db.acknowledge_unread_marker(other.id, marker).unwrap());
+        assert!(!db.chat(other.id).unwrap().unwrap().unread);
+        assert_eq!(chat().updated_at, c.updated_at);
+        assert!(db.messages(c.id, None).unwrap().is_empty());
+
+        let reply = db
+            .start_turn(c.id, &c.target, Uuid::new_v4(), "go")
+            .unwrap();
+        db.finish_reply(reply, ReplyStatus::Completed, None)
+            .unwrap();
+        assert!(db.mark_read(c.id, &[reply]).unwrap());
+        assert_eq!(chat().unread_marker, Some(marker));
+        assert!(db.set_chat_unread(c.id, false).unwrap());
+        assert!(db.set_chat_unread(c.id, true).unwrap());
+        assert!(!db.acknowledge_unread_marker(c.id, marker).unwrap());
+        let fresh = chat().unread_marker.unwrap();
+        assert!(db.acknowledge_unread_marker(c.id, fresh).unwrap());
+        assert!(!chat().unread);
+        assert_eq!(chat().attention, None);
+    }
+
+    #[test]
+    fn manual_read_covers_the_whole_chat_without_answering_or_stopping_work() {
+        let db = AceStore::open_in_memory().unwrap();
+        let c = thread(&db);
+        let chat = || db.chat(c.id).unwrap().unwrap();
+        let start = || {
+            db.start_turn(c.id, &c.target, Uuid::new_v4(), "go")
+                .unwrap()
+        };
+        let slow = start();
+        db.finish_reply(start(), ReplyStatus::Failed, Some("failure"))
+            .unwrap();
+        for _ in 0..16 {
+            db.finish_reply(start(), ReplyStatus::Completed, None)
+                .unwrap();
+        }
+        let question = start();
+        db.finish_reply_with_input(question, ReplyStatus::Completed, None, true)
+            .unwrap();
+        let before = chat();
+        assert!(before.unread);
+        assert_eq!(before.attention, Some(ChatAttention::NeedsInput));
+        assert!(db.set_chat_unread(c.id, false).unwrap());
+        assert!(!db.set_chat_unread(c.id, false).unwrap());
+        assert!(!chat().unread);
+        assert_eq!(chat().attention, Some(ChatAttention::NeedsInput));
+        assert_eq!(chat().updated_at, before.updated_at);
+        assert_eq!(chat().active_messages, vec![slow]);
+        let newest = db.messages(c.id, None).unwrap();
+        assert!(newest.last().unwrap().needs_input);
+        assert!(!newest.iter().any(|m| m.unread));
+        assert!(
+            !db.messages(c.id, Some(newest[0].id))
                 .unwrap()
                 .iter()
-                .find(|d| d.label == "fold")
-                .unwrap()
-                .id,
+                .any(|m| m.unread)
+        );
+        db.finish_reply(slow, ReplyStatus::Completed, None).unwrap();
+        assert!(chat().unread);
+    }
+
+    #[test]
+    fn questions_survive_reads_and_unrelated_turns() {
+        use ace_protocol::ChatAttention::NeedsInput;
+        let db = AceStore::open_in_memory().unwrap();
+        let c = thread(&db);
+        let send = |task_id, answers_input, answer_to| {
+            db.save_turn(
+                c.id,
+                &c.target,
+                Uuid::new_v4(),
+                "answer",
+                Assignment {
+                    task_id,
+                    answers_input,
+                    answer_to,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let attention = || db.chat(c.id).unwrap().unwrap().attention;
+        let task = Some(Uuid::new_v4());
+        let first = send(None, false, None);
+        let second = send(task, false, None);
+        for id in [first, second] {
+            db.finish_reply_with_input(id, ReplyStatus::Completed, None, true)
+                .unwrap();
+        }
+        assert!(!db.mark_read(c.id, &[first, second]).unwrap());
+        send(None, false, None);
+        send(Some(Uuid::new_v4()), true, Some(second));
+        assert_eq!(attention(), Some(NeedsInput));
+        send(None, true, Some(first));
+        assert_eq!(attention(), Some(NeedsInput));
+        send(task, true, None);
+        assert_eq!(attention(), None);
+    }
+
+    #[test]
+    fn pending_inputs_track_metadata_superseded_same_task_clearing_and_dismiss() {
+        use ace_protocol::ChatAttention::{NeedsInput, Unread};
+        let db = AceStore::open_in_memory().unwrap();
+        let c = thread(&db);
+        let task_a = Uuid::new_v4();
+        let task_b = Uuid::new_v4();
+
+        // Task A asks a decision question
+        let a1 = db
+            .save_turn(
+                c.id,
+                &c.target,
+                Uuid::new_v4(),
+                "start a",
+                Assignment {
+                    task_id: Some(task_a),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        db.append_reply(
+            a1,
+            "Done.\n```ace-ui\n{\"kind\":\"decision\",\"title\":\"Choose pilot step?\",\"options\":[{\"name\":\"A\"},{\"name\":\"B\"}]}\n```",
         )
         .unwrap();
-        assert!(!db.allows_update(a.id, ticket, None).unwrap());
-        assert!(
-            db.update_permissions(a.id, "fold")
-                .unwrap()
-                .revision
-                .is_nil()
+        db.finish_reply_with_input(a1, ReplyStatus::Completed, None, true)
+            .unwrap();
+
+        let snap = db.chat(c.id).unwrap().unwrap();
+        assert_eq!(snap.attention, Some(NeedsInput));
+        assert_eq!(snap.pending_inputs.len(), 1);
+        assert_eq!(snap.pending_inputs[0].message_id, a1);
+        assert_eq!(snap.pending_inputs[0].task_id, Some(task_a));
+        assert_eq!(
+            snap.pending_inputs[0].title.as_deref(),
+            Some("Choose pilot step?")
         );
+        assert!(!snap.pending_inputs[0].requires_approval);
+        assert!(!snap.pending_inputs[0].superseded);
+
+        // Task A continues with a second question WITHOUT clearing a1 (simulate legacy row),
+        // then continues again targeting the second card: BOTH a1 and a2 clear automatically!
+        let a2 = db
+            .save_turn(
+                c.id,
+                &c.target,
+                Uuid::new_v4(),
+                "continue a",
+                Assignment {
+                    task_id: Some(task_a),
+                    answers_input: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        db.append_reply(
+            a2,
+            "```ace-ui\n{\"kind\":\"decision\",\"title\":\"Second step?\",\"options\":[{\"name\":\"Go\"}]}\n```",
+        )
+        .unwrap();
+        db.finish_reply_with_input(a2, ReplyStatus::Completed, None, true)
+            .unwrap();
+        // Both a1 and a2 are currently open; a1 is marked superseded because user sent a2 after it.
+        let both = db.chat(c.id).unwrap().unwrap();
+        assert_eq!(both.pending_inputs.len(), 2);
+        assert_eq!(both.pending_inputs[0].message_id, a2);
+        assert!(!both.pending_inputs[0].superseded);
+        assert_eq!(both.pending_inputs[1].message_id, a1);
+        assert!(both.pending_inputs[1].superseded);
+
+        // Answering a2 on task_a supersedes a1 on the same task too.
+        let a3 = db
+            .save_turn(
+                c.id,
+                &c.target,
+                Uuid::new_v4(),
+                "Go with Go.",
+                Assignment {
+                    task_id: Some(task_a),
+                    answers_input: true,
+                    answer_to: Some(a2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        db.finish_reply(a3, ReplyStatus::Completed, None).unwrap();
+        assert!(db.chat(c.id).unwrap().unwrap().pending_inputs.is_empty());
+        assert_eq!(db.chat(c.id).unwrap().unwrap().attention, Some(Unread));
+
+        // Migration also cleans up already-orphaned same-task needs_input rows.
+        db.conn
+            .lock()
+            .execute(
+                "INSERT INTO chat_attention(message_id,chat_id,kind) VALUES(?1,?2,'needs_input')",
+                params![a1, c.id.to_string()],
+            )
+            .unwrap();
+        assert_eq!(db.chat(c.id).unwrap().unwrap().pending_inputs.len(), 1);
+        migrate(&db.conn.lock()).unwrap();
+        assert!(db.chat(c.id).unwrap().unwrap().pending_inputs.is_empty());
+
+        // Swarm-mode free-text reply (new_task=true with freshly generated task_id, answers_input=true)
+        // still clears the latest needs_input.
+        let plain = db
+            .save_turn(
+                c.id,
+                &c.target,
+                Uuid::new_v4(),
+                "check",
+                Assignment::default(),
+            )
+            .unwrap();
+        db.append_reply(plain, "Before I proceed, **which layout** do you prefer?")
+            .unwrap();
+        db.finish_reply_with_input(plain, ReplyStatus::Completed, None, true)
+            .unwrap();
+        let plain_snap = db.chat(c.id).unwrap().unwrap();
+        assert_eq!(plain_snap.pending_inputs.len(), 1);
+        assert_eq!(
+            plain_snap.pending_inputs[0].title.as_deref(),
+            Some("Before I proceed, which layout do you prefer?")
+        );
+        let swarm_reply = db
+            .save_turn(
+                c.id,
+                &c.target,
+                Uuid::new_v4(),
+                "Compact",
+                Assignment {
+                    task_id: Some(Uuid::new_v4()),
+                    new_task: true,
+                    answers_input: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        db.finish_reply(swarm_reply, ReplyStatus::Completed, None)
+            .unwrap();
+        assert!(db.chat(c.id).unwrap().unwrap().pending_inputs.is_empty());
+
+        // Parallel tasks + Assumed Intent + selective dismiss preserves unread, updated_at, and unrelated countdowns.
+        db.set_assumed_intent(
+            c.id,
+            &AssumedIntentConfig {
+                enabled: true,
+                timeout_minutes: 15,
+            },
+        )
+        .unwrap();
+        let old_approval = db
+            .save_turn(
+                c.id,
+                &c.target,
+                Uuid::new_v4(),
+                "install",
+                Assignment {
+                    task_id: Some(task_a),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        db.append_reply(
+            old_approval,
+            "```ace-ui\n{\"kind\":\"decision\",\"requires_approval\":true,\"title\":\"Install on Fold?\",\"options\":[{\"name\":\"Install\"}]}\n```",
+        )
+        .unwrap();
+        db.finish_reply_with_input(old_approval, ReplyStatus::Completed, None, true)
+            .unwrap();
+
+        let active_timer = db
+            .save_turn(
+                c.id,
+                &c.target,
+                Uuid::new_v4(),
+                "other task",
+                Assignment {
+                    task_id: Some(task_b),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        db.finish_reply(active_timer, ReplyStatus::Completed, None)
+            .unwrap();
+        db.set_pending_clarification(
+            c.id,
+            Some(&PendingClarification {
+                message_id: active_timer,
+                approved: false,
+                recommended_answer: "go with A".into(),
+                summary: "Use A".into(),
+                proceed_at: Utc::now() + chrono::Duration::minutes(15),
+            }),
+        )
+        .unwrap();
+
+        let before = db.chat(c.id).unwrap().unwrap();
+        assert_eq!(before.pending_inputs.len(), 1);
+        assert_eq!(before.pending_inputs[0].message_id, old_approval);
+        assert!(before.pending_inputs[0].requires_approval);
+        assert!(before.pending_inputs[0].superseded);
+        assert!(before.pending_clarification.is_some());
+
+        // Dismiss all open needs_input: clears old_approval, keeps active_timer (not in needs_input),
+        // keeps unread attention and original updated_at.
+        assert!(db.dismiss_needs_input(c.id, None).unwrap());
+        assert!(!db.dismiss_needs_input(c.id, None).unwrap());
+        let after = db.chat(c.id).unwrap().unwrap();
+        assert!(after.pending_inputs.is_empty());
+        assert_eq!(after.attention, Some(Unread));
+        assert_eq!(after.updated_at, before.updated_at);
+        assert_eq!(
+            after.pending_clarification.as_ref().map(|p| p.message_id),
+            Some(active_timer)
+        );
+
+        // Dismissing a message with an active approval countdown clears BOTH needs_input and the countdown.
+        let armed_approval = db
+            .save_turn(
+                c.id,
+                &c.target,
+                Uuid::new_v4(),
+                "approve",
+                Assignment {
+                    task_id: Some(task_b),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        db.finish_reply_with_input(armed_approval, ReplyStatus::Completed, None, true)
+            .unwrap();
+        db.set_pending_clarification(c.id, None).unwrap();
+        db.set_pending_clarification(
+            c.id,
+            Some(&PendingClarification {
+                message_id: armed_approval,
+                approved: true,
+                recommended_answer: "approved".into(),
+                summary: "Install".into(),
+                proceed_at: Utc::now() + chrono::Duration::minutes(15),
+            }),
+        )
+        .unwrap();
+        assert!(db.dismiss_needs_input(c.id, Some(&[armed_approval])).unwrap());
+        let cleared = db.chat(c.id).unwrap().unwrap();
+        assert!(cleared.pending_inputs.is_empty());
+        assert!(cleared.pending_clarification.is_none());
+    }
+
+    #[test]
+    fn retiring_standing_grants_preserves_chats_and_their_timeouts() {
+        let db = AceStore::open_in_memory().unwrap();
+        let chat = thread(&db);
+        let ai = AssumedIntentConfig {
+            enabled: true,
+            timeout_minutes: 84,
+        };
+        db.set_assumed_intent(chat.id, &ai).unwrap();
+        {
+            let conn = db.conn.lock();
+            conn.execute_batch("
+                CREATE TABLE ace_update_permissions(revision TEXT PRIMARY KEY);
+                CREATE TABLE ace_update_requests(revision TEXT REFERENCES ace_update_permissions(revision));
+                INSERT INTO ace_update_permissions VALUES ('old');
+                INSERT INTO ace_update_requests VALUES ('old');
+            ").unwrap();
+            migrate(&conn).unwrap();
+            migrate(&conn).unwrap();
+            for table in ["ace_update_requests", "ace_update_permissions"] {
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+                        [table],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(!exists);
+            }
+        }
+        assert_eq!(db.chat(chat.id).unwrap().unwrap().assumed_intent, Some(ai));
     }
 
     #[test]
@@ -1556,7 +2354,8 @@ mod tests {
             "steps": [{"action":"tool", "at":Utc::now(), "finished":true, "name":"test_tool"}]
         }))
         .unwrap();
-        db.set_task_progress(reply, &progress).unwrap();
+        db.set_task_progress(reply, &progress, Some((0, "tool result".into())))
+            .unwrap();
         db.set_reasoning_summary(reply, "public summary").unwrap();
         db.append_reply(reply, "answer").unwrap();
         let (_, tail) = db.begin_completion_check(reply).unwrap();
@@ -1572,7 +2371,31 @@ mod tests {
             let prompt = db.task_context(chat.id, scope).unwrap();
             assert!(prompt.contains("answer"));
             assert!(!prompt.contains("test_tool") && !prompt.contains("public summary"));
+            assert!(!prompt.contains("tool result"));
         }
+        assert!(
+            !serde_json::to_string(&rows)
+                .unwrap()
+                .contains("tool result")
+        );
+        assert_eq!(
+            db.tool_outputs(chat.id, reply, 0, 0).unwrap(),
+            vec![(0, "tool result".into())]
+        );
+        assert!(
+            db.tool_outputs(Uuid::new_v4(), reply, 0, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(db.tool_outputs(chat.id, reply, 1, 2).unwrap().is_empty());
+        let mut next = progress;
+        next.omitted = 1;
+        db.set_task_progress(reply, &next, Some((1, "next".into())))
+            .unwrap();
+        assert_eq!(
+            db.tool_outputs(chat.id, reply, 0, 1).unwrap(),
+            vec![(1, "next".into())]
+        );
     }
     #[test]
     fn parallel_turns_are_scoped_atomic_and_interrupted_on_restart() {
@@ -1588,7 +2411,7 @@ mod tests {
                 Assignment {
                     task_id: Some(task),
                     adjusts,
-                    dictated: false,
+                    ..Default::default()
                 },
             )
         };
@@ -1704,7 +2527,7 @@ mod tests {
         assert!(!db.redeem("expired", "one", "device").unwrap());
         db.issue_invite("valid", Utc::now().timestamp() + 900)
             .unwrap();
-        assert!(db.redeem("valid", "two", "fold").unwrap());
+        assert!(db.redeem("valid", "two", "tablet").unwrap());
         assert!(!db.redeem("valid", "three", "copy").unwrap());
         assert!(db.device_valid("two"));
         db.revoke(db.devices().unwrap()[0].id).unwrap();
@@ -1738,6 +2561,99 @@ mod tests {
     }
 
     #[test]
+    fn approval_countdown_cannot_replace_a_timer_or_survive_disabling_intent() {
+        let db = AceStore::open_in_memory().unwrap();
+        let chat = thread(&db);
+        let other = thread(&db);
+        let on = AssumedIntentConfig {
+            enabled: true,
+            timeout_minutes: 15,
+        };
+        db.set_assumed_intent(chat.id, &on).unwrap();
+        let now = Utc::now();
+        let question = || {
+            let id = db
+                .start_turn(chat.id, &chat.target, Uuid::new_v4(), "Review")
+                .unwrap();
+            db.append_reply(id, "Send?").unwrap();
+            db.finish_reply_with_input(id, ReplyStatus::Completed, None, true)
+                .unwrap();
+            PendingClarification {
+                message_id: id,
+                approved: true,
+                recommended_answer: "Send".into(),
+                summary: "Send".into(),
+                proceed_at: now + chrono::Duration::minutes(15),
+            }
+        };
+        let first = question();
+        let second = question();
+        assert!(
+            db.set_pending_clarification(other.id, Some(&first))
+                .is_err()
+        );
+        db.set_pending_clarification(chat.id, Some(&first)).unwrap();
+        assert_eq!(
+            db.chat(chat.id)
+                .unwrap()
+                .unwrap()
+                .pending_clarification
+                .as_ref()
+                .map(|p| (p.message_id, p.approved)),
+            Some((first.message_id, true))
+        );
+        assert!(
+            db.set_pending_clarification(chat.id, Some(&second))
+                .is_err()
+        );
+        // Card stays open to direct immediate taps while the timer counts down.
+        assert_eq!(
+            db.card_reply(chat.id, first.message_id, None).unwrap(),
+            Some(("Send?".into(), true))
+        );
+        let rem = db
+            .take_due_reminders(
+                now + chrono::Duration::minutes(11),
+                chrono::Duration::minutes(5),
+            )
+            .unwrap();
+        assert!(rem[0].1.approved);
+        let snoozed = db
+            .snooze_pending_clarification(
+                chat.id,
+                chrono::Duration::minutes(15),
+                now,
+                chrono::Duration::hours(24),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(snoozed.approved);
+        db.set_assumed_intent(chat.id, &AssumedIntentConfig::default())
+            .unwrap();
+        db.set_assumed_intent(chat.id, &on).unwrap();
+        assert!(
+            db.take_due_clarifications(now + chrono::Duration::hours(1))
+                .unwrap()
+                .is_empty()
+        );
+        db.set_pending_clarification(chat.id, Some(&second))
+            .unwrap();
+        let due = db
+            .take_due_clarifications(now + chrono::Duration::hours(1))
+            .unwrap();
+        assert_eq!(due.len(), 1);
+        assert!(due[0].1.approved);
+        assert_eq!(due[0].1.message_id, second.message_id);
+        assert!(
+            db.chat(chat.id)
+                .unwrap()
+                .unwrap()
+                .pending_clarification
+                .is_none()
+        );
+    }
+
+    #[test]
     fn assumed_intent_persists_arms_and_claims_due_once() {
         let db = AceStore::open_in_memory().unwrap();
         let c = thread(&db);
@@ -1754,6 +2670,7 @@ mod tests {
         let now = Utc::now();
         let due_at = now + chrono::Duration::seconds(10);
         let pending = PendingClarification {
+            approved: false,
             message_id: 42,
             recommended_answer: "Proceed with PostgreSQL".into(),
             summary: "Use PostgreSQL".into(),
@@ -1833,6 +2750,7 @@ mod tests {
         let start = Utc::now();
         let proceed_at = start + chrono::Duration::minutes(30);
         let pending = PendingClarification {
+            approved: false,
             message_id: 99,
             recommended_answer: "Proceed with option A".into(),
             summary: "Use Option A".into(),
@@ -1871,6 +2789,7 @@ mod tests {
         )
         .unwrap();
         let short_pending = PendingClarification {
+            approved: false,
             message_id: 100,
             recommended_answer: "Proceed".into(),
             summary: "Proceed".into(),

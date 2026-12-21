@@ -3,12 +3,18 @@
 const $ = (id) => document.getElementById(id);
 const local = !window.AceDirect && ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
 
-export function permissionQueue(api) {
+export function permissionQueue(api, onChange) {
   const dialog = $("permissionDialog"), items = $("permissionItems"), banner = $("permissionBanner");
   const taskButton = $("taskPermissions");
   const error = $("permissionError");
   const route = "chats/permissions";
   let generation = 0;
+  let pending = new Set();
+
+  function updateContexts(ids) {
+    pending = new Set(ids.filter(Boolean));
+    onChange();
+  }
 
   function show() {
     if (!dialog.open && items.childElementCount) dialog.showModal();
@@ -21,6 +27,7 @@ export function permissionQueue(api) {
     items.replaceChildren();
     error.textContent = "";
     banner.hidden = taskButton.hidden = true;
+    if (pending.size) updateContexts([]);
   }
 
   function card(r) {
@@ -69,9 +76,14 @@ export function permissionQueue(api) {
   }
 
   async function refresh() {
-    if (local) return;
     const current = ++generation;
     try {
+      if (local) {
+        // The desktop can show a status without receiving review tickets.
+        const ids = await api("chats/permission-contexts");
+        if (current === generation && Array.isArray(ids)) updateContexts(ids);
+        return;
+      }
       const requests = await api(route);
       if (current !== generation || !Array.isArray(requests)) return;
       if (!requests.length) return clear();
@@ -82,71 +94,10 @@ export function permissionQueue(api) {
       $("permissionCount").textContent = requests.length === 1
         ? "Antigravity needs permission" : requests.length + " permissions pending";
       banner.hidden = taskButton.hidden = false;
+      updateContexts(requests.map((r) => r.chat_id));
     } catch {
       if (current === generation) clear();
     }
   }
-  return { refresh, clear };
-}
-
-// Keep standing consent outside the transcript, agent-generated cards and
-// chat defaults. A failed save is never retried on a new connection.
-export function updateControls(api, chatId, notice) {
-  const sheet = $("composerSheet"), box = $("updatePermissions");
-  const buttons = { android: $("allowAndroidUpdates"), computer: $("allowComputerUpdates") };
-  const supported = typeof window.AceNative?.updateInstallationId === "function";
-  let active, saved, generation = 0;
-
-  function render(settings) {
-    saved = settings;
-    box.hidden = !settings.available && !settings.android && !settings.computer;
-    buttons.android.hidden = !supported && !settings.android;
-    for (const [target, button] of Object.entries(buttons)) {
-      button.setAttribute("aria-checked", String(settings[target]));
-      button.disabled = !settings.available && !settings[target];
-    }
-  }
-
-  async function sync(force = false) {
-    const id = !local && sheet.dataset.open === "true" && chatId();
-    if (!force && active === id) return;
-    active = id;
-    const seq = ++generation;
-    saved = null;
-    box.hidden = true;
-    if (!id) return;
-    try {
-      const settings = await api("chats/" + id + "/update-permissions");
-      if (seq === generation && settings?.revision) render(settings);
-    } catch {
-      // Old hosts and unpaired clients cannot manage these permissions.
-    }
-  }
-
-  for (const [target, button] of Object.entries(buttons)) {
-    button.onclick = async (event) => {
-      if (!event.isTrusted || !saved || !active || active !== chatId() || sheet.inert) return;
-      const allow = !saved[target];
-      const device = target === "android" ? "this Android device" : "the host computer when idle";
-      if (allow && !confirm("Always allow ACE updates on " + device + "?\n\n" +
-        "For future requests from this device in this chat, the agent can install and verify tested ACE builds without asking again. Turn this off here at any time.")) return;
-      const change = { target, allow, revision: saved.revision };
-      const seq = ++generation;
-      for (const b of Object.values(buttons)) b.disabled = true;
-      try {
-        if (allow && target === "android") {
-          change.installation_id = window.AceNative.updateInstallationId();
-          if (!change.installation_id) throw Error("Couldn’t identify this ACE installation. Permission remains off.");
-        }
-        const settings = await api("chats/" + active + "/update-permissions", change, "PUT");
-        if (seq === generation) render(settings);
-      } catch (e) {
-        if (seq !== generation) return;
-        notice(e.message);
-        sync(true);
-      }
-    };
-  }
-  new MutationObserver(() => sync()).observe(sheet, { attributes: true, attributeFilter: ["data-open"] });
-  return sync;
+  return { refresh, clear, pending: (id) => pending.has(id) };
 }

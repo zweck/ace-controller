@@ -1,9 +1,10 @@
-const CACHE = "ace-prism-v61";
+const CACHE = "ace-prism-" + (new URL(location.href).searchParams.get("ui") || "v68");
 const ASSETS = [
   "/",
   "/styles.css",
   "/prism.js",
   "/app.js",
+  "/refresh.js",
   "/hosts.js",
   "/loops.js",
   "/schedules.js",
@@ -11,7 +12,9 @@ const ASSETS = [
   "/icon.png",
   "/icon.svg",
   "/prism.jpg",
+  "/prism-light.svg",
   "/chat.js",
+  "/downloads.js",
   "/permissions.js",
   "/drawer.js",
   "/panel.js",
@@ -39,7 +42,7 @@ self.addEventListener("activate", (e) =>
   e.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith("ace-prism-") && k !== CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   ),
 );

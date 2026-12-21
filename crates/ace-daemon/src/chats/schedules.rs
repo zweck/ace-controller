@@ -63,7 +63,7 @@ fn next_cron(pattern: &str, timezone: &str, now: DateTime<Utc>) -> Result<DateTi
     }
     let zone: Tz = timezone
         .parse()
-        .map_err(|_| bad("Use a time zone such as Europe/London or UTC"))?;
+        .map_err(|_| bad("Use an IANA time zone name or UTC"))?;
     pattern
         .parse::<Cron>()
         .map_err(|_| bad("Invalid cron expression"))?
@@ -376,6 +376,10 @@ fn new_context(w: &ace_protocol::Workspace, id: Uuid, name: &str, target: &ChatT
         loop_config: None,
         assumed_intent: None,
         pending_clarification: None,
+        pending_inputs: Vec::new(),
+        attention: None,
+        unread: false,
+        unread_marker: None,
     }
 }
 
@@ -553,6 +557,7 @@ fn submit(
         job.workspace_id
     };
     let req = Send {
+        answer_to: None,
         workspace_id: Some(workspace_id),
         target: job.target.clone(),
         request_id: job.request_id,

@@ -23,6 +23,7 @@ struct AceWebView: UIViewRepresentable {
 
         let controller = WKUserContentController()
         controller.add(context.coordinator, name: "aceBridge")
+        controller.addScriptMessageHandler(context.coordinator, contentWorld: .page, name: "aceFileSave")
         controller.addUserScript(
             WKUserScript(
                 source: context.coordinator.buildBootstrapScript(),
@@ -56,9 +57,21 @@ struct AceWebView: UIViewRepresentable {
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         coordinator.teardown()
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "aceBridge")
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "aceFileSave", contentWorld: .page)
     }
 
-    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWithReply, WKNavigationDelegate, UIDocumentPickerDelegate {
+        private struct StagedDownload {
+            static let chunkLimit = 384 * 1024
+            static let sizeLimit: Int64 = 2 * 1024 * 1024 * 1024
+            let id: String
+            let dirURL: URL
+            let fileURL: URL
+            let size: Int64
+            let handle: FileHandle
+            var written: Int64 = 0
+        }
+
         private let target: AceTarget
         private let onSwitchHost: (AceTarget?) -> Void
         private weak var webView: WKWebView?
@@ -67,6 +80,8 @@ struct AceWebView: UIViewRepresentable {
         private var pathMonitor: NWPathMonitor?
         private var fgObserver: NSObjectProtocol?
         private var lastNetworkStatus: NWPath.Status?
+        private var activeDownload: StagedDownload?
+        private var pendingExportDir: URL?
 
         init(
             target: AceTarget,
@@ -197,7 +212,33 @@ struct AceWebView: UIViewRepresentable {
                   if (id) post({ action: "clearPendingChat" });
                   return id;
                 },
-                haptic: (kind) => post({ action: "haptic", kind: String(kind || "tap") })
+                haptic: (kind) => post({ action: "haptic", kind: String(kind || "tap") }),
+                beginFileSave: (name, size) =>
+                  window.webkit.messageHandlers.aceFileSave.postMessage({
+                    action: "begin",
+                    name: String(name || ""),
+                    size: Number(size) || 0
+                  }),
+                appendFileChunk: (id, offset, data) =>
+                  window.webkit.messageHandlers.aceFileSave.postMessage({
+                    action: "append",
+                    id: String(id || ""),
+                    offset: Number(offset) || 0,
+                    data: String(data || "")
+                  }),
+                finishFileSave: (id) =>
+                  window.webkit.messageHandlers.aceFileSave.postMessage({
+                    action: "finish",
+                    id: String(id || "")
+                  }),
+                cancelFileSave: (id) => {
+                  try {
+                    window.webkit.messageHandlers.aceFileSave.postMessage({
+                      action: "cancel",
+                      id: String(id || "")
+                    });
+                  } catch (_) {}
+                }
               };
               \(isDirect ? """
               let hosts = JSON.parse(\(Self.jsQuote(hostRows())));
@@ -328,6 +369,156 @@ struct AceWebView: UIViewRepresentable {
             }
         }
 
+        // MARK: - WKScriptMessageHandlerWithReply (Streamed File Saves)
+
+        private func discardActiveDownload() {
+            if let current = activeDownload {
+                try? current.handle.close()
+                try? FileManager.default.removeItem(at: current.dirURL)
+                activeDownload = nil
+            }
+        }
+
+        private func discardPendingExport() {
+            if let dir = pendingExportDir {
+                try? FileManager.default.removeItem(at: dir)
+                pendingExportDir = nil
+            }
+        }
+
+        private func topViewController() -> UIViewController? {
+            guard var top = webView?.window?.rootViewController else { return nil }
+            while let presented = top.presentedViewController {
+                top = presented
+            }
+            return top
+        }
+
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage,
+            replyHandler: @escaping (Any?, String?) -> Void
+        ) {
+            guard message.name == "aceFileSave",
+                  message.frameInfo.isMainFrame,
+                  let body = message.body as? [String: Any],
+                  let action = body["action"] as? String else {
+                replyHandler(nil, nil)
+                return
+            }
+
+            switch action {
+            case "begin":
+                guard pendingExportDir == nil,
+                      let name = body["name"] as? String,
+                      !name.isEmpty, name.count <= 255,
+                      !name.contains("/"), !name.contains("\\"), !name.contains("\0"),
+                      let rawSize = body["size"] as? NSNumber else {
+                    replyHandler(nil, nil)
+                    return
+                }
+                let size = rawSize.int64Value
+                guard size >= 0, size <= StagedDownload.sizeLimit else {
+                    replyHandler(nil, nil)
+                    return
+                }
+                let tempRoot = FileManager.default.temporaryDirectory
+                if let avail = try? tempRoot.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                    .volumeAvailableCapacityForImportantUsage, avail < size {
+                    replyHandler(nil, nil)
+                    return
+                }
+                discardActiveDownload()
+                let id = UUID().uuidString
+                let dirURL = tempRoot.appendingPathComponent("ace-save-\(id)", isDirectory: true)
+                let fileURL = dirURL.appendingPathComponent(name, isDirectory: false)
+                do {
+                    try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+                    guard FileManager.default.createFile(atPath: fileURL.path, contents: nil) else {
+                        try? FileManager.default.removeItem(at: dirURL)
+                        replyHandler(nil, nil)
+                        return
+                    }
+                    let handle = try FileHandle(forWritingTo: fileURL)
+                    activeDownload = StagedDownload(id: id, dirURL: dirURL, fileURL: fileURL, size: size, handle: handle)
+                    replyHandler(id, nil)
+                } catch {
+                    try? FileManager.default.removeItem(at: dirURL)
+                    replyHandler(nil, nil)
+                }
+
+            case "append":
+                guard var current = activeDownload,
+                      let id = body["id"] as? String, current.id == id,
+                      let rawOffset = body["offset"] as? NSNumber, rawOffset.int64Value == current.written,
+                      current.written < current.size,
+                      let encoded = body["data"] as? String,
+                      encoded.count <= (StagedDownload.chunkLimit / 3) * 4,
+                      let bytes = Data(base64Encoded: encoded) else {
+                    discardActiveDownload()
+                    replyHandler(false, nil)
+                    return
+                }
+                let expected = Int(min(Int64(StagedDownload.chunkLimit), current.size - current.written))
+                guard bytes.count == expected else {
+                    discardActiveDownload()
+                    replyHandler(false, nil)
+                    return
+                }
+                do {
+                    try current.handle.write(contentsOf: bytes)
+                    current.written += Int64(bytes.count)
+                    activeDownload = current
+                    replyHandler(true, nil)
+                } catch {
+                    discardActiveDownload()
+                    replyHandler(false, nil)
+                }
+
+            case "cancel":
+                if let id = body["id"] as? String, activeDownload?.id == id {
+                    discardActiveDownload()
+                }
+                replyHandler(true, nil)
+
+            case "finish":
+                guard let current = activeDownload,
+                      let id = body["id"] as? String, current.id == id,
+                      current.written == current.size,
+                      pendingExportDir == nil,
+                      let presenter = topViewController() else {
+                    replyHandler(false, nil)
+                    return
+                }
+                activeDownload = nil
+                do {
+                    try current.handle.close()
+                } catch {
+                    try? FileManager.default.removeItem(at: current.dirURL)
+                    replyHandler(false, nil)
+                    return
+                }
+                pendingExportDir = current.dirURL
+                let picker = UIDocumentPickerViewController(forExporting: [current.fileURL], asCopy: true)
+                picker.delegate = self
+                presenter.present(picker, animated: true)
+                replyHandler(true, nil)
+
+            default:
+                replyHandler(nil, nil)
+            }
+        }
+
+        // MARK: - UIDocumentPickerDelegate
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            discardPendingExport()
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            discardPendingExport()
+        }
+
         // MARK: - WKNavigationDelegate
 
         func webView(
@@ -337,6 +528,16 @@ struct AceWebView: UIViewRepresentable {
         ) {
             guard let url = navigationAction.request.url else {
                 decisionHandler(.cancel)
+                return
+            }
+
+            if navigationAction.navigationType == .linkActivated,
+               navigationAction.sourceFrame.isMainFrame,
+               navigationAction.targetFrame?.isMainFrame != false,
+               ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+               url.host?.isEmpty == false, url.user == nil, url.password == nil {
+                decisionHandler(.cancel)
+                UIApplication.shared.open(url)
                 return
             }
 
@@ -370,6 +571,8 @@ struct AceWebView: UIViewRepresentable {
         }
 
         func teardown() {
+            discardActiveDownload()
+            discardPendingExport()
             directSession?.stop()
             directSession = nil
             voiceBridge?.teardown()

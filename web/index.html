@@ -4,8 +4,8 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f7fa" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#e3e7ee" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#080a0f" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <title>ACE — Agent Control Environment</title>
@@ -18,20 +18,36 @@
   <body>
     <div class="app-shell">
       <header class="top-bar chat-glass">
-        <button
-          class="icon-button"
-          id="historyButton"
-          type="button"
-          aria-label="Workspaces and contexts"
-          aria-controls="history"
-          aria-expanded="false"
-          title="Workspaces and contexts (⌘\)"
-          data-icon="panelLeft"
-        ></button>
-        <div class="brand" id="brand">
-          <img src="/prism.jpg" alt="" />
-          <span class="brand-title">ACE</span>
+        <div class="top-bar-brand">
+          <button
+            class="icon-button"
+            id="historyButton"
+            type="button"
+            aria-label="Workspaces and contexts"
+            aria-controls="history"
+            aria-expanded="false"
+            title="Workspaces and contexts (⌘\)"
+            data-icon="panelLeft"
+          ></button>
+          <div class="brand" id="brand">
+            <picture>
+              <source media="(prefers-color-scheme: light)" srcset="/prism-light.svg" />
+              <img src="/prism.jpg" alt="" />
+            </picture>
+            <span class="brand-title">ACE</span>
+          </div>
         </div>
+        <button
+          id="contextHeader"
+          class="context-crumb"
+          type="button"
+          hidden
+          aria-label="Active workspace and context"
+        >
+          <span id="contextCrumbSpace" class="crumb-space"></span>
+          <span class="crumb-sep" aria-hidden="true">·</span>
+          <strong id="contextCrumbTitle" class="crumb-title"></strong>
+        </button>
         <button id="tasksButton" type="button" hidden aria-haspopup="dialog" aria-controls="taskDialog">
           <span data-icon="agents"></span><span id="taskCount"></span>
           <span data-icon="calendar" hidden></span><span id="pendingScheduleCount" hidden></span>
@@ -74,6 +90,14 @@
             <span id="termActiveDot" class="term-active-dot" hidden></span>
           </button>
           <button
+            class="icon-button"
+            id="newButton"
+            type="button"
+            aria-label="New context"
+            title="New context"
+            data-icon="new"
+          ></button>
+          <button
             class="icon-button panel-trigger"
             id="panelButton"
             type="button"
@@ -85,14 +109,6 @@
             <span data-icon="settings"></span>
             <span id="activityBadge" class="activity-badge" hidden></span>
           </button>
-          <button
-            class="icon-button"
-            id="newButton"
-            type="button"
-            aria-label="New context"
-            title="New context"
-            data-icon="new"
-          ></button>
         </div>
       </header>
 
@@ -103,9 +119,35 @@
       <main class="views">
         <section class="view prism-view active" id="view-prism">
           <button id="scrim" type="button" aria-label="Close contexts" inert></button>
-          <aside id="history" class="frosted-glass" aria-label="Contexts" inert>
+          <aside id="history" class="frosted-glass" aria-label="Contexts" data-section="chats" inert>
+            <div class="sidebar-top">
+              <div class="sidebar-brand" aria-hidden="true">
+                <picture>
+                  <source media="(prefers-color-scheme: light)" srcset="/prism-light.svg" />
+                  <img src="/prism.jpg" alt="" />
+                </picture>
+                <span class="brand-title">ACE</span>
+              </div>
+              <button
+                type="button"
+                class="icon-button sidebar-close-btn"
+                id="sidebarCloseBtn"
+                aria-label="Close sidebar"
+                title="Close sidebar"
+                data-icon="close"
+              ></button>
+            </div>
+            <nav class="sidebar-switcher" id="sidebarSwitcher" aria-label="Workspace sections">
+              <button type="button" class="sidebar-tab" data-sidebar-tab="chats" aria-pressed="true">
+                <span data-icon="prism"></span><span>Chats</span>
+              </button>
+              <button type="button" class="sidebar-tab" data-sidebar-tab="schedules" aria-pressed="false">
+                <span data-icon="calendar"></span><span>Schedules</span>
+                <em class="sidebar-tab-badge" id="sidebarScheduleBadge" hidden></em>
+              </button>
+            </nav>
             <div class="sidebar-scroll">
-              <section id="schedules" aria-label="Scheduled tasks" hidden>
+              <section id="schedules" aria-label="Scheduled tasks" data-state="loading">
                 <div class="sidebar-head">
                   <button type="button" id="scheduleToggle" aria-expanded="true" aria-controls="scheduleList">
                     <span data-icon="calendar"></span>Scheduled <span id="scheduleCount"></span><span data-icon="down"></span>
@@ -115,35 +157,40 @@
                 </div>
                 <div id="scheduleList"></div>
               </section>
-              <div class="sidebar-head">
-                Workspaces<button
-                  class="icon-button"
-                  id="addSpace"
-                  type="button"
-                  data-icon="plus"
-                  aria-label="Add workspace"
-                  title="Add workspace"
-                ></button>
+              <div id="sidebarChatsPane">
+                <div class="sidebar-head">
+                  Workspaces<button
+                    class="icon-button"
+                    id="addSpace"
+                    type="button"
+                    data-icon="plus"
+                    aria-label="Add workspace"
+                    title="Add workspace"
+                  ></button>
+                </div>
+                <div id="spaces"></div>
+                <details id="hiddenWorkspaces" hidden>
+                  <summary>Hidden workspaces <span id="hiddenSpaceCount"></span></summary>
+                  <div id="hiddenSpaces"></div>
+                </details>
+                <details id="archive" hidden>
+                  <summary>Archived</summary>
+                  <div id="archivedSpaces"></div>
+                </details>
               </div>
-              <div id="spaces"></div>
-              <details id="archive" hidden>
-                <summary>Archived</summary>
-                <div id="archivedSpaces"></div>
-              </details>
               <template id="contextGroupTemplate">
                 <div class="context-group" role="group" hidden>
-                  <div class="sidebar-head section-line">
-                    <span>Contexts</span>
-                    <div class="section-actions">
-                      <button type="button" class="icon-button side-term-new" aria-label="New terminal in workspace"
-                        title="New terminal in workspace"></button>
-                      <button type="button" class="icon-button side-new" aria-label="New context"
-                        title="New context"></button>
-                    </div>
-                  </div>
                   <div class="workspace-term-list" hidden></div>
                   <div class="history-list"></div>
                   <button type="button" class="more more-chats" hidden>Load more</button>
+                  <div class="section-line">
+                    <div class="section-actions">
+                      <button type="button" class="side-action side-new" aria-label="New context"
+                        title="New context"></button>
+                      <button type="button" class="icon-button side-term-new" aria-label="New terminal in workspace"
+                        title="New terminal in workspace"></button>
+                    </div>
+                  </div>
                 </div>
               </template>
             </div>
@@ -401,63 +448,30 @@
                     </span>
                     <i></i>
                   </button>
-                  <button
-                    type="button"
-                    class="turn-switch sheet-switch"
-                    id="chatAssumedIntent"
-                    role="switch"
-                    aria-checked="false"
-                    title="Use repeated choices in this chat. The timer cannot grant permissions."
-                  >
-                    <span class="switch-copy">
-                      <strong>Assumed intent</strong>
-                      <small>Use past choices in this chat</small>
-                    </span>
-                    <i></i>
-                  </button>
-                  <div id="chatAssumedOptions" class="sheet-assumed-options" hidden>
+                  <div id="chatAssumedOptions" class="sheet-assumed-options">
                     <div class="assumed-slider-head">
-                      <span>Auto-proceed after</span>
-                      <strong id="chatAssumedValue" class="assumed-val-pill">30 min</strong>
+                      <strong>Assumed intent</strong>
+                      <strong id="chatAssumedValue" class="assumed-val-pill">Off</strong>
                     </div>
                     <input
                       id="chatAssumedSlider"
                       class="assumed-slider"
                       type="range"
-                      min="1"
+                      min="0"
                       max="120"
                       step="1"
-                      value="30"
+                      value="0"
                       aria-label="Assumed intent timeout in minutes"
                     />
                     <div class="assumed-presets" id="chatAssumedPresets">
+                      <button type="button" class="assumed-preset is-selected" data-mins="0">Off</button>
                       <button type="button" class="assumed-preset" data-mins="5">5m</button>
                       <button type="button" class="assumed-preset" data-mins="15">15m</button>
-                      <button type="button" class="assumed-preset is-selected" data-mins="30">30m</button>
+                      <button type="button" class="assumed-preset" data-mins="30">30m</button>
                       <button type="button" class="assumed-preset" data-mins="60">1h</button>
                       <button type="button" class="assumed-preset" data-mins="120">2h</button>
                     </div>
-                    <div id="updatePermissions" hidden>
-                      <div class="assumed-slider-head">Always allow ACE updates</div>
-                      <button type="button" class="turn-switch sheet-switch" role="switch"
-                        id="allowAndroidUpdates" aria-checked="false" hidden>
-                        <span class="switch-copy">
-                          <strong>This Android device</strong>
-                          <small>Install and verify the signed app</small>
-                        </span>
-                        <i></i>
-                      </button>
-                      <button type="button" class="turn-switch sheet-switch" role="switch"
-                        id="allowComputerUpdates" aria-checked="false">
-                        <span class="switch-copy">
-                          <strong>Host computer</strong>
-                          <small>Activate when idle and verify</small>
-                        </span>
-                        <i></i>
-                      </button>
-                      <p class="card-sub">Only for tested ACE builds you request from this device in this chat.
-                        Turning off Assumed Intent clears saved permissions.</p>
-                    </div>
+                    <small class="card-sub">ACE automatically follows recommended options (including approval cards) after the timeout unless you choose now, reply, snooze or cancel.</small>
                   </div>
                   <div class="sheet-divider"></div>
                   <div class="sheet-loop-block" id="chatLoopSection">
@@ -551,6 +565,34 @@
               </div>
 
               <div
+                id="needsInputBanner"
+                class="needs-input-banner"
+                hidden
+                role="status"
+                aria-live="polite"
+              >
+                <span class="needs-input-dot" aria-hidden="true"></span>
+                <button
+                  type="button"
+                  class="needs-input-jump"
+                  id="needsInputJumpBtn"
+                  title="Jump to the message needing input"
+                >
+                  <span class="needs-input-title-row">
+                    <strong id="needsInputHeading">Needs input</strong>
+                    <span id="needsInputMeta" class="needs-input-stale" hidden>May be superseded</span>
+                  </span>
+                  <span id="needsInputSummary">Waiting for your reply</span>
+                </button>
+                <div class="needs-input-actions" id="needsInputActions">
+                  <button type="button" class="assumed-act needs-input-show" id="needsInputShowBtn">Show</button>
+                  <button type="button" class="assumed-act" id="needsInputNextBtn" hidden>Next</button>
+                  <button type="button" class="assumed-act" id="needsInputDismissBtn">Dismiss</button>
+                  <button type="button" class="assumed-act" id="needsInputDismissAllBtn" hidden>Dismiss all</button>
+                </div>
+              </div>
+
+              <div
                 id="assumedIntentBanner"
                 class="assumed-intent-banner"
                 hidden
@@ -558,10 +600,15 @@
                 aria-live="polite"
               >
                 <span class="assumed-dot" aria-hidden="true"></span>
-                <div class="assumed-copy">
+                <button
+                  type="button"
+                  class="assumed-copy assumed-jump"
+                  id="assumedJumpBtn"
+                  title="Jump to the message this countdown applies to"
+                >
                   <strong>Assumed intent · <span id="assumedCountdown">30m 00s</span></strong>
                   <span id="assumedSummary">Auto-proceeding with recommended option</span>
-                </div>
+                </button>
                 <div class="assumed-actions">
                   <button type="button" class="assumed-act primary" id="assumedProceedBtn">Go now</button>
                   <button
@@ -727,19 +774,20 @@
                     <button
                       class="icon-button"
                       type="button"
-                      id="voiceModeBtn"
-                      aria-label="Voice mode"
-                      aria-pressed="false"
-                      title="Hands-free voice mode: auto-send, speak replies, and keep listening"
-                      data-icon="waveform"
-                    ></button>
-                    <button
-                      class="icon-button"
-                      type="button"
                       id="voiceToggleBtn"
                       aria-label="Dictate message"
                       data-icon="mic"
                     ></button>
+                    <button
+                      class="icon-button voice-prism-btn"
+                      type="button"
+                      id="voiceModeBtn"
+                      aria-label="Voice mode"
+                      aria-pressed="false"
+                      title="Hands-free voice mode: auto-send, speak replies, and keep listening"
+                    >
+                      <span class="voice-orb" aria-hidden="true"></span>
+                    </button>
                     <button
                       class="icon-button"
                       type="button"
@@ -875,6 +923,7 @@
                     <div class="setup-line">
                       <strong id="setupState" role="status">Checking access…</strong>
                       <code id="internetEndpoint"></code>
+                      <button type="button" class="btn" id="pairedSummary" aria-controls="deviceList" hidden></button>
                       <button type="button" class="btn danger" id="disableInternet" hidden>Turn off</button>
                     </div>
                     <p id="internetIssue" role="alert" hidden></p>
@@ -951,7 +1000,7 @@
                     <section data-panel="test" hidden>
                       <h3 id="testTitle">Test from mobile data</h3>
                       <p id="testResult" class="card-sub" role="status"></p>
-                      <ol>
+                      <ol id="mobileTestSteps">
                         <li>Leave ACE running on your computer.</li>
                         <li>
                           On the phone, turn off Wi-Fi and disconnect any VPN or Meshnet. Check that mobile
@@ -1012,7 +1061,7 @@
 
                 <div class="glass-card">
                   <div class="card-head">
-                    <h3 class="card-title">Paired devices</h3>
+                    <h3 class="card-title" id="pairedTitle" tabindex="-1">Paired devices</h3>
                     <div class="inline-actions">
                       <button type="button" class="btn primary" id="invite" hidden>
                         Create pairing link
@@ -1020,6 +1069,7 @@
                     </div>
                   </div>
                   <div id="deviceList"></div>
+                  <p class="form-error" id="deviceIssue" role="alert"></p>
                   <div class="qr-wrap" id="qrPanel" hidden>
                     <div id="qrMount"></div>
                     <span>Single use · expires in 15 minutes</span>
@@ -1088,43 +1138,31 @@
                   </summary>
                   <div class="disc-body">
                     <p class="card-sub" style="margin-bottom: 10px">
-                      ACE uses repeated requests and answers in each chat to suggest next steps. Your latest
-                      instructions take priority. A timer cannot grant permission. In ACE project chats,
-                      you can allow future ACE updates per device in Model settings. For timers over 5 minutes, ACE sends a
-                      reminder with 5 minutes left. Change this per chat in Model settings.
+                      Agents use your requests and choices in each chat to suggest the next step.
+                      If you don’t reply before the timeout, ACE follows the recommended option
+                      (including approval cards) within your permissions. Tap an option to run it
+                      immediately, or snooze or cancel the countdown.
                     </p>
-                    <button
-                      type="button"
-                      class="turn-switch sheet-switch"
-                      id="defaultAssumedToggle"
-                      role="switch"
-                      aria-checked="false"
-                    >
-                      <span class="switch-copy">
-                        <strong>Enable for new contexts</strong>
-                        <small>Continue authorized work after timeout</small>
-                      </span>
-                      <i></i>
-                    </button>
                     <div id="defaultAssumedOptions" class="sheet-assumed-options" style="margin-top: 8px">
                       <div class="assumed-slider-head">
-                        <span>Default timeout</span>
-                        <strong id="defaultAssumedValue" class="assumed-val-pill">30 min</strong>
+                        <span>Timeout for new chats</span>
+                        <strong id="defaultAssumedValue" class="assumed-val-pill">Off</strong>
                       </div>
                       <input
                         id="defaultAssumedSlider"
                         class="assumed-slider"
                         type="range"
-                        min="1"
+                        min="0"
                         max="120"
                         step="1"
-                        value="30"
+                        value="0"
                         aria-label="Default assumed intent timeout in minutes"
                       />
                       <div class="assumed-presets" id="defaultAssumedPresets">
+                        <button type="button" class="assumed-preset is-selected" data-mins="0">Off</button>
                         <button type="button" class="assumed-preset" data-mins="5">5m</button>
                         <button type="button" class="assumed-preset" data-mins="15">15m</button>
-                        <button type="button" class="assumed-preset is-selected" data-mins="30">30m</button>
+                        <button type="button" class="assumed-preset" data-mins="30">30m</button>
                         <button type="button" class="assumed-preset" data-mins="60">1h</button>
                         <button type="button" class="assumed-preset" data-mins="120">2h</button>
                       </div>
@@ -1504,10 +1542,10 @@
         </div>
       </form>
     </dialog>
-    <dialog id="editSpaceDialog">
+    <dialog id="editSpaceDialog" aria-labelledby="editSpaceTitle">
       <form id="editSpace">
         <div class="card-head">
-          <h2>Workspace settings</h2>
+          <h2 id="editSpaceTitle">Workspace settings</h2>
           <button
             class="icon-button"
             type="button"
@@ -1517,18 +1555,24 @@
           ></button>
         </div>
         <p class="card-sub" id="spacePath"></p>
-        <div class="field">
-          <label for="renameSpace">Name</label><input id="renameSpace" maxlength="64" required />
+        <div id="spaceProperties">
+          <div class="field">
+            <label for="renameSpace">Name</label><input id="renameSpace" maxlength="64" required />
+          </div>
+          <label class="toggle-line"
+            ><span>Pin to top</span><input class="ace-switch" id="pinSpace" type="checkbox"
+          /></label>
+          <p class="card-sub">Archiving hides contexts on all devices and keeps all working files.</p>
+          <div class="btn-row">
+            <button class="btn primary">Save</button>
+            <button type="button" class="btn" id="archiveSpace">Archive</button>
+          </div>
         </div>
-        <label class="toggle-line"
-          ><span>Pin to top</span><input class="ace-switch" id="pinSpace" type="checkbox"
-        /></label>
-        <p class="card-sub">Archiving hides contexts and keeps all working files.</p>
+        <div id="spaceVisibility">
+          <button type="button" class="btn" id="hideSpace" aria-describedby="hideSpaceHint">Hide from sidebar</button>
+          <p class="card-sub" id="hideSpaceHint">Only on this device. Show it again under Hidden workspaces.</p>
+        </div>
         <p class="form-error" role="alert" id="editIssue"></p>
-        <div class="btn-row">
-          <button class="btn primary">Save</button
-          ><button type="button" class="btn" id="archiveSpace">Archive</button>
-        </div>
       </form>
     </dialog>
     <dialog id="contextDialog" aria-labelledby="contextTitle">
@@ -1537,6 +1581,8 @@
           <h2 id="contextTitle">Context details</h2>
           <button type="button" class="icon-button" data-close data-icon="close" aria-label="Close"></button>
         </div>
+        <button type="button" class="btn" id="contextRead" hidden></button>
+        <button type="button" class="btn" id="contextDismissInput" hidden></button>
         <div class="field">
           <label for="contextName">Context name</label>
           <input id="contextName" autocomplete="off" placeholder="New context" required />
@@ -1741,7 +1787,10 @@
     </dialog>
     <dialog id="pairDialog">
       <form id="pasteInvite">
-        <img width="112" height="112" src="/prism.jpg" class="prism-thumb" alt="" />
+        <picture>
+          <source media="(prefers-color-scheme: light)" srcset="/prism-light.svg" />
+          <img width="112" height="112" src="/prism.jpg" class="prism-thumb" alt="" />
+        </picture>
         <h2>Pair this device</h2>
         <p>On your computer, open Settings → Hosts, select the current host and create a pairing link.</p>
         <div class="field">

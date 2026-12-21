@@ -6,6 +6,8 @@ import { closeComposerSheet, closePanel, isComposerSheetOpen, isPanelOpen } from
 const view = document.getElementById("view-prism");
 const sidebar = document.getElementById("history");
 const toggle = document.getElementById("historyButton");
+const sidebarCloseBtn = document.getElementById("sidebarCloseBtn");
+const sidebarSwitcher = document.getElementById("sidebarSwitcher");
 const scrim = document.getElementById("scrim");
 const content = view.querySelector(".conversation");
 const mobile = matchMedia("(max-width: 639px)");
@@ -79,6 +81,30 @@ function settle(open, { duration } = {}) {
 export function closeDrawer() {
   if (mobile.matches) settle(false);
 }
+
+export function setSidebarSection(section) {
+  if (section !== "chats" && section !== "schedules") return;
+  sidebar.dataset.section = section;
+  sidebarSwitcher?.querySelectorAll("[data-sidebar-tab]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(btn.dataset.sidebarTab === section));
+  });
+  sidebar.dispatchEvent(new CustomEvent("ace-sidebar-section", { detail: section }));
+}
+
+sidebarSwitcher?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-sidebar-tab]");
+  if (!btn) return;
+  const tab = btn.dataset.sidebarTab;
+  if (tab === "chats" || tab === "schedules") {
+    setSidebarSection(tab);
+    window.AceNative?.haptic?.("tap");
+  }
+});
+
+sidebarCloseBtn?.addEventListener("click", () => {
+  if (mobile.matches) settle(false);
+  else toggle.click();
+});
 
 toggle.onclick = () => {
   if (mobile.matches) {

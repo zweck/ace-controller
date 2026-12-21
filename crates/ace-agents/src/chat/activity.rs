@@ -1,5 +1,6 @@
-//! Reduce provider records to public tool identifiers, timings and outcomes.
-//! Never persist provider IDs, arguments, tool results or reasoning content.
+//! Public task timeline. Result text is stored separately from snapshots.
+//! Never persist provider IDs, raw arguments or private reasoning.
+pub(super) mod output;
 use ace_protocol::{AgentProviderKind as Kind, TaskAction, TaskActivity, TaskProgress, TaskStep};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -7,6 +8,7 @@ use std::collections::VecDeque;
 pub struct Event {
     id: Option<String>,
     pub step: TaskStep,
+    pub(super) output: Option<String>,
 }
 
 impl Event {
@@ -24,7 +26,9 @@ impl Event {
         });
         Self {
             id,
+            output: None,
             step: TaskStep {
+                has_output: false,
                 text_offset: 0,
                 summary_range: None,
                 activity: TaskActivity {
@@ -43,7 +47,7 @@ impl Event {
 
 // Each reply (including a check or steer) gets a fresh history. Snapshotting
 // keeps reconnects and out-of-order events idempotent, even after eviction.
-const MAX_STEPS: usize = 96;
+pub(super) const MAX_STEPS: usize = 96;
 #[derive(Default)]
 pub struct History {
     steps: VecDeque<Event>,
@@ -64,7 +68,7 @@ impl History {
 
     #[cfg(test)]
     fn record(&mut self, event: Event) -> TaskProgress {
-        self.record_at(event, 0, 0)
+        self.record_at(event, 0, 0).0
     }
 
     pub fn record_at(
@@ -72,8 +76,10 @@ impl History {
         mut event: Event,
         offset: usize,
         summary_end: usize,
-    ) -> TaskProgress {
+    ) -> (TaskProgress, Option<(usize, String)>) {
         event.step.text_offset = offset;
+        let mut output = event.output.take();
+        event.step.has_output = output.is_some();
         if event.step.activity.action == TaskAction::Thinking
             && event.step.activity.finished
             && summary_end > self.summary_end
@@ -82,7 +88,7 @@ impl History {
             self.summary_end = summary_end;
         }
         let step = &event.step;
-        let existing = self.steps.iter_mut().find(|old| {
+        let existing = self.steps.iter_mut().enumerate().find(|(_, old)| {
             if event.id.is_some() {
                 old.id == event.id
             } else {
@@ -94,7 +100,8 @@ impl History {
                     && old.step.name == step.name
             }
         });
-        if let Some(old) = existing {
+        // Absolute indexes stay stable as older steps leave the window.
+        let index = if let Some((index, old)) = existing {
             if !old.step.activity.finished && step.activity.finished {
                 let start = old.step.activity.at;
                 old.step.duration_ms = step.duration_ms.or_else(|| {
@@ -107,15 +114,23 @@ impl History {
                 old.step.summary_range = step.summary_range;
                 old.step.failed = step.failed;
                 old.step.exit_code = step.exit_code;
+                old.step.has_output = step.has_output;
+            } else {
+                output = None;
             }
+            index
         } else {
             if self.steps.len() == MAX_STEPS {
                 self.steps.pop_front();
                 self.omitted += 1;
             }
             self.steps.push_back(event);
-        }
-        self.snapshot()
+            self.steps.len() - 1
+        };
+        (
+            self.snapshot(),
+            output.map(|text| (self.omitted + index, text)),
+        )
     }
 
     fn snapshot(&mut self) -> TaskProgress {
@@ -127,6 +142,18 @@ impl History {
             steps: self.steps.iter().map(|e| e.step.clone()).collect(),
         }
     }
+}
+
+// Only the provider's explicit summary field is public. Never infer one
+// from reasoning text, content blocks or encrypted data.
+pub(super) fn public_summary(item: &Value) -> impl Iterator<Item = &str> {
+    item["summary"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 pub(super) fn codex(method: &str, item: &Value) -> Option<Event> {
@@ -159,6 +186,7 @@ pub(super) fn codex(method: &str, item: &Value) -> Option<Event> {
     };
     let mut event = Event::new(action, finished, &item["id"], name);
     if finished {
+        event.output = output::codex(item);
         event.step.duration_ms = item["durationMs"].as_u64();
         event.step.exit_code = item["exitCode"]
             .as_i64()
@@ -195,6 +223,11 @@ pub(super) fn cli(
                 record["tool_name"].as_str(),
             );
             event.step.failed = record["status"] == "error";
+            if kind == "tool_result" {
+                event.output = output::text(&record["output"])
+                    .or_else(|| output::text(&record["result"]))
+                    .or_else(|| output::text(&record["error"]["message"]));
+            }
             emit(event)?;
         }
         (Kind::OpenCode, "tool_use") => {
@@ -207,6 +240,10 @@ pub(super) fn cli(
                 part["tool"].as_str(),
             );
             event.step.failed = status == Some("error");
+            if event.step.activity.finished {
+                event.output = output::text(&part["state"]["output"])
+                    .or_else(|| output::text(&part["state"]["error"]));
+            }
             emit(event)?;
         }
         (Kind::ClaudeCode, "assistant" | "user") if record["parent_tool_use_id"].is_null() => {
@@ -223,6 +260,7 @@ pub(super) fn cli(
                             let mut event =
                                 Event::new(TaskAction::Tool, true, &block["tool_use_id"], None);
                             event.step.failed = block["is_error"] == true;
+                            event.output = output::text(&block["content"]);
                             emit(event)?;
                         }
                         _ => {}
@@ -288,11 +326,37 @@ mod tests {
         history.record_at(event(1, false), first, 0);
         history.response(first + 1);
         history.record_at(event(1, true), first + 2, 11);
-        let progress = history.record_at(event(2, true), first + 4, 18);
+        let (progress, _) = history.record_at(event(2, true), first + 4, 18);
         assert_eq!(progress.steps[0].text_offset, first);
         assert_eq!(progress.responses, vec![first + 1]);
         assert_eq!(progress.steps[0].summary_range, Some([0, 11]));
         assert_eq!(progress.steps[1].summary_range, Some([11, 18]));
+    }
+
+    #[test]
+    fn out_of_order_results_keep_absolute_indexes_without_repeating() {
+        let mut history = History::default();
+        let call = |id, done| {
+            codex(
+                if done {
+                    "item/completed"
+                } else {
+                    "item/started"
+                },
+                &json!({"id":id, "type":"commandExecution","aggregatedOutput":"result"}),
+            )
+            .unwrap()
+        };
+        for i in 0..MAX_STEPS + 2 {
+            assert!(history.record_at(call(i, false), 0, 0).1.is_none());
+        }
+        for id in [7, 3, 2] {
+            let (p, result) = history.record_at(call(id, true), 0, 0);
+            assert_eq!(result, Some((id, "result".into())));
+            assert!(p.steps[id - p.omitted].has_output);
+            assert!(!json!(p).to_string().contains("result"));
+            assert!(history.record_at(call(id, true), 0, 0).1.is_none());
+        }
     }
 
     #[test]
@@ -315,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn structured_providers_only_publish_tool_metadata() {
+    fn structured_providers_separate_tool_results_from_metadata() {
         for (provider, events) in [
             (
                 Kind::ClaudeCode,
@@ -341,14 +405,17 @@ mod tests {
         ] {
             let mut history = History::default();
             let mut result = TaskProgress::default();
+            let mut output = None;
             for e in events {
                 cli(&provider, &e, |event| {
-                    result = history.record(event);
+                    (result, output) = history.record_at(event, 0, 0);
                     Ok(())
                 })
                 .unwrap();
             }
             assert_eq!(result.steps.len(), 1);
+            assert!(result.steps[0].has_output);
+            assert_eq!(output, Some((0, "private".to_owned())));
             assert_eq!(result.steps[0].name.as_deref(), Some("Read"));
             assert!(result.steps[0].activity.finished);
             assert!(!json!(result).to_string().contains("private"));

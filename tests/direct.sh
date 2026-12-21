@@ -67,7 +67,8 @@ while True:
         sock.sendto(struct.pack('!BBHIHHI', 0, 130, 0, epoch, port, 48443, min(duration, 4)), addr)
 PY
 router=$!
-javac --release 11 -d "$tmp" android/src/sh/ace/controller/DirectTransport.java tests/DirectClient.java
+javac --release 11 -d "$tmp" android/src/sh/ace/controller/{DirectTransport,FileDownload}.java tests/{DirectClient,FileDownloadTest}.java
+java -Xmx24m -cp "$tmp" sh.ace.controller.FileDownloadTest "$tmp"
 unzip -q android/ace-controller.apk 'assets/*' 'res/drawable*/prism.jpg' -d "$tmp"
 cp "$tmp"/res/drawable*/prism.jpg "$tmp/assets/ui/"
 node tests/direct.cjs "$computer" "$phone" "$tmp"

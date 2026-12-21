@@ -60,6 +60,7 @@ module.exports = async (page, { pickProvider, pickModel, openControls, closeCont
 
   await page.setViewportSize({ width: 384, height: 822 });
   await page.click("#historyButton");
+  await page.click('#sidebarSwitcher [data-sidebar-tab="schedules"]');
   await page.waitForSelector("#addSchedule");
   await page.click("#scheduleToggle");
   assert.ok(await page.isHidden("#scheduleList"));
@@ -109,8 +110,10 @@ module.exports = async (page, { pickProvider, pickModel, openControls, closeCont
   await page.waitForSelector("article.assistant:has-text('Scheduled Neon answer')");
   assert.equal(await page.evaluate(() => localStorage.getItem("ace.active")), archived.chat_id);
   await page.click("#historyButton");
+  await page.click('#sidebarSwitcher [data-sidebar-tab="chats"]');
   await page.waitForSelector(`#spaces [data-chat-id="${archived.chat_id}"]`, { state: "detached" });
   ace("schedule", "delete", fresh.id);
+  await page.click('#sidebarSwitcher [data-sidebar-tab="schedules"]');
   await standalone.waitFor({state:"detached"});
   const workspace = await page.evaluate(() => localStorage.getItem("ace.workspace"));
   const chat = ace("context", "create", "--workspace", workspace, "--title", "Morning review",
@@ -123,8 +126,10 @@ module.exports = async (page, { pickProvider, pickModel, openControls, closeCont
   const sibling = page.locator(`#scheduleList [data-schedule-id="${second.id}"]`);
   await sibling.filter({hasText:"Second job"}).waitFor();
   assert.equal(await page.textContent("#scheduleCount"), "2");
+  assert.equal(await page.textContent("#sidebarScheduleBadge"), "2");
   assert.equal(await row.locator("span").textContent(), "Morning job");
   assert.match(await row.textContent(), /Morning review/);
+  await page.click('#sidebarSwitcher [data-sidebar-tab="chats"]');
   assert.match(await context.textContent(), /Morning review/);
   assert.equal(await context.locator(".schedule-badge").textContent(), "2");
   assert.equal(await context.locator(".subagent-badge").count(), 0);
@@ -134,6 +139,7 @@ module.exports = async (page, { pickProvider, pickModel, openControls, closeCont
   assert.equal(await page.locator("#contextJobs button").count(), 2);
   await page.fill("#contextName", "Daily review");
   await page.click("#renameContext");
+  await page.click('#sidebarSwitcher [data-sidebar-tab="schedules"]');
   await row.filter({hasText:"Daily review"}).waitFor();
   await sibling.filter({hasText:"Daily review"}).waitFor();
   assert.deepEqual(ace("schedule", "show", job.id), job);
@@ -155,6 +161,7 @@ module.exports = async (page, { pickProvider, pickModel, openControls, closeCont
   await page.click("#taskDialog [data-close]");
   await page.click("#historyButton");
   assert.equal(await page.locator("#scheduleList .selected").count(), 0);
+  await page.click('#sidebarSwitcher [data-sidebar-tab="chats"]');
   await details();
   const edit = () => page.locator('#contextJobs [aria-label="Manage schedule Morning job"]').click();
   await edit();
@@ -174,13 +181,16 @@ module.exports = async (page, { pickProvider, pickModel, openControls, closeCont
   await page.selectOption("#scheduleUnit", "1");
   await page.click("#scheduleSave");
   await page.click("#contextDialog [data-close]");
+  await page.click('#sidebarSwitcher [data-sidebar-tab="schedules"]');
   await row.filter({hasText:"Running"}).waitFor({timeout:12500});
   assert.match(await sibling.textContent(), /Paused/);
   assert.equal(await page.locator("#scheduleList .running").count(), 1);
+  await page.click('#sidebarSwitcher [data-sidebar-tab="chats"]');
   const badge = context.locator(".subagent-badge");
   await badge.waitFor();
   assert.equal(await badge.innerText(), "1 subagent");
   assert.equal(await context.locator(".schedule-badge").innerText(), "1");
+  await page.click('#sidebarSwitcher [data-sidebar-tab="schedules"]');
   await row.locator(".history-row").click();
   await page.waitForSelector("#taskCount:visible");
   await page.click("#tasksButton");
@@ -199,11 +209,13 @@ module.exports = async (page, { pickProvider, pickModel, openControls, closeCont
   await page.locator(".progress-step").filter({hasText:"run_command"}).waitFor();
   assert.equal(await page.locator(".progress-step").count(), 1);
   assert.match(await page.innerText(".progress-step"), /Finished/);
+  await page.locator(".progress-result", {hasText:"Scheduled build succeeded."}).waitFor();
   assert.doesNotMatch(await page.innerText(".progress-body"), /private|Thinking/);
   await page.locator(".delegation-link").click();
   assert.equal(await page.inputValue("#chatModel"), "gemini-4-neon");
   assert.equal(await page.inputValue("#chatEffort"), "xhigh");
   await page.click("#historyButton");
+  await page.click('#sidebarSwitcher [data-sidebar-tab="schedules"]');
   await page.click("#addSchedule");
   await page.selectOption("#scheduleDestination", "heartbeat");
   await page.fill("#scheduleName", "Watch build");
@@ -218,14 +230,18 @@ module.exports = async (page, { pickProvider, pickModel, openControls, closeCont
   await page.click("#scheduleDelete");
   await page.waitForSelector("#heartbeats", {state:"hidden"});
   await page.click("#historyButton");
+  await page.click('#sidebarSwitcher [data-sidebar-tab="schedules"]');
   ace("schedule", "delete", second.id);
   await sibling.waitFor({state:"detached"});
-  assert.equal(await context.locator(".schedule-badge").count(), 0);
   assert.equal(await page.textContent("#scheduleCount"), "1");
+  await page.click('#sidebarSwitcher [data-sidebar-tab="chats"]');
+  assert.equal(await context.locator(".schedule-badge").count(), 0);
+  await page.click('#sidebarSwitcher [data-sidebar-tab="schedules"]');
   await row.locator(".icon-button").click();
   page.once("dialog", (dialog) => dialog.accept());
   await page.click("#scheduleDelete");
   await row.waitFor({ state: "detached" });
+  await page.click('#sidebarSwitcher [data-sidebar-tab="chats"]');
   assert.match(await context.textContent(), /Daily review/);
   assert.equal(await page.locator("article.assistant:has-text('Scheduled Neon answer')").count(), 1);
   await page.keyboard.press("Escape");

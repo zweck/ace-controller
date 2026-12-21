@@ -73,7 +73,9 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
     const gate = prompt.endsWith("Fresh run\nScheduled check") ? "/fresh-next" : "/schedule-next";
     while(!fs.existsSync(__dirname+gate) && Date.now()<until)
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30);
-    update("tool_call_update", {toolCallId:"t", status:"completed", rawOutput:"private-result"});
+    update("tool_call_update", {toolCallId:"t",
+      content:[{type:"content",content:{type:"text",text:"Scheduled build succeeded."}}]});
+    update("tool_call_update", {toolCallId:"t",status:"completed",rawOutput:"private-result"});
     text("Scheduled ");
     return done("Neon answer");
   }
@@ -101,10 +103,19 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
       return done("Native Auto verified");
     }
     assert.equal(mode.currentValue, "default");
+    if (kind === "hold") {
+      if (prompt.includes("ACE completion check:")) {
+        return done("Checked " + model.currentValue + " " + effort.currentValue);
+      }
+      fs.writeFileSync(__dirname + "/asked-hold", String(process.pid));
+      const until = Date.now() + 15000;
+      while (!fs.existsSync(__dirname + "/release-hold") && Date.now() < until)
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+    }
     if (kind === "drift") update("current_mode_update", {currentModeId:"plan"});
     const toolCall = {toolCallId:"t", name:"run_command", kind:"execute",
       rawInput:{CommandLine:"echo fixture", BypassSandbox:kind === "escape"}};
-    if (kind === "read") Object.assign(toolCall,{kind:"read",name:"read_file",rawInput:{Path:"/example/Omarchy/SKILL.md"}});
+    if (kind === "read") Object.assign(toolCall,{kind:"read",name:"read_file",rawInput:{Path:"/example/SampleTool/SKILL.md"}});
     if (kind === "symlink" || kind === "mismatch") {
       const link = __dirname + "/tool-link";
       const real = fs.realpathSync(link);
@@ -135,7 +146,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
     text("Checking access.");
   }
   const tool = bypass ? {name:"run_command", kind:"execute", rawInput:{CommandLine:"private-command",BypassSandbox:true}}
-    : {name:"read_file", kind:"read", rawInput:{Path:"/example/Omarchy/<SKILL>.md", Other:"private-argument"}};
+    : {name:"read_file", kind:"read", rawInput:{Path:"/example/SampleTool/<SKILL>.md", Other:"private-argument"}};
   update("tool_call", {toolCallId:"t",status:"pending",...tool});
   expected = bypass || prompt.includes("GOAL: Deny loop") || prompt.includes("Current user message:\nDeny this read") ? "no" : "once-" + process.pid;
   emit({method:"session/request_permission",id:"approval",params:{sessionId,toolCall:{toolCallId:"t",title:"private-title"},options}});

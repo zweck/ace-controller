@@ -38,3 +38,6 @@ sha2.workspace = true
 hex.workspace = true
 url = "2"
 tokio-util = { version = "0.7", features = ["codec"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }

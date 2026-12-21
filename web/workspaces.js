@@ -6,7 +6,9 @@ let movingId, moveChat;
 const spaceListeners = new Set();
 let selected = Number(localStorage.getItem("ace.workspace")) || 0;
 const collapseKey = (id) => "ace.workspaceCollapsed." + id;
+const hiddenPrefix = "ace.workspaceHidden.";
 let lastActiveSig = "";
+let lastHiddenSig = "";
 let lastArchivedSig = "";
 
 export function onSpaceChange(cb) {
@@ -98,7 +100,7 @@ function button(label, cls = "") {
   return b;
 }
 
-function row(w) {
+function row(w, hidden = false) {
   const scratch = w.id === data.scratch_id;
   const line = document.createElement("div");
   line.className = "space-row";
@@ -109,8 +111,18 @@ function row(w) {
   label.textContent = (w.pinned && !scratch ? "★ " : "") + w.name;
   name.title = w.path;
   const count = document.createElement("small");
-  count.textContent = w.chats;
+  count.textContent = hidden ? "Show" : w.chats;
   name.append(label, count);
+  line.append(name);
+  if (hidden) {
+    name.setAttribute("aria-label", "Show " + w.name + " in sidebar");
+    name.onclick = () => {
+      localStorage.removeItem(hiddenPrefix + w.id);
+      render();
+      $("spaces").querySelector(`[data-space-id="${w.id}"] .space-link`)?.focus();
+    };
+    return line;
+  }
   const latestSpace = () => data?.items?.find((item) => item.id === w.id) || w;
   if (w.archived) {
     name.onclick = () => editSpace(latestSpace());
@@ -125,11 +137,18 @@ function row(w) {
       notifySpaces();
     };
   }
-  line.append(name);
+  if (scratch) {
+    const create = button("", "icon-button");
+    create.innerHTML = icon("plus");
+    create.setAttribute("aria-label", "New Scratch context");
+    create.onclick = () => chooseWorkspace(w.id);
+    line.append(create);
+  }
   const action = button("", "icon-button");
-  action.innerHTML = icon(scratch ? "plus" : "more");
-  action.setAttribute("aria-label", scratch ? "New Scratch context" : "Manage " + w.name);
-  action.onclick = () => (scratch ? chooseWorkspace(w.id) : editSpace(latestSpace()));
+  action.innerHTML = icon("more");
+  action.setAttribute("aria-label", "Manage " + w.name);
+  action.setAttribute("aria-haspopup", "dialog");
+  action.onclick = () => editSpace(latestSpace());
   line.append(action);
   return line;
 }
@@ -140,21 +159,27 @@ function contextGroup(w) {
   group.id = id;
   group.setAttribute("aria-label", w.name);
   const create = group.querySelector(".side-new");
-  create.innerHTML = icon("new");
+  create.innerHTML = icon("plus") + "<span>New context</span>";
   create.onclick = () => chooseWorkspace(w.id);
   group.querySelector(".side-term-new").innerHTML = icon("terminal");
   return group;
 }
 
+function rowSignature(items) {
+  return items.map((w) => `${w.id}:${w.name}:${w.chats}:${w.pinned}:${w.root === w.path}:${w.id === data.scratch_id}`).join("|");
+}
+
 function render() {
   const spacesEl = $("spaces");
-  const spaces = data.items
-    .filter(visibleSpace)
-    .sort((a, b) => Number(b.id === data.scratch_id) - Number(a.id === data.scratch_id));
-  const activeSig = spaces
-    .map((w) => `${w.id}:${w.name}:${w.chats}:${w.pinned ? 1 : 0}:${w.root === w.path ? 1 : 0}:${w.id === data.scratch_id ? 1 : 0}`)
-    .join("|");
-  if (activeSig !== lastActiveSig || !spacesEl.querySelector(":scope > .space-row")) {
+  // Hiding affects only the sidebar. Keep the current chat, terminal and workspace pickers intact.
+  const spaces = [], hidden = [];
+  for (const w of activeWorkspaces()) {
+    if (localStorage.getItem(hiddenPrefix + w.id) === "true") hidden.push(w);
+    else spaces.push(w);
+  }
+  spaces.sort((a, b) => Number(b.id === data.scratch_id) - Number(a.id === data.scratch_id));
+  const activeSig = rowSignature(spaces);
+  if (activeSig !== lastActiveSig) {
     lastActiveSig = activeSig;
     spacesEl.replaceChildren(...spaces.flatMap((w) => [row(w), contextGroup(w)]));
   }
@@ -166,14 +191,20 @@ function render() {
     el.classList.toggle("selected", id === selected);
     link.setAttribute("aria-expanded", String(!group.hidden));
   }
+  const hiddenSig = rowSignature(hidden);
+  if (hiddenSig !== lastHiddenSig) {
+    lastHiddenSig = hiddenSig;
+    $("hiddenWorkspaces").hidden = !hidden.length;
+    if (!hidden.length) $("hiddenWorkspaces").open = false;
+    $("hiddenSpaceCount").textContent = `(${hidden.length})`;
+    $("hiddenSpaces").replaceChildren(...hidden.map((w) => row(w, true)));
+  }
   const archived = data.items.filter((w) => w.archived);
   $("archive").hidden = !archived.length;
-  const archivedSig = archived
-    .map((w) => `${w.id}:${w.name}:${w.chats}:${w.pinned ? 1 : 0}:${w.root === w.path ? 1 : 0}`)
-    .join("|");
+  const archivedSig = rowSignature(archived);
   if (archivedSig !== lastArchivedSig) {
     lastArchivedSig = archivedSig;
-    $("archivedSpaces").replaceChildren(...archived.map(row));
+    $("archivedSpaces").replaceChildren(...archived.map((w) => row(w)));
   }
   notifySpaces();
 }
@@ -184,6 +215,10 @@ export function chooseWorkspace(id) {
 
 function editSpace(w) {
   editing = w;
+  const scratch = w.id === data.scratch_id;
+  $("editSpaceTitle").textContent = scratch ? "Scratch settings" : "Workspace settings";
+  $("spaceProperties").hidden = scratch;
+  $("spaceVisibility").hidden = w.archived;
   $("spacePath").textContent = [w.branch, w.path].filter(Boolean).join(" · ");
   $("renameSpace").value = w.name;
   $("pinSpace").checked = w.pinned;
@@ -205,9 +240,24 @@ async function update(patch) {
 }
 $("editSpace").onsubmit = (e) => {
   e.preventDefault();
+  if (editing.id === data.scratch_id) return;
   update({ name: $("renameSpace").value.trim(), pinned: $("pinSpace").checked });
 };
 $("archiveSpace").onclick = () => update({ archived: !editing.archived });
+$("hideSpace").onclick = () => {
+  try {
+    localStorage.setItem(hiddenPrefix + editing.id, "true");
+  } catch {
+    $("editIssue").textContent = "Couldn’t hide this workspace. Check device storage and try again.";
+    return;
+  }
+  $("editSpaceDialog").close();
+  render();
+  $("hiddenWorkspaces").querySelector("summary").focus();
+};
+window.addEventListener("storage", (event) => {
+  if (data && event.key?.startsWith(hiddenPrefix)) render();
+});
 
 // --- Fast Workspace Folder Search & Browser ---
 const scratchPath = () => data?.items.find((w) => w.id === data.scratch_id)?.path;

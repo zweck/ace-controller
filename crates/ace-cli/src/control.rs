@@ -678,10 +678,21 @@ impl Host<'_> {
                 response["request_id"] = json!(request_id);
                 if wait {
                     let start = std::time::Instant::now();
+                    let limit = Duration::from_secs(timeout);
                     loop {
+                        let remaining = limit.saturating_sub(start.elapsed());
+                        let wait = remaining.min(Duration::from_secs(20));
                         let messages = self
-                            .get(&format!("{path}/messages?request_id={request_id}"))
+                            .get(&format!(
+                                "{path}/messages?request_id={request_id}&wait_ms={}",
+                                wait.as_millis()
+                            ))
                             .await?;
+                        // A bounded wait expired. Renew without downloading
+                        // partial responses or repeating the submission.
+                        if messages.is_null() && !wait.is_zero() {
+                            continue;
+                        }
                         let turn: Vec<_> = messages
                             .as_array()
                             .context("Missing messages")?
@@ -706,12 +717,19 @@ impl Host<'_> {
                             response["messages"] = json!(turn);
                             break;
                         }
-                        if start.elapsed().as_secs() >= timeout {
+                        if start.elapsed() >= limit {
                             bail!(
                                 "Stopped waiting for {request_id}. Read the context for progress."
                             );
                         }
-                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        // Older daemons ignore wait_ms and return a running
+                        // snapshot immediately. Avoid a busy loop on upgrade.
+                        tokio::time::sleep(
+                            limit
+                                .saturating_sub(start.elapsed())
+                                .min(Duration::from_millis(600)),
+                        )
+                        .await;
                     }
                 }
                 Ok(response)

@@ -66,16 +66,24 @@ module.exports = async function testDrawer(page) {
     window.prismTaps = 0;
     document.querySelector("#prismStage").addEventListener("click", () => window.prismTaps++);
   });
-  // Phone / Fold cover screen (384px): overlay slide-out drawer with touch swipe + right Settings swipe.
+  // At 384px, swipe from either side to open the drawer or settings.
   {
     const width = 384;
     await page.setViewportSize({ width, height: 822 });
     await check(false);
     await checkPanel(false);
-    assert.equal(await page.innerText(".space-row.selected + .context-group .section-line span"), "Contexts");
-    assert.equal(await page.locator("#history [data-open-panel], #history .sidebar-footer").count(), 0);
+    assert.equal(await page.innerText(".space-row.selected + .context-group .side-new"), "New context");
+    assert.deepEqual(
+      await page.locator("#sidebarSwitcher [data-sidebar-tab]").evaluateAll((items) => items.map((el) => el.dataset.sidebarTab)),
+      ["chats", "schedules"],
+    );
+    assert.equal(await page.locator("#sidebarLoopsBadge").count(), 0);
+    assert.equal(await page.locator("#history [data-open-panel]").count(), 0);
+    assert.equal(await page.locator("#history .sidebar-footer").count(), 0);
     assert(await page.isDisabled("#connection"));
     await page.waitForFunction(() => !document.querySelector("#panelRoot.settling, #view-prism.settling"));
+    assert.equal(await page.locator("#history").evaluate((el) => getComputedStyle(el).boxShadow), "none");
+    assert.equal(await page.locator("#controlPanel").evaluate((el) => getComputedStyle(el).boxShadow), "none");
     // Model settings open in place, and a drag on the handle still dismisses the sheet.
     await page.tap("#composerOptionsBtn");
     const sheet = page.locator("#composerSheet");
@@ -100,10 +108,13 @@ module.exports = async function testDrawer(page) {
     await check(false);
     await swipe(80, y, 230);
     await check(true);
+    assert.notEqual(await page.locator("#history").evaluate((el) => getComputedStyle(el).boxShadow), "none");
     const all = await page.locator(".space-link").first().boundingBox();
     await swipe(254, Math.round(all.y + all.height / 2), -210);
     await check(false);
     await checkPanel(false);
+    await page.waitForFunction(() => !document.querySelector("#view-prism.settling"));
+    assert.equal(await page.locator("#history").evaluate((el) => getComputedStyle(el).boxShadow), "none");
     // Symmetrical swipe-left from right side opens Settings & Ops panel; swipe-right closes it.
     await swipe(width - 42, y, -24);
     await checkPanel(false);
@@ -118,8 +129,11 @@ module.exports = async function testDrawer(page) {
     await checkPanel(false);
     await swipe(width - 42, y, -230);
     await checkPanel(true);
+    assert.notEqual(await page.locator("#controlPanel").evaluate((el) => getComputedStyle(el).boxShadow), "none");
     await swipe(width - 220, y, 210);
     await checkPanel(false);
+    await page.waitForFunction(() => !document.querySelector("#panelRoot.settling"));
+    assert.equal(await page.locator("#controlPanel").evaluate((el) => getComputedStyle(el).boxShadow), "none");
     assert((await page.locator(".space-row.selected").count()) === 1);
     assert.equal(await page.evaluate(() => window.prismTaps), 0);
     assert.equal(await page.inputValue("#draft"), "");
@@ -140,19 +154,19 @@ module.exports = async function testDrawer(page) {
   await page.evaluate(() => document.querySelector("#draft").blur());
   await swipe(50, 260, 210);
   await check(true);
-  // Unfolded Fold: the mobile rail and its gap must both give way to the chat.
+  // On wide screens the collapsed rail and its gap must give way to the chat.
   await page.setViewportSize({ width: 802, height: 890 });
   await checkRail(true);
   await page.click("#historyButton");
   await checkRail(false);
   await page.click("#historyButton");
   await checkRail(true);
-  // Swipe-left from right side still opens Settings & Ops on tablet / unfolded Fold.
-  const foldStage = await page.locator("#prismStage").boundingBox();
-  const foldY = Math.round(foldStage.y + foldStage.height / 2);
-  await swipe(802 - 42, foldY, -230);
+  // A swipe from the right still opens Settings & Ops on wide screens.
+  const wideStage = await page.locator("#prismStage").boundingBox();
+  const wideY = Math.round(wideStage.y + wideStage.height / 2);
+  await swipe(802 - 42, wideY, -230);
   await checkPanel(true);
-  await swipe(802 - 220, foldY, 210);
+  await swipe(802 - 220, wideY, 210);
   await checkPanel(false);
   await page.setViewportSize({ width: 1200, height: 820 });
   await checkRail(true);
@@ -160,10 +174,27 @@ module.exports = async function testDrawer(page) {
   assert((await page.locator("#history").boundingBox()).x >= 0);
   assert.equal(await page.inputValue("#draft"), "preserved during a swipe");
   // Desktop left rail collapses smoothly and exposes #newButton, then expands back.
+  assert.ok(await page.isHidden("#newButton"));
   await page.click("#historyButton");
   await checkRail(false);
+  assert.ok(await page.isVisible("#newButton"));
   await page.click("#historyButton");
   await checkRail(true);
+  assert.ok(await page.isHidden("#newButton"));
+  // Switching to the Schedules tab keeps #newButton accessible and shows #schedules expanded.
+  await page.click('#sidebarSwitcher [data-sidebar-tab="schedules"]');
+  assert.ok(await page.isVisible("#newButton"));
+  assert.ok(await page.isVisible("#schedules"));
+  assert.ok(await page.isVisible("#scheduleList"));
+  await page.click("#scheduleToggle");
+  assert.ok(await page.isHidden("#scheduleList"));
+  await page.click('#sidebarSwitcher [data-sidebar-tab="chats"]');
+  assert.ok(await page.isHidden("#newButton"));
+  await page.click('#sidebarSwitcher [data-sidebar-tab="schedules"]');
+  assert.ok(await page.isVisible("#scheduleList"));
+  assert.ok(await page.isVisible("#newButton"));
+  await page.click('#sidebarSwitcher [data-sidebar-tab="chats"]');
+  assert.ok(await page.isHidden("#newButton"));
   await page.click("#composerOptionsBtn");
   await page.locator("#composerSheet").waitFor();
   assert.equal(await page.locator("#composerSheet").evaluate((el) => getComputedStyle(el).transform), "none");

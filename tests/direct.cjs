@@ -3,7 +3,7 @@
 const { chromium } = require("playwright");
 const { execFileSync, spawn, spawnSync } = require("node:child_process");
 const { once } = require("node:events");
-const { writeFileSync, existsSync, readFileSync, readlinkSync, mkdirSync } = require("node:fs");
+const { writeFileSync, existsSync, readFileSync, readlinkSync } = require("node:fs");
 const { randomBytes } = require("node:crypto");
 const { createInterface } = require("node:readline");
 const { setTimeout: pause } = require("node:timers/promises");
@@ -89,7 +89,9 @@ case "$*" in
   *"ACE completion check:"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"Checked the work"}}'; exit 0;;
 esac
 sleep 0.6
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"Across two networks ✓"}}'
+echo '{"type":"item.completed","item":{"type":"reasoning","id":"r","summary":["Checking the connection."],"text":"private"}}'
+echo '{"type":"item.completed","item":{"type":"command_execution","id":"c","command":"private","aggregated_output":"Connection OK","exit_code":0}}'
+printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Across two networks ✓\\n\\n[Large archive](large.zip)"}}'
 `,
     { mode: 0o755 },
   );
@@ -216,8 +218,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Across two
       open: (id) => { window.chosenHost = id; },
       rename: (id, name) => { hosts.find((host) => host.id === id).name = name; return true; },
     };
-    window.AceNative = { switchHost() { window.chosenHost = "setup"; }, haptic() {},
-      updateInstallationId: () => "6982490d-1661-4fe6-a0b4-e68ec55e1f0c" };
+    window.AceNative = { switchHost() { window.chosenHost = "setup"; }, haptic() {} };
   });
   await page.goto("https://client.ace.invalid/");
   try {
@@ -272,32 +273,85 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Across two
     await page.locator("article.check.is-green .check-preview", { hasText: "Checked the work" }).waitFor();
     await page.waitForFunction(()=>document.querySelector("#tasksButton").hidden);
     await badge.waitFor({state: "detached"});
+    const progress = page.locator("#messages .delegation");
+    await progress.locator(".delegation-link").click();
+    await progress.locator(".progress-thinking summary").click();
+    await progress.locator(".progress-summary", {hasText:"Checking the connection."}).waitFor();
+    await progress.locator(".progress-tools summary").click();
+    await progress.locator(".progress-result", {hasText:"Connection OK"}).waitFor();
+    assert.doesNotMatch(await progress.innerText(), /private/);
+    await progress.locator(".delegation-link").click();
+    console.log("PASS Direct public summary and on-demand tool result");
     const chatId = await page.evaluate(() => localStorage.getItem("ace.active"));
     const workspace = controls("chats/" + chatId).workspace_path;
     assert(workspace === dir || workspace.startsWith(dir + "/"));
-    for (const file of ["crates/ace-daemon/Cargo.toml", "android/src/sh/ace/controller/AceActivity.java"]) {
-      mkdirSync(workspace + "/" + file.slice(0,file.lastIndexOf("/")), {recursive:true});
-      writeFileSync(workspace + "/" + file, "");
-    }
+    // Exercise the signed WebView code and real Direct TLS socket. Stand in
+    // only for the Android picker bridge and verify every chunk in order.
+    const size = 26 * 1024 * 1024 + 1;
+    const archive = Buffer.alloc(size);
+    for (let i = 0; i < size; i++) archive[i] = i % 251;
+    writeFileSync(workspace + "/large.zip", archive);
+    await page.evaluate(size => {
+      let offset = 0;
+      Object.assign(window.AceNative, {
+        beginFileSave: (name, length) => name === "large.zip" && length === size ? "token" : null,
+        appendFileChunk(id, at, data) {
+          if (id !== "token" || at !== offset || data.length > 512 * 1024) return false;
+          const bytes = atob(data);
+          for (let i = 0; i < bytes.length; i++) if (bytes.charCodeAt(i) !== offset++ % 251) return false;
+          return true;
+        },
+        finishFileSave: id => window.saved = id === "token" && offset === size,
+        cancelFileSave: () => window.saved = false,
+      });
+    }, size);
+    await page.getByRole("button", { name: "Large archive" }).first().click();
+    await page.getByRole("button", { name: "Save file", exact: true }).click();
+    await page.waitForFunction(() => window.saved !== undefined, null, {timeout: 45000});
+    assert.equal(await page.evaluate(() => window.saved), true);
+    await page.getByRole("button", { name: "Close file" }).click();
+    console.log("PASS signed APK and Java Direct TLS download verified all 26 MiB + 1 byte");
     await page.click("#composerOptionsBtn");
-    await page.click("#chatAssumedIntent");
-    await page.waitForSelector('#allowAndroidUpdates[aria-checked="false"]');
-    page.once("dialog", d => d.accept());
-    await page.click("#allowAndroidUpdates");
-    await page.waitForSelector('#allowAndroidUpdates[aria-checked="true"]');
-    assert.equal(await page.getAttribute("#allowComputerUpdates","aria-checked"),"false");
-    await page.click("#allowAndroidUpdates");
-    await page.waitForSelector('#allowAndroidUpdates[aria-checked="false"]');
-    await page.click("#chatAssumedIntent");
+    await page.click('#chatAssumedPresets [data-mins="15"]');
+    await page.waitForFunction(() => document.querySelector("#chatAssumedSlider").value === "15");
+    assert.equal(await page.locator('#chatAssumedOptions [role="switch"]').count(), 0);
+    await page.click('#chatAssumedPresets [data-mins="0"]');
+    await page.waitForFunction(() => document.querySelector("#chatAssumedValue").textContent === "Off");
     await page.click("#closeComposerSheet");
-    console.log("PASS signed Android Direct assets, separate ACE update opt-in and revocation");
+    console.log("PASS signed Android Direct assets and Assumed Intent timeout");
     await page.fill("#draft", "draft to keep");
     await page.click("#historyButton");
+    await page.click("#spaces .space-row.selected [aria-haspopup=dialog]");
+    await page.click("#hideSpace");
+    assert.equal(await page.locator("#spaces .history-row.selected").count(), 0);
+    assert.equal(await page.evaluate(() => localStorage.getItem("ace.active")), chatId);
+    assert.equal(await page.inputValue("#draft"), "draft to keep");
+    await page.click("#hiddenWorkspaces summary");
+    await page.click("#hiddenSpaces .space-link");
+    await page.waitForSelector("#spaces .history-row.selected");
+    console.log("PASS signed Android Direct workspace hide, show and draft preservation");
+    const contextMenu = page.locator("#spaces .history-row.selected + .icon-button");
+    await contextMenu.click();
+    // A reply may still be off screen. Clear it before testing the reminder.
+    if (await page.getByRole("button", { name: "Mark as read", exact: true }).isVisible()) {
+      await page.click("#contextRead");
+      await contextMenu.click();
+    }
+    await page.getByRole("button", { name: "Mark as unread", exact: true }).click();
+    await page.waitForSelector('#spaces .history-row.selected[data-status="unread"]');
+    assert(controls("chats/" + chatId).unread_marker);
+    await contextMenu.click();
+    await page.getByRole("button", { name: "Mark as read", exact: true }).click();
+    await page.waitForSelector("#spaces .history-row.selected:not([data-status])");
+    assert.equal(controls("chats/" + chatId).unread, false);
+    assert.equal(await page.inputValue("#draft"), "draft to keep");
+    console.log("PASS Direct context read actions sync with the host and keep a draft");
     await page.click("#spaces .history-row.selected + .icon-button");
     assert.equal(await page.textContent("#contextId"), chatId);
     await page.fill("#contextName", "Network test");
     await page.click("#renameContext");
     await page.waitForSelector("#spaces .history-row.selected:has-text('Network test')");
+    await page.click('#sidebarSwitcher [data-sidebar-tab="schedules"]');
     await page.click("#addSchedule");
     await page.selectOption("#scheduleDestination", "subagent");
     await page.fill("#scheduleName", "Direct test");
@@ -310,7 +364,9 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Across two
     assert.equal(job.name, "Direct test");
     assert.equal(job.target.mode, "read-only");
     assert.equal(job.chat_id, await page.evaluate(() => localStorage.getItem("ace.active")));
+    await page.click('#sidebarSwitcher [data-sidebar-tab="chats"]');
     assert.equal(await page.textContent("#spaces .history-row.selected .schedule-badge"), "1");
+    await page.click('#sidebarSwitcher [data-sidebar-tab="schedules"]');
     assert.equal(await page.textContent(".schedule-row span"), "Direct test");
     await page.click(".schedule-row .icon-button");
     assert.equal(await page.inputValue("#scheduleName"), "Direct test");

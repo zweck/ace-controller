@@ -17,22 +17,6 @@ pub(super) struct Choices {
     topics: HashMap<String, Selection>,
 }
 
-const PHONE: &str = "phone updates";
-const COMPUTER: &str = "computer updates";
-const HOLD: &str = "Leave staged";
-const IDLE: &str = "Install when idle";
-const INSTALL: &str = "Install";
-
-fn devices(text: &str) -> (bool, bool) {
-    let mut phone = false;
-    let mut computer = false;
-    for word in text.split(|c: char| !c.is_alphanumeric()) {
-        phone |= matches!(word, "phone" | "fold");
-        computer |= matches!(word, "computer" | "desktop" | "laptop");
-    }
-    (phone, computer)
-}
-
 fn label(text: &str) -> bool {
     !text.trim().is_empty()
         && text.len() <= 80
@@ -114,7 +98,8 @@ impl Choices {
                             Some(prompt) => prompt.trim() == request,
                             None => decision && request == format!("Go with {name}."),
                         };
-                        if matches {
+                        // A user can type the option instead of pressing its button.
+                        if matches || name.trim().eq_ignore_ascii_case(request) {
                             if !title.trim().is_empty() {
                                 self.record(id, &format!("Card / {title}"), name);
                             }
@@ -127,98 +112,11 @@ impl Choices {
         }
     }
 
-    // Preserve recurring device and timing choices even when users type the
-    // request instead of tapping a card. Don't infer a device from a question.
-    fn update_request(&mut self, id: i64, request: &str) {
-        if request.contains(['?', '\n', '`']) {
-            return;
-        }
-        let lower = request.to_lowercase();
-        let text = lower
-            .trim_start_matches("please ")
-            .trim_end_matches(" build first if needed.");
-        let (phone, computer) = devices(text);
-        // Keep a hold or timing constraint attached to its own device.
-        if phone && computer {
-            for separator in [" and ", " but ", ", ", ". "] {
-                if let Some((left, right)) = text.split_once(separator)
-                    && matches!(
-                        (devices(left), devices(right)),
-                        ((true, false), (false, true)) | ((false, true), (true, false))
-                    )
-                    && [
-                        "leave ",
-                        "install ",
-                        "activate ",
-                        "don't ",
-                        "don’t ",
-                        "do not ",
-                    ]
-                    .iter()
-                    .any(|prefix| right.starts_with(prefix))
-                {
-                    self.update_request(id, left);
-                    self.update_request(id, right);
-                    return;
-                }
-            }
-        }
-        let hold = text.starts_with("leave ")
-            && (text.contains("staged") || text.contains("unchanged"))
-            || [
-                "don't install",
-                "don’t install",
-                "do not install",
-                "never install",
-            ]
-            .iter()
-            .any(|s| text.starts_with(s));
-        if hold && !phone && !computer {
-            self.topics.remove(PHONE);
-            self.topics.remove(COMPUTER);
-            return;
-        }
-        let words = text.split(|c: char| !c.is_alphanumeric());
-        let has = |word: &str| words.clone().any(|w| w == word);
-        if !hold
-            && (!text.starts_with("install ") && !text.starts_with("activate ")
-                || [
-                    "not",
-                    "don",
-                    "never",
-                    "except",
-                    "without",
-                    "if",
-                    "unless",
-                    "or",
-                    "leave",
-                    "staged",
-                    "unchanged",
-                ]
-                .iter()
-                .any(|w| has(w)))
-        {
-            return;
-        }
-        if phone {
-            self.record(id, PHONE, if hold { HOLD } else { INSTALL });
-        }
-        if computer {
-            self.record(
-                id,
-                COMPUTER,
-                if hold {
-                    HOLD
-                } else if text.contains("when idle") {
-                    IDLE
-                } else {
-                    INSTALL
-                },
-            );
-        }
-        if !hold && (phone || computer) && has("verify") {
-            self.record(id, "After device updates", "Verify the installation");
-        }
+    pub(super) fn card_choice(&self, title: &str) -> Option<(&str, usize)> {
+        let selection = self
+            .topics
+            .get(&format!("card / {}", title.to_lowercase()))?;
+        (selection.times >= 2).then_some((&selection.choice, selection.times))
     }
 
     pub(super) fn summary(&self) -> String {
@@ -241,47 +139,6 @@ impl Choices {
             json!(hints)
         )
     }
-
-    // A terse provider may omit the offer entirely. Only decorate the existing
-    // approval question, and only for a single device in the current request.
-    pub(super) fn install_offer(&self, request: &str) -> String {
-        let lower = request.to_lowercase();
-        // Keep less specific or third-party targets in the original user's words.
-        let target = lower
-            .trim_end_matches(['?', '.', ' '])
-            .rsplit_once(" on ")
-            .map(|(_, target)| target);
-        let (topic, device, target) = match target {
-            Some("my fold") => (PHONE, "your Fold", "my Fold"),
-            Some("my phone") => (PHONE, "your phone", "my phone"),
-            Some("my computer") => (COMPUTER, "your computer", "my computer"),
-            Some("my laptop") => (COMPUTER, "your laptop", "my laptop"),
-            Some("my desktop") => (COMPUTER, "your desktop", "my desktop"),
-            _ => ("", "that device", "the device I asked about"),
-        };
-        let selection = self.topics.get(topic).filter(|s| s.times >= 2);
-        let timing = if selection.is_some_and(|s| s.choice == IDLE) {
-            " when idle"
-        } else {
-            ""
-        };
-        let mut card = json!({
-            "kind":"decision","requires_approval":true,
-            "title":format!("Install the update on {device}{timing}?"),
-            "options":[
-                {"name":format!("Install the update{timing}"),"prompt":format!("Install the update we just discussed on {target}{timing} and verify it. Build first if needed.")},
-                {"name":"Leave it as is","prompt":format!("Leave the current installation on {target} unchanged.")}
-            ]
-        });
-        if let Some(s) = selection {
-            card["options"][usize::from(s.choice == HOLD)]["recommended"] = json!(true);
-            card["summary"] = json!(format!(
-                "Based on your last {} choices for {}. Waiting for your reply.",
-                s.times, topic
-            ));
-        }
-        format!("\n\n```ace-ui\n{card}\n```")
-    }
 }
 
 pub(super) fn patterns(turns: &[IntentTurn]) -> Choices {
@@ -293,13 +150,13 @@ pub(super) fn patterns(turns: &[IntentTurn]) -> Choices {
         if request.is_empty()
             || request.starts_with("[ACE scheduled run]")
             || request.starts_with("Assumed intent (auto-proceeded")
+            || request.starts_with("Approved once via Assumed Intent")
         {
             continue;
         }
         if let Some(reply) = prior {
             choices.selection(turn.user_id, reply, request);
         }
-        choices.update_request(turn.user_id, request);
     }
     choices
 }
@@ -307,8 +164,6 @@ pub(super) fn patterns(turns: &[IntentTurn]) -> Choices {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chats::extract_pending_clarification;
-    use chrono::Utc;
 
     fn turn(id: i64, request: &str, reply: &str) -> IntentTurn {
         IntentTurn {
@@ -385,84 +240,38 @@ mod tests {
     }
 
     #[test]
-    fn typed_requests_inform_only_matching_approval_offers() {
+    fn typed_selections_are_generic_and_corrections_supersede_them() {
+        let card = r#"```ace-ui
+{"kind":"decision","title":"Page layout","options":[{"name":"Landscape","recommended":true},{"name":"Portrait","prompt":"Use a tall page"}]}
+```"#;
         let mut turns = vec![
-            turn(
-                5,
-                "Install the latest ACE loop fix on my computer when idle, verify it.",
-                "",
-            ),
-            turn(
-                3,
-                "Install the ACE update on my Fold and activate it on my computer when idle. Verify both.",
-                "",
-            ),
-            turn(1, "Install ace update on my phone", ""),
+            turn(7, "portrait", card),
+            turn(5, "Again", card),
+            turn(3, "Use a tall page", ""),
+            turn(1, "Make a booklet", card),
         ];
         let choices = patterns(&turns);
-        let summary = choices.summary();
-        assert!(
-            summary.contains("Install when idle") && summary.contains("Verify the installation")
-        );
-        for (question, idle) in [
-            ("Installed on my Fold?", false),
-            ("Installed on my computer?", true),
-        ] {
-            let offer = choices.install_offer(question);
-            let card = &extract_ace_ui_blocks(&offer)[0];
-            assert_eq!(card["options"][0]["recommended"], true);
-            assert_eq!(card["requires_approval"], true);
-            assert_eq!(offer.contains("when idle"), idle);
-            assert!(extract_pending_clarification(&offer, 8, 1, Utc::now()).is_none());
-        }
-        assert!(
-            !choices
-                .install_offer("Installed on my tablet?")
-                .contains("recommended")
-        );
-        let other = choices.install_offer("Installed on my colleague's phone?");
-        assert!(!other.contains("recommended") && !other.contains("my phone"));
-        turns.insert(0, turn(7, "Leave the phone update staged", ""));
-        assert!(
-            !patterns(&turns)
-                .install_offer("Installed on my Fold?")
-                .contains("recommended")
-        );
-        turns.insert(0, turn(9, "Don't install on my phone", ""));
-        let offer = patterns(&turns).install_offer("Installed on my Fold?");
-        assert_eq!(
-            extract_ace_ui_blocks(&offer)[0]["options"][1]["recommended"],
-            true
-        );
-        assert!(extract_pending_clarification(&offer, 10, 1, Utc::now()).is_none());
+        assert_eq!(choices.card_choice("Page layout"), Some(("Portrait", 2)));
+        assert!(!choices.summary().contains("Landscape"));
+        turns.insert(0, turn(9, "Landscape", ""));
+        assert!(patterns(&turns).summary().is_empty());
     }
 
     #[test]
-    fn different_actions_on_two_devices_stay_separate() {
-        let request = "Install it on my phone but leave the computer update staged.";
-        let choices = patterns(&[turn(3, request, ""), turn(1, request, "")]);
-        for (device, recommended) in [("Fold", 0), ("computer", 1)] {
-            let offer = choices.install_offer(&format!("Installed on my {device}?"));
-            let card = &extract_ace_ui_blocks(&offer)[0];
-            assert_eq!(card["options"][recommended]["recommended"], true);
-            assert_eq!(card["requires_approval"], true);
-        }
-    }
-
-    #[test]
-    fn synthetic_ambiguous_and_split_messages_do_not_establish_a_preference() {
+    fn automatic_and_duplicate_turns_do_not_establish_a_preference() {
+        let card = r#"```ace-ui
+{"kind":"decision","title":"Report","options":[{"name":"Short"},{"name":"Long"}]}
+```"#;
         let turns = [
-            turn(11, "Install on my phone if ready", ""),
-            turn(9, "Install it on my phone?", ""),
-            turn(7, "[ACE scheduled run] Daily\nInstall on my phone", ""),
+            turn(7, "[ACE scheduled run] Short", card),
             turn(
                 5,
-                "Assumed intent (auto-proceeded after timeout with no reply): install on my phone",
-                "",
+                "Assumed intent (auto-proceeded after timeout with no reply): go with Short.",
+                card,
             ),
-            turn(3, "Update the phone layout", "Install it on your phone"),
-            turn(1, "Install A on my phone", ""),
-            turn(1, "Install B on my phone", ""),
+            turn(3, "Short", card),
+            turn(3, "Short", card),
+            turn(1, "New report", card),
         ];
         assert!(patterns(&turns).summary().is_empty());
     }

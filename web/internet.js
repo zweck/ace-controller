@@ -9,8 +9,18 @@ const calls = new Map();
 let online = false,
   sequence = 0;
 
+let pendingRequests = 0;
+export const hasPendingRequest = () => pendingRequests > 0;
+
 export async function request(url, init = {}, timeout = 30000) {
-  if (!internet) return window.fetch(url, init);
+  if (!internet) {
+    pendingRequests++;
+    try {
+      return await window.fetch(url, init);
+    } finally {
+      pendingRequests--;
+    }
+  }
   if (!online || !url.startsWith("/api/")) throw Error("Your computer is offline. Draft saved.");
   const id = ++sequence;
   const call = JSON.stringify({
@@ -290,17 +300,25 @@ function firewallGuide(config, copyButton) {
 
 let statusTimer,
   generation = 0;
-export async function internetSettings(api, invite, copyButton) {
+export async function internetSettings(api, invite, copyButton, renderDevices) {
   if (!localHost) return;
   clearTimeout(statusTimer);
   const id = ++generation;
   const box = $("internetCard");
   box.hidden = false;
+  const summary = $("pairedSummary");
+  summary.hidden = true;
+  summary.onclick = () => {
+    $("pairedTitle").focus({ preventScroll: true });
+    $("pairedTitle").scrollIntoView({ block: "start" });
+  };
   let config,
     step,
     qrDeadline,
     qrConnections,
     guideKey,
+    deviceKey,
+    directPairing = false,
     pending = false;
   const active = () => id === generation && isHostActive();
   const clearQr = () => {
@@ -350,6 +368,7 @@ export async function internetSettings(api, invite, copyButton) {
     const { enabled, endpoint, managed, connections } = config;
     const external = connections?.public > 0;
     const live = count(config) > 0;
+    const disconnected = directPairing && !live;
     $("internetSetup").hidden = enabled || managed;
     $("setupActive").hidden = !enabled;
     $("toFirewall").hidden = !endpoint;
@@ -360,22 +379,26 @@ export async function internetSettings(api, invite, copyButton) {
         "Use the Android app over Wi-Fi or cellular. ACE starts an encrypted listener on TCP 7443 and asks a compatible router for a temporary port mapping. No VPN or relay is required.") +
       (managed ? " Managed by the daemon launch settings." : "");
     $("localTarget").textContent = config.local ? "Forward to " + config.local : "";
-    $("setupState").textContent = external
-      ? "Public connection active"
-      : live
-        ? "Private connection active"
-        : endpoint
-          ? "Address ready"
-          : enabled
-            ? "Finding an address…"
-            : "Internet access off";
+    let state = "Address ready";
+    if (external) state = "Public connection active";
+    else if (live) state = "Private connection active";
+    else if (!enabled) state = "Internet access off";
+    else if (!endpoint) state = "Finding an address…";
+    else if (disconnected) state = "Paired · Disconnected";
+    if ($("setupState").textContent !== state) $("setupState").textContent = state;
     $("setupState").dataset.live = external ? "public" : live ? "private" : "idle";
-    $("testTitle").textContent = external ? "Public connection detected" : "Test from mobile data";
-    $("testResult").textContent = external
+    $("testTitle").textContent = disconnected
+      ? "Open ACE on your phone"
+      : external ? "Public connection detected" : "Test from mobile data";
+    $("mobileTestSteps").hidden = disconnected;
+    const result = external
       ? "ACE sees an authenticated connection from a public address. Confirm that your phone is using cellular data with Wi-Fi and VPN off."
       : live
         ? "ACE sees only a private connection. Your phone is paired. A local or VPN session doesn’t confirm internet access."
-        : "Waiting for an encrypted phone connection. This screen updates automatically.";
+        : disconnected
+          ? "This computer remembers your pairing. Select it under Settings → Hosts on your phone. This screen updates when ACE reconnects."
+          : "Waiting for an encrypted phone connection. This screen updates automatically.";
+    if ($("testResult").textContent !== result) $("testResult").textContent = result;
     for (const button of box.querySelectorAll("[data-step]"))
       button.disabled = button.dataset.step !== "address" && !endpoint;
     if (config.enabled) {
@@ -393,7 +416,7 @@ export async function internetSettings(api, invite, copyButton) {
       }
     }
     if (!endpoint) navigate("address");
-    else if (!step || previous?.endpoint !== endpoint) navigate(live ? "test" : "firewall");
+    else if (!step || previous?.endpoint !== endpoint) navigate(live || directPairing ? "test" : "firewall");
     if (qrDeadline && count(config) > qrConnections) navigate("test");
     else if (qrDeadline && Date.now() >= qrDeadline) {
       clearQr();
@@ -405,10 +428,24 @@ export async function internetSettings(api, invite, copyButton) {
     if (active()) statusTimer = setTimeout(refresh, config?.enabled ? 2500 : 12000);
   };
   const refresh = async () => {
+    if (!active() || pending) return;
     try {
-      const next = await api("internet");
+      const [status, devices] = await Promise.allSettled([api("internet"), api("devices")]);
       if (!active() || pending) return;
-      render(next);
+      const rows = devices.value || [];
+      const issue = devices.reason?.message;
+      // Keep the focused Revoke button intact across unchanged polls.
+      const key = JSON.stringify([rows, issue]);
+      if (key !== deviceKey) {
+        renderDevices(rows, issue);
+        deviceKey = key;
+        summary.hidden = !rows.length;
+        summary.textContent = "View " + rows.length + (rows.length === 1 ? " saved pairing" : " saved pairings");
+        // The label guides setup. Only the listener can report a live phone.
+        directPairing = rows.some((row) => row.label === "Android · Direct TLS");
+      }
+      if (status.status === "rejected") throw status.reason;
+      render(status.value);
       if ($("internetIssue").dataset.connection) {
         error("");
         delete $("internetIssue").dataset.connection;
@@ -418,6 +455,7 @@ export async function internetSettings(api, invite, copyButton) {
         error(e.message);
         $("internetIssue").dataset.connection = "lost";
         $("setupState").textContent = "Host unreachable";
+        $("setupState").dataset.live = "idle";
       }
     } finally {
       if (active()) schedule();

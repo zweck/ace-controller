@@ -23,8 +23,11 @@ use tokio::{
 };
 use uuid::Uuid;
 
+// agy can go quiet until a background command finishes. Bound that wait
+// even if the command hangs or the provider never sends its final update.
+const COMMAND_SILENCE_LIMIT: Duration = Duration::from_secs(30 * 60);
+
 /// Standalone agent runs retain their configurable stall alert and recovery.
-/// Chat and loop runs use the normal five-minute silence limit.
 pub struct Watchdog {
     pub limit: Duration,
     pub on_stall: Option<Box<dyn FnOnce() -> bool + Send>>,
@@ -39,8 +42,17 @@ impl Default for Watchdog {
 }
 
 impl Watchdog {
-    async fn silence(&mut self) -> anyhow::Error {
-        tokio::time::sleep(self.limit).await;
+    fn silence_limit(&self, running_command: bool) -> Duration {
+        if running_command && self.on_stall.is_none() {
+            COMMAND_SILENCE_LIMIT
+        } else {
+            self.limit
+        }
+    }
+
+    async fn silence(&mut self, running_command: bool) -> anyhow::Error {
+        let limit = self.silence_limit(running_command);
+        tokio::time::sleep(limit).await;
         if let Some(alert) = self.on_stall.take()
             && !alert()
         {
@@ -50,7 +62,7 @@ impl Watchdog {
         }
         anyhow::anyhow!(
             "Antigravity timed out after {}s of silence",
-            self.limit.as_secs()
+            limit.as_secs()
         )
     }
 }
@@ -110,7 +122,7 @@ pub(super) async fn run(
         stopped = stop => stopped.map(|()| ReplyStatus::Stopped),
         res = async {
             let session = tokio::select! {
-                error = watchdog.silence() => return Err(error),
+                error = watchdog.silence(false) => return Err(error),
                 result = rpc.open(cwd,target) => result?,
             };
             rpc.turn(&session, cwd, prompt, review, watchdog, output).await
@@ -338,18 +350,23 @@ fn standard_options(options: &Value) -> bool {
     })
 }
 
-// Keep only the details needed for review. Never relay tool output, file
-// contents, reasoning, RPC metadata or arbitrary argument objects to clients.
+// Keep only the details needed for review. Displayable result text is
+// handled separately, never as part of a permission request.
 #[derive(Clone, Default)]
 struct Tool {
     kind: String,
     name: String,
+    in_progress: bool,
+    daemon: bool,
     paths: Vec<String>,
     command: Option<String>,
     cwd: Option<String>,
     bypass: bool,
     unsafe_details: bool,
     input_digest: Option<String>,
+    // ACP may replace display content in an update before sending the
+    // final status. Never populate this from a permission request.
+    result: Option<String>,
 }
 
 fn displayable(s: &str) -> bool {
@@ -377,6 +394,11 @@ impl Tool {
     }
 
     fn update(&mut self, call: &Value) {
+        // Tool updates are deltas. A progress message may omit the status,
+        // tool name or original input.
+        if let Some(status) = call["status"].as_str() {
+            self.in_progress = status == "in_progress";
+        }
         if let Some(kind) = call["kind"].as_str().filter(|s| s.len() < 64) {
             self.kind = kind.to_owned();
         }
@@ -392,6 +414,10 @@ impl Tool {
             }
             for (key, value) in fields {
                 let field = match key.to_ascii_lowercase().as_str() {
+                    "isdaemon" | "is_daemon" => {
+                        self.daemon |= value == true || value == "true";
+                        continue;
+                    }
                     "bypasssandbox" | "bypass_sandbox" => {
                         self.bypass |= value != false;
                         continue;
@@ -420,6 +446,10 @@ impl Tool {
                 self.record_path(&location["path"]);
             }
         }
+    }
+
+    fn running_command(&self) -> bool {
+        self.in_progress && !self.daemon && self.action() == TaskAction::Command
     }
 
     fn action(&self) -> TaskAction {
@@ -527,9 +557,10 @@ impl Connection {
             // A human review suspends the provider silence check. Its own
             // deadline is absolute even if agy continues streaming updates.
             let deadline = pending.values().map(|p| p.ticket.deadline).min();
+            let running_command = tools.values().any(Tool::running_command);
             let event = tokio::select! {
                 biased;
-                error = watchdog.silence(), if deadline.is_none() => return Err(error),
+                error = watchdog.silence(running_command), if deadline.is_none() => return Err(error),
                 _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                     bail!(ReviewClosed("Antigravity permission expired without approval."));
                 }
@@ -724,7 +755,11 @@ impl Connection {
                         Some(&tool.name),
                     );
                     event.step.failed = update["status"] == "failed";
+                    if update["content"].is_array() {
+                        tool.result = activity::output::acp(update);
+                    }
                     if finished {
+                        event.output = tool.result;
                         pending.retain(|_, p| p.call_id != key);
                     } else {
                         ensure!(tools.len() < 128, "Too many active Antigravity tools");
@@ -863,6 +898,86 @@ mod tests {
         fs::remove_file(&other).unwrap();
         assert_eq!(read.preview().await, None);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_running_commands_extend_the_default_silence_limit() {
+        let watchdog = Watchdog::default();
+        let mut tool = Tool::default();
+        tool.update(&json!({"name":"run_command","status":"pending"}));
+        assert!(!tool.running_command());
+        tool.update(&json!({"status":"in_progress"}));
+        tool.update(&json!({"title":"Building"}));
+        assert!(tool.running_command());
+        assert_eq!(watchdog.silence_limit(true), Duration::from_secs(1800));
+        assert_eq!(watchdog.silence_limit(false), Duration::from_secs(300));
+        for change in [
+            json!({"status":"completed"}),
+            json!({"status":"failed"}),
+            json!({"kind":"read","name":"read_file"}),
+            json!({"rawInput":{"IsDaemon":true}}),
+        ] {
+            let mut updated = tool.clone();
+            updated.update(&change);
+            assert!(!updated.running_command());
+        }
+        let standalone = Watchdog {
+            limit: Duration::from_secs(45),
+            on_stall: Some(Box::new(|| true)),
+        };
+        assert_eq!(standalone.silence_limit(true), standalone.limit);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quiet_command_survives_the_idle_limit_until_it_finishes() {
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(std::env::temp_dir()).args(["-c", r#"
+            read -r init
+            echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+            read -r new
+            echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ours"}}'
+            read -r prompt
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","update":{"sessionUpdate":"tool_call","toolCallId":"build","name":"run_command","kind":"execute","status":"pending","rawInput":{"NotificationTimeoutSeconds":600}}}}'
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","update":{"sessionUpdate":"tool_call_update","toolCallId":"build","status":"in_progress"}}}'
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","update":{"sessionUpdate":"tool_call_update","toolCallId":"other","status":"completed"}}}'
+            sleep 0.5
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","update":{"sessionUpdate":"tool_call_update","toolCallId":"build","status":"completed"}}}'
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"verified"}}}}'
+            echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+        "#]);
+        let (events, _) = broadcast::channel(4);
+        let review = Review {
+            permissions: Permissions::new(events),
+            source: Source::Chat {
+                chat_id: Uuid::new_v4(),
+                message_id: 1,
+                task_id: None,
+                title: "build".into(),
+            },
+        };
+        let target = serde_json::from_value(json!({"provider":"antigravity"})).unwrap();
+        let mut reply = String::new();
+        let status = run(
+            cmd,
+            &target,
+            "test",
+            review,
+            std::future::pending(),
+            Watchdog {
+                limit: Duration::from_millis(250),
+                on_stall: None,
+            },
+            |event| {
+                if let Output::Text(text) = event {
+                    reply.push_str(text);
+                }
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(status.unwrap(), ReplyStatus::Completed);
+        assert_eq!(reply, "verified");
     }
 
     #[cfg(unix)]
