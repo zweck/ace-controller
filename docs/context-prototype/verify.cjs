@@ -23,6 +23,11 @@ async function check(browser, width, height, test, options = {}) {
     assert.ok((await page.innerText(selector)).includes(text),`${selector} should contain ${text}`);
   };
   const fits = async ()=>{
+    // The incoming panel temporarily extends one viewport beyond the app.
+    await page.locator("#panel").evaluate(async panel=>{
+      const slide = panel.getAnimations().find(a=>a.animationName==="slideIn");
+      if (slide) await slide.finished;
+    });
     const overflow = await page.evaluate(()=>[...document.querySelectorAll("#stage,#toolbar,#app,.pane,.head,.scroll,#tabs,#composer,.stats,#taskHeading,#taskDock,#steering,dialog")]
       .filter(el => el.clientWidth && el.scrollWidth > el.clientWidth+1)
       .map(el=>[el.id||el.className,el.scrollWidth,el.clientWidth]));
