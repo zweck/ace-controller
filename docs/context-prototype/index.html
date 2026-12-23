@@ -1,0 +1,1499 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'">
+<title>ACE · Tasks prototype</title>
+<style>
+/* Standalone design study. Colours and type follow web/styles.css. */
+:root {
+  color-scheme: dark;
+  --canvas: #000;
+  --sidebar: #141414;
+  --card: #1c1c1c;
+  --raised: #242424;
+  --bright: #f2f2f2;
+  --soft: #c8c8c8;
+  --muted: #a0a0a0;
+  --dim: #909090;
+  --line: #ffffff17;
+  --hover: #ffffff0e;
+  --selected: #ffffff17;
+  --amber: #ffb067;
+  --green: #71dba4;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  font: 14px/1.5 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  color: var(--bright);
+  background: #090909;
+  -webkit-font-smoothing: antialiased;
+}
+* { box-sizing: border-box; scrollbar-color: #444 transparent; scrollbar-width: thin; }
+[hidden] { display: none !important; }
+body { margin: 0; height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
+button, input, textarea, select { color: inherit; font: inherit; border: none; background: none; }
+button, summary, select { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  text-align: left; padding: 0; border-radius: 9px; transition: background .14s, color .14s;
+}
+button:hover { background: var(--hover); color: white; }
+button:active { background: var(--selected); }
+:focus-visible { outline: 2px solid #eee; outline-offset: -2px; }
+svg { width: 18px; height: 18px; flex: none; }
+h1,h2,h3,p,blockquote { margin: 0; overflow-wrap: anywhere; }
+h1 { font-size: 21px; line-height: 1.32; letter-spacing: -.45px; }
+h2 { font-size: 16px; font-weight: 600; letter-spacing: -.2px; }
+h3 { font-size: 14px; font-weight: 600; }
+strong,b { font-weight: 600; }
+small,time { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ellipsis { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.grow { flex: 1; min-width: 0; }
+.icon { width: 36px; height: 36px; color: var(--soft); flex: none; }
+.icon[aria-pressed=true] { color: white; background: var(--selected); }
+.btn {
+  background: var(--raised); color: var(--bright); font-size: 13px; font-weight: 550;
+  min-height: 36px; padding: 7px 13px; line-height: 1.4;
+}
+.btn svg, .link svg { width: 16px; height: 16px; }
+.btn:hover { background: #353535; }
+.primary { background: #eee; color: #111; }
+.primary:hover { background: #fff; color: #000; }
+.link { padding: 5px; color: var(--soft); font-size: 13px; gap: 5px; }
+.muted { color: var(--muted); }
+.eyebrow { color: var(--muted); font-weight: 600; font-size: 11px; letter-spacing: .095em; text-transform: uppercase; }
+.dot { width: 7px; height: 7px; flex: none; background: currentColor; border-radius: 50%; }
+.mark { width: 27px; height: 27px; overflow: visible; }
+#toolbar {
+  justify-content: space-between; gap: 12px; background: #191919;
+  min-height: 58px; padding: max(8px, env(safe-area-inset-top)) 18px 8px; border-bottom: 1px solid #ffffff1a;
+}
+.brand { gap: 9px; }
+.brand strong { letter-spacing: .2em; font-size: 14px; }
+.brand > span { color: var(--soft); border-left: 1px solid #ffffff2b; margin-left: 5px; padding-left: 14px; font-size: 13px; }
+#toolbar > :is(.brand,.tools) { flex: 1; }
+.tools { justify-content: end; gap: 3px; }
+.tools small { margin-right: 8px; }
+#devices { background: #0e0e0e; padding: 3px; border-radius: 11px; gap: 2px; }
+#devices button { padding: 7px 15px; color: var(--muted); font-size: 13px; gap: 7px; white-space: nowrap; }
+#devices button[aria-pressed=true] { background: #323232; color: white; box-shadow: 0 1px 4px #0004, inset 0 0 0 1px #ffffff0e; }
+#devices svg { width: 16px; height: 16px; }
+#stage {
+  flex: 1; min-height: 0; display: grid; overflow: auto; grid-template: 100% / 100%;
+  background: radial-gradient(#292929 .8px, transparent 1px) center/16px 16px, #0c0c0c;
+}
+#app {
+  --head: 62px; --rail: clamp(228px,18vw,288px);
+  position: relative; display: flex; overflow: hidden; margin: auto;
+  width: 100%; height: 100%; background: var(--canvas); isolation: isolate;
+}
+#stage.framed { padding: 20px; }
+.framed #app { border-radius: 24px; box-shadow: 0 0 0 2px #454545, 0 0 0 7px #181818, 0 14px 48px #0009; }
+#app[data-mode=outer] { --head: 56px; }
+#app[data-mode=inner] { --head: 56px; }
+.pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.head { height: var(--head); flex: none; padding: 0 18px; border-bottom: 1px solid var(--line); gap: 6px; }
+.scroll { min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; }
+#shade { position: absolute; inset: 0; background: #0009; z-index: 2; border-radius: 0; }
+#rail { width: var(--rail); background: var(--sidebar); border-right: 1px solid var(--line); flex: none; }
+#app:not([data-mode=desktop]) #rail { position: absolute; inset: 0 auto 0 0; width: min(304px,89%); z-index: 3; }
+#rail .head { padding-right: 10px; }
+#rail .head h2 { margin-left: 3px; }
+#spaceList { padding: 0 11px 16px; }
+.search { background: #ffffff0a; margin: 16px 14px 12px; border-radius: 10px; padding: 0 11px; color: var(--muted); }
+.search input { height: 38px; padding: 0; font-size: 13px; color: white; outline: none; }
+.search:focus-within { box-shadow: inset 0 0 0 1px #ffffff40; }
+.search svg { width: 16px; }
+input::placeholder, textarea::placeholder { color: var(--muted); }
+kbd { border: 1px solid #ffffff24; font: 12px var(--mono); padding: 2px 5px; border-radius: 5px; }
+.folder { width: 100%; padding: 10px; gap: 10px; font-weight: 550; color: var(--soft); }
+.folder span { text-align: left; }
+.folder[aria-expanded=true] { color: white; }
+.folder svg { color: var(--muted); }
+.folder svg:last-child { width: 15px; }
+.contexts { margin: 2px 0 10px 18px; padding-left: 9px; border-left: 1px solid #ffffff24; }
+.context {
+  width: 100%; padding: 10px 11px; display: grid; grid-template-columns: minmax(0,1fr) auto;
+  color: var(--soft); row-gap: 3px; margin: 2px 0; font-size: 13.5px;
+}
+.context small { grid-column: 1/-1; font-size: 12px; }
+.context[aria-current] { background: var(--selected); color: white; }
+.context[aria-current] span { font-weight: 550; }
+.context svg { width: 15px; height: 15px; }
+#rail footer button { width: 100%; padding: 10px; justify-content: start; gap: 12px; }
+#rail footer { border-top: 1px solid var(--line); padding: 8px 11px max(8px,env(safe-area-inset-bottom)); }
+#chat { flex: 1; container: chat / size; }
+#conversation { position: relative; overflow-anchor: none; }
+#chatHead { padding-inline: 16px; }
+.crumb { justify-content: start; gap: 10px; min-width: 0; font-size: 14px; padding: 6px 9px; }
+.crumb svg { width: 15px; height: 15px; color: var(--muted); }
+.crumb .muted { flex: none; font-size: 13px; }
+.crumb .row { gap: 5px; }
+#tasksButton { position: relative; width: 44px; height: 44px; color: var(--bright); }
+#tasksButton svg { width: 23px; height: 23px; }
+#tasksButton[aria-expanded=true] { background: var(--raised); }
+#tasksButton.attention::after {
+  content: ""; position: absolute; top: 7px; right: 6px; width: 7px; height: 7px;
+  background: var(--amber); border-radius: 50%; box-shadow: 0 0 0 2px var(--canvas);
+}
+#chat, #panel { touch-action: pan-y pinch-zoom; }
+#app.hideTimes .byline time, #app.hideTimes .speaker time { display: none; }
+#thread, #dock { width: min(100%,780px); margin: 0 auto; padding-inline: clamp(18px,5.7cqw,48px); }
+#thread { padding-block: 21px 14px; }
+.day { gap: 16px; color: var(--dim); justify-content: center; font-size: 12px; margin-bottom: 21px; }
+.day::before, .day::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+article { font-size: 15px; line-height: 1.6; overflow-wrap: anywhere; }
+article + article { margin-top: 23px; }
+article p, .plain { white-space: pre-wrap; }
+article.user { width: fit-content; max-width: min(86%,520px); margin-left: auto; }
+.user p { background: var(--raised); border-radius: 18px 18px 6px 18px; padding: 10px 16px; }
+.byline { margin-bottom: 5px; gap: 8px; font-size: 13px; }
+.byline .mark { margin-left: -5px; }
+.user .byline { justify-content: end; color: var(--muted); font-size: 12px; }
+article.highlight p { animation: flash 2s ease-out; }
+@keyframes flash { from { box-shadow: 0 0 0 2px #eee; } to { box-shadow: 0 0 0 2px transparent; } }
+.trace {
+  display: block; width: 100%; margin-top: 15px; background: #141414;
+  border: 1px solid #ffffff14; border-radius: 15px; padding: 0; overflow: hidden;
+}
+.trace:hover { background: #1c1c1c; }
+.trace > .row { font-size: 13px; padding: 13px 16px; }
+.trace .row > svg { color: var(--soft); width: 16px; }
+.trace small { margin-left: auto; }
+.flow { display: flex; padding: 7px 8px 17px; }
+.step { flex: 1; position: relative; display: grid; justify-items: center; gap: 7px; text-align: center; color: var(--soft); font-size: 12px; }
+.node { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: #282828; color: var(--bright); }
+.step:not(:last-child)::after {
+  content: ""; position: absolute; top: 17px; left: calc(50% + 23px); width: calc(100% - 46px); border-top: 1px solid #595959;
+}
+.step:nth-child(2)::after, .step:nth-child(3)::after { border-top: 1px dashed #956c41; }
+.step.lost, .lost .node { color: var(--amber); }
+.lost .node { background: #ffb06716; }
+.step:last-child .node { color: var(--green); background: #71dba416; }
+#dock { padding-block: 12px max(22px,env(safe-area-inset-bottom)); }
+#composer { background: var(--card); border-radius: 21px; padding: 12px; box-shadow: inset 0 0 0 1px #ffffff0c; }
+#composer:focus-within { box-shadow: inset 0 0 0 1px #ffffff32; }
+#draft {
+  display: block; width: 100%; height: 38px; resize: none; font-size: 15px;
+  padding: 3px 6px 6px; max-height: min(132px,24dvh); outline: none;
+}
+#suggest { color: var(--soft); background: #101010; padding: 8px 11px; font-size: 13px; }
+#suggest:hover { background: #303030; }
+#suggest svg { width: 15px; }
+#send { border-radius: 50%; background: var(--bright); color: #101010; }
+#send svg { stroke-width: 2; width: 20px; height: 20px; }
+#send:hover { background: #ccc; }
+@container chat (max-width: 550px) {
+  #chatHead { padding-inline: 9px; gap: 2px; }
+  .crumb { display: grid; gap: 0; padding: 5px; line-height: 1.4; }
+  .crumb .muted { font-size: 11.5px; }
+  .crumb > svg,.user strong { display: none; }
+  .crumb .row { grid-row: 1; }
+  #thread { padding-block: 15px; }
+  #thread, #dock { padding-inline: 16px; }
+  #dock { padding-block: 8px max(12px,env(safe-area-inset-bottom)); }
+  article + article { margin-top: 19px; }
+  .trace > .row { padding: 12px; }
+  .step { font-size: 11px; }
+  .flow { padding-inline: 4px; }
+  .day { margin-bottom: 14px; }
+}
+@container chat (max-height: 852px) {
+  .day { display: none; }
+  #thread { padding-block: 18px 8px; }
+  #dock { padding-block: 8px max(14px,env(safe-area-inset-bottom)); }
+  article + article { margin-top: 16px; }
+}
+@container chat (max-height: 752px) {
+  #thread { padding-block: 12px 5px; }
+  article + article { margin-top: 12px; }
+  .trace { margin-top: 11px; }
+  .trace > .row { padding-block: 9px; }
+  .flow { padding-block: 3px 12px; }
+  .byline { margin-bottom: 3px; }
+}
+@container chat (max-height: 690px) or ((max-width: 420px) and (max-height: 810px)) {
+  .user .byline { display: none; }
+  .trace > .row { padding-block: 9px; }
+  .flow { padding-block: 3px 12px; }
+}
+@container chat (max-width: 350px) {
+  .trace small { display: none; }
+  #thread, #dock { padding-inline: 10px; }
+  .step { max-width: 25%; }
+}
+
+#panel {
+  width: clamp(354px, var(--panel,30vw), min(600px,49%)); flex: none;
+  background: #111; border-left: 1px solid var(--line); position: relative; container: panel / inline-size;
+}
+[data-mode=inner] #panel { width: clamp(332px,45%,460px); }
+[data-mode=outer] #panel { position: absolute; inset: 0; z-index: 1; width: 100%; border: 0; }
+#app:not([data-mode=desktop]) #resize { display: none; }
+#resize { position: absolute; inset: 0 auto 0 -4px; width: 9px; z-index: 1; cursor: col-resize; touch-action: none; }
+#resize:hover, #resize:focus-visible { background: linear-gradient(90deg,transparent 3px,#aaa 3px 5px,transparent 5px); }
+#panelHead { padding: 0 12px 0 22px; border-bottom: 1px solid var(--line); gap: 8px; }
+#panelHead .link { margin-left: -10px; color: var(--bright); font-size: 15px; font-weight: 550; }
+#panelHead .link svg { width: 20px; height: 20px; }
+#panel.opening { animation: slideIn .18s ease-out; }
+@keyframes slideIn { from { transform: translateX(100%); } }
+#panel[data-tasks] .entry { align-items: flex-start; padding-block: 14px; gap: 10px; }
+#panel[data-tasks] .entry > svg { margin-top: 2px; }
+#panel[data-tasks] .entry b { font-size: 15px; }
+#panel[data-tasks] .entry :is(b,small) {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
+#panel[data-tasks] .entry small { font-size: 13px; line-height: 1.45; }
+#panel[data-tasks] .sectionHead { margin-bottom: 0; }
+#panel[data-tasks] .sectionHead h3 {
+  font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .09em;
+}
+#panel[data-tasks] .attention .sectionHead h3, .attention .entry small { color: var(--amber); }
+#panel[data-tasks] .attention .entry { background: #ffb0670b; }
+#panel[data-tasks] .attention .entry:hover { background: #ffb06715; }
+#panel[data-tasks] .attention .sectionHead { margin-bottom: 8px; }
+#panel[data-tasks] .filter { margin-bottom: 18px; }
+#panel[data-tasks] .filter select { background: transparent; padding-left: 0; }
+#panel[data-tasks] .filter select option { background: var(--card); }
+#panel[data-tasks] .detail { gap: 16px; }
+#taskHeading { flex: none; padding: 18px 23px 10px; max-height: 28%; overflow: auto; }
+#taskHeading h1 { margin-top: 7px; }
+#taskHeading:not([hidden]) + #content { padding-top: 0; padding-bottom: 14px; }
+#taskHeading:not([hidden]) + #content .detail > section { margin: 0; }
+@media (max-height: 525px) {
+  #taskHeading { padding-block: 6px; }
+  #taskHeading h1 { font-size: 16px; margin-top: 0; }
+  #taskHeading .taskMeta { display: none; }
+  #taskDock:not([hidden]) { padding-block: 4px; }
+}
+
+.taskMeta { font-size: 13px; }
+.taskMeta .muted { margin-left: auto; }
+.shared { border: 0; padding: 0; }
+.shared summary { color: var(--muted); font-size: 13px; font-weight: 400; }
+.shared .link { margin: 5px 0 0; }
+.activity { display: grid; gap: 15px; }
+.update { display: grid; gap: 3px; }
+.speaker { font-size: 12.5px; color: var(--soft); }
+.speaker time { margin-left: auto; }
+.speaker .mark { width: 21px; height: 21px; margin: -2px -3px; }
+.speaker svg { width: 15px; height: 15px; }
+.update p { font-size: 14px; color: #e0e0e0; }
+.update.mine { border-left: 2px solid #666; padding-left: 12px; }
+.latest { border-block-start: 1px solid var(--line); padding-top: 15px; }
+.latest p { color: var(--bright); margin-top: 5px; }
+.latest .row { margin-top: 12px; }
+#taskDock { padding: 12px 18px max(17px,env(safe-area-inset-bottom)); border-top: 1px solid var(--line); }
+#steering { padding: 10px; border-radius: 17px; background: #202020; }
+#steering:focus-within { box-shadow: inset 0 0 0 1px #ffffff40; }
+#instruction { resize: none; display: block; width: 100%; padding: 3px 5px; height: 40px; outline: none; max-height: 14dvh; }
+#steering .link { padding: 6px 7px; }
+#steering .primary { border-radius: 50%; }
+#steering .primary:disabled { background: #333; color: #aaa; cursor: default; }
+#taskDock > .row { justify-content: space-between; }
+#taskDock .btn { flex: 1; }
+dialog label.setting { display: flex; gap: 12px; align-items: center; min-height: 38px; margin: 5px 0; }
+dialog .setting input { width: 18px; height: 18px; margin: 0; accent-color: #ddd; flex: none; }
+dialog .extras { padding-top: 10px; border-top: 1px solid var(--line); margin-top: 16px; }
+
+#tabs { border-bottom: 1px solid var(--line); padding: 0 20px; gap: 1px; justify-content: space-between; }
+#tabs button { position: relative; color: var(--muted); height: 43px; font-size: 13px; padding-inline: 3px; }
+#tabs button[aria-current],#tabs button:hover { color: white; }
+#tabs button[aria-current]::after { content: ""; background: #eee; position: absolute; inset: auto 0 -1px; height: 2px; border-radius: 2px; }
+#content { padding: 22px 23px max(25px,env(safe-area-inset-bottom)); overflow-wrap: anywhere; }
+#content section + section { margin-top: 24px; }
+.sectionHead { justify-content: space-between; margin-bottom: 7px; min-height: 24px; }
+.sectionHead .link { margin: -4px -4px -4px 0; font-size: 12px; color: var(--soft); }
+.focus { width: 100%; display: block; padding: 0; }
+.focus h2 { font-size: 17px; line-height: 1.46; letter-spacing: -.23px; font-weight: 500; }
+.focus .row { justify-content: space-between; margin-bottom: 9px; }
+.focus svg { width: 15px; height: 15px; }
+.focus:hover { background: transparent; }
+.focus:hover h2 { color: white; text-decoration: underline; text-underline-offset: 4px; text-decoration-color: #ffffff42; }
+.stats { background: var(--card); display: flex; padding-block: 9px; border-radius: 13px; margin-top: 17px; }
+.stats button { flex: 1; gap: 2px; flex-direction: column; padding: 3px 0; border-radius: 0; }
+.stats button + button { border-left: 1px solid var(--line); }
+.stats strong { font-size: 21px; font-weight: 550; letter-spacing: -.4px; line-height: 1.3; }
+.stats small { display: flex; align-items: center; gap: 6px; color: var(--soft); }
+.stats .dot { width: 6px; height: 6px; }
+.active { color: var(--green); }
+.waiting { color: var(--amber); }
+.done, .paused { color: var(--soft); }
+.needs { padding: 14px 16px; background: var(--card); border-radius: 13px; }
+.needs .eyebrow { color: var(--amber); display: flex; align-items: center; gap: 7px; margin-bottom: 10px; }
+.needs .eyebrow svg { width: 16px; height: 16px; }
+.needs p { color: var(--soft); font-size: 13px; margin-top: 4px; }
+.needs .btn { margin-top: 12px; min-height: 32px; font-size: 12.5px; }
+.entry { width: calc(100% + 18px); margin-inline: -9px; padding: 11px 9px; gap: 12px; justify-content: flex-start; }
+.entry > svg:first-child { width: 19px; height: 19px; }
+.entry > svg:last-child { width: 15px; color: var(--dim); }
+.entry b,.entry small { display: block; overflow-wrap: anywhere; }
+.entry b { font-size: 14px; line-height: 1.4; font-weight: 550; }
+.entry small { font-size: 12.5px; margin-top: 3px; }
+.entry + .entry { position: relative; }
+.entry + .entry::before { content: ""; position: absolute; inset: 0 9px auto; height: 1px; background: var(--line); }
+.spin { animation: rotate 3s linear infinite; }
+@keyframes rotate { to { transform: rotate(360deg); } }
+.timeline button { width: 100%; justify-content: start; position: relative; align-items: baseline; padding: 9px 0; gap: 12px; }
+.timeline time { width: 35px; flex: none; font-size: 12px; }
+.timeline button::before { content: ""; position: absolute; top: 16px; left: 50px; bottom: -17px; width: 1px; background: #393939; }
+.timeline button:last-child::before { display: none; }
+.timeline .dot { width: 7px; height: 7px; position: relative; background: #858585; box-shadow: 0 0 0 4px #111; margin-bottom: 1px; }
+.timeline b { font-size: 13px; font-weight: 500; }
+.timeline small { display: block; margin-top: 2px; }
+.filter { flex-wrap: wrap; gap: 6px; margin-bottom: 20px; }
+.filter select { appearance: auto; padding: 7px 9px; background: #242424; border-radius: 9px; font-size: 13px; max-width: 100%; }
+.filter .btn { margin-left: auto; }
+.empty { color: var(--muted); line-height: 1.6; padding-block: 12px; font-size: 13px; }
+.detail { display: grid; gap: 18px; }
+.detail .link { justify-self: start; margin: -6px 0 -5px -6px; }
+.detail .row { flex-wrap: wrap; }
+.detail h1 { margin-block: 7px; }
+.detail h3 { margin-bottom: 4px; }
+.detail p, dialog p, blockquote { color: var(--soft); line-height: 1.6; }
+details { padding: 12px 0; border-block: 1px solid var(--line); }
+summary { font-weight: 550; padding: 4px 0; }
+.record { padding: 11px 0 3px; }
+.record + .record { border-top: 1px solid var(--line); margin-top: 9px; }
+.record p { font-size: 13px; }
+.record small { display: block; margin-bottom: 4px; }
+blockquote { padding-left: 13px; border-left: 2px solid #666; white-space: pre-wrap; }
+dialog {
+  width: min(430px,calc(100% - 28px)); background: #1e1e1e; border: 1px solid #ffffff16;
+  border-radius: 19px; color: var(--bright); padding: 21px; max-height: 88dvh;
+  box-shadow: 0 25px 100px #000b;
+}
+body:has([data-mode=outer]) dialog { max-width: 347px; }
+dialog::backdrop { background: #000a; backdrop-filter: blur(4px); }
+dialog h2 { font-size: 18px; }
+dialog header { margin-bottom: 12px; }
+dialog p + p { margin-top: 12px; }
+dialog footer { margin-top: 20px; justify-content: end; flex-wrap: wrap; }
+dialog label { display: grid; gap: 6px; margin-block: 12px; color: var(--soft); }
+dialog textarea,dialog input,dialog select {
+  padding: 10px 12px; width: 100%; border-radius: 10px; background: #101010; color: var(--bright);
+}
+dialog textarea { min-height: 103px; resize: vertical; }
+dialog button.entry b { font-size: 14px; }
+#notice {
+  position: absolute; z-index: 5; inset: auto 50% max(20px,env(safe-area-inset-bottom)) auto;
+  transform: translateX(50%); padding: 10px 16px; border-radius: 12px;
+  font-size: 13px; color: #111; background: #eee; max-width: 90%; width: max-content; box-shadow: 0 2px 18px #0006;
+}
+#notice:empty { display: none; }
+@container panel (max-width: 370px) {
+  #tabs { padding-inline: 10px; }
+  #tabs button { font-size: 12.5px; }
+  #content { padding: 17px; }
+  #taskHeading { padding-inline: 17px; }
+  #panelHead { padding-inline: 16px 8px; }
+  .stats small { font-size: 11.5px; }
+}
+@media (max-width: 930px) {
+  .tools small { display: none; }
+  #toolbar { padding-inline: 10px; }
+}
+@media (max-width: 640px) {
+  #toolbar { gap: 5px; min-height: 50px; padding: max(5px, env(safe-area-inset-top)) 6px 5px; }
+  .brand strong, .wideTitle { display: none; }
+  .brand > span { display: block; margin: 0; padding: 0; border: 0; font-size: 12px; }
+  .brand { gap: 3px; }
+  .brand .mark { width: 22px; }
+  #devices { padding: 0; }
+  #devices button { padding: 10px; font-size: 12px; gap: 5px; }
+  #devices button:not([aria-pressed=true]) span { display: none; }
+  #toolbar > .tools { flex: none; gap: 0; }
+  .search kbd { display: none; }
+}
+@media (max-width: 379px) {
+  #devices button { padding: 9px 7px; }
+}
+@media (pointer: coarse) {
+  .btn, .link, #rail footer button, .icon, #tabs button, .needs .btn, .filter select, .folder, .search input, #suggest { min-height: 44px; }
+  .icon { width: 44px; }
+  #draft, #instruction, .search input, dialog input, dialog textarea { font-size: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body>
+<div id="toolbar" class="row" aria-label="Prototype controls" role="toolbar">
+  <div class="brand row"><svg class="mark" aria-hidden="true"><use href="#prism"/></svg><strong>ACE</strong><span><span class="wideTitle">Tasks </span>Prototype</span></div>
+  <div id="devices" class="row" role="group" aria-label="Screen layout"></div>
+  <div class="tools row"><small id="storage">Sample data</small></div>
+</div>
+<div id="stage">
+  <div id="app">
+    <button id="shade" aria-label="Dismiss workspaces" data-action="rail" hidden></button>
+    <aside id="rail" class="pane" aria-label="Workspaces">
+      <header class="row head"><h2 class="grow">Workspaces</h2></header>
+      <label class="search row"><input id="search" class="grow" type="search" placeholder="Search contexts" aria-label="Search contexts"><kbd>/</kbd></label>
+      <div id="spaceList" class="scroll"></div>
+      <footer></footer>
+    </aside>
+    <main id="chat" class="pane">
+      <header id="chatHead" class="head row"></header>
+      <div id="conversation" class="scroll" role="region" aria-label="Conversation" tabindex="0">
+        <div id="thread" aria-live="polite"></div>
+      </div>
+      <div id="dock">
+        <form id="composer">
+          <textarea id="draft" rows="1" maxlength="2000" placeholder="Message ACE…" aria-label="Message ACE"></textarea>
+          <div class="row" id="composeActions"></div>
+        </form>
+      </div>
+    </main>
+    <aside id="panel" class="pane" aria-label="Context">
+      <div id="resize" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Resize side panel"></div>
+      <header id="panelHead" class="head row"></header>
+      <nav id="tabs" class="row" aria-label="Context sections"></nav>
+      <div id="taskHeading" hidden></div>
+      <div id="content" class="scroll" tabindex="0"></div>
+      <div id="taskDock" hidden></div>
+    </aside>
+    <div id="notice" role="status"></div>
+  </div>
+</div>
+<dialog id="modal" aria-labelledby="dialogTitle"></dialog>
+<noscript>Open this prototype in a browser with JavaScript enabled.</noscript>
+<!-- Inline copy of the ACE mark and selected paths from web/icons.js for offline use. -->
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" aria-hidden="true" style="position:absolute;width:0;height:0">
+<symbol id="prism" viewBox="20 20 200 200"><defs>
+  <linearGradient id="light" x2="0" y2="1">
+   <stop stop-color="#ff473e" stop-opacity=".6"/><stop offset=".115" stop-color="#ff863c"/>
+   <stop offset=".22" stop-color="#ffe479"/><stop offset=".34" stop-color="#68f8ff"/>
+   <stop offset=".46" stop-color="#21648c" stop-opacity=".36"/><stop offset=".5" stop-color="#16233f" stop-opacity=".06"/>
+   <stop offset=".54" stop-color="#21648c" stop-opacity=".36"/><stop offset=".66" stop-color="#68f8ff"/>
+   <stop offset=".78" stop-color="#ffe479"/><stop offset=".885" stop-color="#ff863c"/>
+   <stop offset="1" stop-color="#ff473e" stop-opacity=".6"/>
+  </linearGradient>
+  <filter id="mist" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="14"/></filter>
+  <filter id="haze" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="4.5"/></filter>
+  <filter id="veil"><feGaussianBlur stdDeviation="1.2"/></filter>
+  <rect id="pane" width="22" height="170" y="35" rx="11" fill="url(#light)"/>
+  <g id="glass">
+   <use xlink:href="#pane" x="44" opacity=".1"/><use xlink:href="#pane" x="54" opacity=".17"/>
+   <use xlink:href="#pane" x="65" opacity=".25"/><use xlink:href="#pane" x="76" opacity=".4"/>
+   <use xlink:href="#pane" x="87" opacity=".56"/><use xlink:href="#pane" x="98" opacity=".8"/>
+   <use xlink:href="#pane" x="109"/><use xlink:href="#pane" x="120" opacity=".8"/>
+   <use xlink:href="#pane" x="131" opacity=".56"/><use xlink:href="#pane" x="142" opacity=".4"/>
+   <use xlink:href="#pane" x="153" opacity=".25"/><use xlink:href="#pane" x="164" opacity=".17"/>
+   <use xlink:href="#pane" x="174" opacity=".1"/>
+  </g>
+  <radialGradient id="shine"><stop stop-color="#fffad0"/><stop offset=".44" stop-color="#e4fff1" stop-opacity=".52"/><stop offset="1" stop-color="#c1faff" stop-opacity="0"/></radialGradient>
+ </defs>
+ <use xlink:href="#glass" filter="url(#mist)" transform="translate(-18,-6) scale(1.15,1.05)" opacity=".9"/>
+ <use xlink:href="#glass" filter="url(#haze)" opacity=".76"/>
+ <use xlink:href="#glass" filter="url(#veil)" opacity=".65"/>
+ <use xlink:href="#glass" opacity=".51"/>
+ <ellipse cx="120" cy="81" rx="47" ry="22" fill="url(#shine)"/>
+ <ellipse cx="120" cy="159" rx="47" ry="22" fill="url(#shine)"/>
+</symbol>
+</svg>
+<script>
+"use strict";
+const paths = {
+  sparkle: "M10.5 4.5l1.8 5.2 5.2 1.8-5.2 1.8-1.8 5.2-1.8-5.2-5.2-1.8 5.2-1.8zM18.5 3.5v4.2M16.4 5.6h4.2",
+  phone: "M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z M11 18h2",
+  list: "M3.6 5h.8M3.6 12h.8M3.6 19h.8M9 5h12M9 12h12M9 19h12",
+  check: "M5 12.5l4.5 4.5L19 7.5",
+  plus: "M5 12h14 M12 5v14",
+  down: "M6 9l6 6 6-6",
+  chevronRight: "M9 6l6 6-6 6",
+  chevronLeft: "M15 6l-6 6 6 6",
+  refresh: "M20 12a8 8 0 1 1-2.3-5.6L20 9 M20 4v5h-5",
+  mic: "M9 5a3 3 0 0 1 6 0v7a3 3 0 1 1-6 0z M5 10v2a7 7 0 0 0 14 0v-2 M12 19v3",
+  folder: "M2 6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z",
+  memory: "M12 3 2 8l10 5 10-5zM2 12l10 5 10-5M2 16l10 5 10-5",
+  menu: "M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z M9 3v18",
+  settings:
+    "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
+  search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z M20 20l-4.35-4.35",
+  send: "M12 20V4M5 11l7-7 7 7",
+  pause: "M7 5h3v14H7z M14 5h3v14h-3z",
+  play: "M7 5l12 7-12 7z",
+  close: "M6 6l12 12M6 18 18 6",
+  pulse: "M2 12h5l3-9 4 18 3-9h5",
+  host: "M3 4h18v6H3zM3 14h18v6H3zM7 7h1M7 17h1",
+  tune: "M4 7h5 M13 7h7 M9 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0 M4 17h9 M17 17h3 M13 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0",
+  prism: "M20 15a3 3 0 0 1-3 3H9l-6 4V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3z M8 9h7M8 13h4",
+  new: "M12 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-7 M10 11l9-9 3 3-9 9-4 1z",
+  branch: "M6 3v12a3 3 0 1 0 3 3c0-2-1-3-3-3 M6 14c0-5 11 0 11-6 M17 3a2.5 2.5 0 1 0 .01 0",
+  file: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6",
+  error: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M12 7v6 M12 16.5v.2",
+  desktop: "M4 4h16q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V6q0-2 2-2z M12 17v4 M8 21h8",
+  inner: "M4 3h16q2 0 2 2v14q0 2-2 2H4q-2 0-2-2V5q0-2 2-2z M12 4v16",
+  help: "M22 12A10 10 0 1 1 2 12a10 10 0 1 1 20 0M9 9a3 3 0 1 1 4 2.83q-1 .5-1 2M12 17h.01",
+  active: "M21 12a9 9 0 1 1-9-9M16 4l.1.05M19.7 7.4l.05.1",
+  waiting: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
+  done: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M8 12l3 3 5-6",
+  paused: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M10 9v6M14 9v6",
+  history: "M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2",
+  arrow: "M4 12h16m-6-6 6 6-6 6",
+  unplug: "M9 15l6-6M3 3l18 18M5 9l-1 1a6 6 0 0 0 8.5 8.5L14 18M10 6l1-1a6 6 0 0 1 8.5 8.5L19 14",
+  edit: "M4 20l4-1L21 6l-3-3L5 16zM15 6l3 3",
+  bulb: "M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9zM10 21h4",
+};
+
+const $ = id => document.getElementById(id);
+const esc = value => String(value).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");
+const mark = '<svg aria-hidden="true" class="mark"><use href="#prism"/></svg>';
+const icon = (key, css = "") => `<svg viewBox="0 0 24 24" aria-hidden="true" class="${css}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[key]}"/></svg>`;
+const button = (action, label, css = "btn", attrs = "") => `<button type="button" data-action="${action}" class="${css}" ${attrs}>${label}</button>`;
+const tool = (action, key, title, attrs = "") => button(action, icon(key), "icon", `aria-label="${title}" title="${title}" ${attrs}`);
+const entry = (action, leading, title, subtitle = "") => button(action,
+  `${leading}<span class="grow"><b>${esc(title)}</b>${subtitle ? `<small>${esc(subtitle)}</small>` : ""}</span>${icon("chevronRight")}`, "entry");
+const heading = (label, link = "") => `<div class="sectionHead row"><h3>${esc(label)}</h3>${link}</div>`;
+const statuses = {waiting: "Needs your input", active: "In progress", paused: "Paused", done: "Completed"};
+const sections = ["Overview","Tasks","Understanding","History"];
+const stateIcon = state => icon(state, state === "active" ? "active spin" : state);
+const viewportNames = {desktop: "Desktop", inner: "Unfolded", outer: "Fold outer"};
+const kindIcon = {Objective:"pulse", Decision:"branch", Preference:"tune", Knowledge:"bulb"};
+const eventTags = ["Work","Discovery","Decision","Instruction","Understanding"];
+const event = (time, tag, title, note, ref, yesterday = false) => ({time, tag, title, note, ref, yesterday});
+const message = (time, text, user = false, ref = "") => ({time, text, user, ref});
+const memory = (kind, title, text, why, source, tasks = [], inferred = false) =>
+  ({kind, title, text, why, source, tasks, inferred, revisions: []});
+function task(goal, state, agent, progress, result, log = []) {
+  return {goal, state, agent, progress, result, log, runs: state === "done" ? [result] : []};
+}
+function sample() {
+  const delivery = {
+    space: "ACE Controller", title: "Message delivery",
+    messages: [
+      message("14:02", "Can sending on the Fold feel instant, even offline?", true),
+      message("14:03", "I’ve split this into tasks covering send feedback, reconnects and both Fold screens."),
+      message("14:08", "Why did my message appear twice?", true),
+      message("14:09", "The host saved your message, but the Fold missed the receipt. The retry created a duplicate.\n\nWe’re testing a fix that reuses the message ID.", false, "trace")
+    ],
+    tasks: {
+      recovery: task("Show pending messages immediately", "active", "Messaging agent",
+        "Testing a send with the Fold offline.",
+        "The pending message appeared as soon as Send was tapped and stayed grey until delivery.",
+        [["14:03","agent","I measured the delay while the Fold waited for a receipt."],
+         ["14:07","main","Show the message on the Fold first. The host may be unreachable."]]),
+      connection: task("Prevent duplicates on reconnect", "active", "Connection agent",
+        "Retrying with the original message ID.",
+        "All 12 retry scenarios passed. Each send appeared once, including when the receipt was lost.",
+        [["14:04","agent","I disconnected the Fold just after the host saved the message."],
+         ["14:06","agent","The receipt never reached the Fold. Should I retry with a new ID?"],
+         ["14:07","main","Keep the original ID so the host can return the first receipt."]]),
+      verify: task("Check sending on both Fold screens", "waiting", "Verification agent",
+        "Should I check the desktop app as well?",
+        "Pending messages appeared immediately on both Fold screens.",
+        [["14:04","agent","Both screen layouts are ready to test. Is desktop in scope too?"],
+         ["14:05","main","You asked for the Fold. I’ll check with you before expanding the tests."]]),
+      fold: task("Keep drafts when the Fold opens", "done", "Layout agent",
+        "Draft and scroll position preserved.",
+        "The draft, selected task and scroll position survived six layout changes. The keyboard stayed clear of the send button.",
+        [["13:50","agent","I checked the outer screen."],["13:58","agent","I completed six fold and unfold checks."]]),
+      receipts: task("Measure the delay after tapping Send", "done", "Messaging agent",
+        "Feedback took 840 ms on a slow connection.",
+        "The message took 840 ms to appear on the slow connection. Most of the delay was waiting for the host receipt.")
+    },
+    memories: {
+      objective: memory("Objective","Delivery on the Fold","Make sending feel instant on the Fold without losing or duplicating messages.",
+        "A message needs to stay visible while its delivery is uncertain.",0,["recovery","connection"]),
+      pending: memory("Decision","Pending message appearance","Show a pending message immediately. Keep it grey until delivery is confirmed.",
+        "Immediate feedback removes the delay. The colour distinguishes a pending send from a delivered one.",
+        "Show it straight away, but leave it grey until we know it’s sent.",["recovery","verify"]),
+      receipt: memory("Knowledge","Lost receipts","The host can save a send even when its receipt never reaches the Fold.",
+        "The connection agent recorded a save before the network dropped.",3,["connection","recovery"]),
+      review: memory("Preference","Second-agent review","Ask a second agent to review every development change.",
+        "A second review was requested during the last two messaging changes. The scope is still uncertain.",
+        "Can we get a second pair of eyes on the reconnect changes?",["recovery"],true)
+    },
+    events: [
+      event("14:09","Work","Retry test started","The messaging agent is reusing the first message ID.","task:recovery"),
+      event("14:06","Discovery","Lost receipt identified","The host saved the send before the network dropped.","memory:receipt"),
+      event("14:05","Work","Verification needs your input","ACE is checking whether to include desktop.","task:verify"),
+      event("14:02","Instruction","Fold objective updated","Make sending a message feel instant.","message:0"),
+      event("13:58","Work","Fold layout verified","Six layout changes preserved the draft.","task:fold"),
+      event("13:46","Decision","Pending appearance agreed","Show pending messages in grey.","memory:pending"),
+      event("17:21","Work","Delivery baseline recorded","The first feedback took 840 ms on a slow network.","task:receipts",true),
+      event("16:40","Understanding","Review preference inferred","ACE inferred a preference from two recent requests.","memory:review",true)
+    ]
+  };
+  delivery.tasks.verify.scopeQuestion = true;
+  function archive(space,title,start,end,subject,goal,answer) {
+    return {
+      space,title,
+      messages: [message(start,goal,true),message(end,answer,false,"task:review")],
+      tasks: {review: task(goal,"done","Review agent","Review complete",answer)},
+      memories: {objective: memory("Objective",subject,goal,"You set this goal in the conversation.",0,["review"])},
+      events: [event(end,"Work",subject,answer,"task:review"),event(start,"Instruction","Objective set",goal,"message:0")]
+    };
+  }
+  return {selected: 0, minute: 14 * 60 + 9, contexts: [
+    delivery,
+    archive("ACE Controller","Context design","12:32","12:41","Navigation review","Keep completed work accessible once agents finish.","The task list stays available in the chat header. Completed tasks keep their results."),
+    archive("ACE Controller","Android layout","11:08","11:15","Fold screen review","Compare layouts for the Fold.","Use the whole outer display for conversation. On the inner screen, keep the selected task beside the chat."),
+    archive("ACE Controller","Desktop controls","09:42","09:50","Shortcut review","Find shortcuts for switching context views.","Use Alt with 1 through 4 to open the four context sections. Escape closes the active view."),
+    archive("Field Notes","Trip planning","13:12","13:16","Walking route","Keep the afternoon walk short.","The riverside route takes about 40 minutes and finishes near the station."),
+    archive("Field Notes","Reading list","10:21","10:24","Reading notes","Pick a topic for the weekend.","The notes point to offline design and local storage."),
+    archive("Studio","Audio controls","09:00","09:09","Playback review","Simplify the playback controls.","Keep pause and resume in the same position so the control is easy to find.")
+  ]};
+}
+
+// Only the sample and user edits live in this prototype's storage key.
+const storageKey = "ace.tasks-design.sample.v1";
+let db;
+try { db = JSON.parse(localStorage.getItem(storageKey)); }
+catch { $("storage").textContent = "Session only"; }
+if (!db?.contexts?.[db.selected]) db = sample();
+const context = () => db.contexts[db.selected];
+const taskList = state => Object.entries(context().tasks).filter(([,t]) => !state || t.state === state);
+const save = () => {
+  try { localStorage.setItem(storageKey, JSON.stringify(db)); }
+  catch { $("storage").textContent = "Session only"; }
+};
+function tick() {
+  const n = ++db.minute;
+  return [Math.floor(n / 60) % 24,n % 60].map(v => String(v).padStart(2,"0")).join(":");
+}
+function log(time,tag,title,note,ref) {
+  context().events.unshift(event(time,tag,title,note,ref));
+}
+let toastTimer;
+function notify(text) {
+  clearTimeout(toastTimer);
+  $("notice").textContent = text;
+  toastTimer = setTimeout(() => $("notice").textContent = "", 2350);
+}
+let mode, preview, railOpen = true, drawer = false, panelOpen = false;
+let panelWidth, route = {tab:1}, trail = [], workFilter = "all", historyFilter = "all";
+let expanded = new Set([context().space]);
+const positions = new Map();
+const onPhone = () => mode === "outer";
+const inDrawer = () => mode !== "desktop" && drawer;
+const overlay = () => inDrawer() || (onPhone() && panelOpen);
+const mobileStep = "ace-design-overlay";
+// A reload starts in chat and has no sheet to dismiss.
+if (history.state === mobileStep) history.replaceState(null,"");
+let closingOverlay = false;
+function syncBack() {
+  if (closingOverlay) return;
+  if (overlay() && history.state !== mobileStep) history.pushState(mobileStep,"");
+  else if (!overlay() && history.state === mobileStep) {
+    closingOverlay = true;
+    history.back();
+  }
+}
+
+function renderShell() {
+  const visible = mode === "desktop" ? railOpen : drawer;
+  $("rail").hidden = !visible;
+  $("shade").hidden = !inDrawer();
+  if (panelOpen && $("panel").hidden) $("panel").classList.add("opening");
+  if (!panelOpen) $("panel").classList.remove("opening");
+  $("panel").hidden = !panelOpen;
+  $("app").classList.toggle("hideTimes",!!db.hideTimes);
+  $("chat").inert = overlay();
+  $("panel").inert = inDrawer();
+  $("app").style.setProperty("--panel", panelWidth ? panelWidth+"px" : "30vw");
+  $("devices").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed",b.dataset.action === "mode:"+mode));
+  const tasks = route.tab === 1;
+  const attention = taskList("waiting").length > 0;
+  const title = tasks ? "Tasks" : "Context";
+  const expanded = panelOpen && tasks;
+  $("chatHead").innerHTML = (visible ? "" : tool("rail","menu","Open workspaces")) +
+    button("overview", `<span class="muted ellipsis">${esc(context().space)}</span>${icon("chevronRight")}<span class="row"><strong class="ellipsis">${esc(context().title)}</strong>${icon("down")}</span>`, "crumb", 'aria-label="Open context overview"') +
+    `<div class="grow"></div>` +
+    button("tasks",icon("list"),"icon"+(attention ? " attention" : ""),
+      `id="tasksButton" aria-label="Tasks" aria-controls="panel" aria-expanded="${expanded}" ${attention?'aria-description="A task needs your input"':""} title="Tasks${attention ? " · Needs your input" : ""}"`);
+  $("panel").toggleAttribute("data-tasks",tasks);
+  $("panel").setAttribute("aria-label",title);
+  $("tabs").hidden = tasks;
+  $("panelHead").innerHTML = (tasks && route.kind ?
+    button("taskList",icon("chevronLeft")+"Tasks","link",'aria-label="Back to tasks"') + '<span class="grow"></span>' :
+    `<h2 class="grow">${title}</h2>`) + tool("panel","close","Close "+title.toLowerCase());
+  // Keep one browser Back step while the outer sheet or drawer is open.
+  syncBack();
+  restoreReading();
+}
+function layout() {
+  const width = document.documentElement.clientWidth;
+  const auto = width >= 1050 ? "desktop" : width >= 700 ? "inner" : "outer";
+  const next = preview || auto;
+  if (mode !== next) {
+    drawer = false;
+    mode = next;
+  }
+  const app = $("app");
+  const minWidth = next === "desktop" ? 1050 : next === "inner" ? 700 : 0;
+  const fit = width < minWidth;
+  const frame = fit || (preview && next !== "desktop" && width >= (next === "inner" ? 864 : 435));
+  $("stage").classList.toggle("framed", !!frame);
+  app.dataset.mode = next;
+  app.style.zoom = fit ? (width - 42) / minWidth : 1;
+  app.style.width = fit ? minWidth+"px" : frame ? (next === "outer" ? "375px" : "824px") : "100%";
+  app.style.maxHeight = frame ? (next === "outer" ? "840px" : "900px") : "none";
+  app.style.minWidth = minWidth+"px";
+  renderShell();
+}
+function renderRail() {
+  const search = $("search").value.toLowerCase().trim();
+  const spaces = [...new Set(db.contexts.map(c => c.space))];
+  $("spaceList").innerHTML = spaces.map((space,s) => {
+    const rows = db.contexts.map((c,i) => ({...c,i})).filter(c => c.space === space && (c.title+" "+space).toLowerCase().includes(search));
+    if (!rows.length) return "";
+    const open = expanded.has(space) || !!search;
+    return button("space:"+s, `${icon("folder")}<span class="grow ellipsis">${esc(space)}</span><small>${rows.length}</small>${icon(open?"down":"chevronRight")}`, "folder", `aria-expanded="${open}"`) +
+      (open ? `<div class="contexts">${rows.map(c => {
+        const pending = Object.values(c.tasks).some(t=>t.state==="waiting");
+        const active = Object.values(c.tasks).some(t=>t.state==="active");
+        return button("context:"+c.i, `<span class="ellipsis">${esc(c.title)}</span>${pending?stateIcon("waiting"):active?stateIcon("active"):""}<small>${pending ? "Needs you · " : ""}${c.events[0].time}</small>`, "context", c.i===db.selected?'aria-current="page"':"");
+      }).join("")}</div>` : "");
+  }).join("") || '<p class="empty">No matching contexts.</p>';
+}
+function trace() {
+  return button("task:connection",`<span class="row">${icon("pulse")}<b>Reconnect trace</b><small>View task</small>${icon("chevronRight")}</span>
+    <span class="flow">${[["phone","Sent"],["host","Saved"],["unplug","Receipt lost"],["check","Retry matched"]].map(([key,label],i) =>
+      `<span class="step ${i===2?"lost":""}"><span class="node">${icon(key)}</span>${label}</span>`).join("")}</span>`,"trace");
+}
+// Keep the same message in view as line lengths change, or follow the end.
+let reading;
+function rememberReading() {
+  const view = $("conversation");
+  if (view.scrollHeight-view.scrollTop-view.clientHeight < 3) {
+    reading = null;
+    return;
+  }
+  const anchor = [...$("thread").querySelectorAll("article")].find(a =>
+    a.offsetTop+a.offsetHeight > view.scrollTop);
+  reading = anchor && {id:anchor.id, offset:view.scrollTop-anchor.offsetTop};
+}
+function restoreReading() {
+  const anchor = reading && $(reading.id);
+  $("conversation").scrollTop = anchor ? anchor.offsetTop + reading.offset : $("conversation").scrollHeight;
+}
+function transcript(bottom = false) {
+  const c = context();
+  $("thread").innerHTML = '<div class="row day">Today</div>' + c.messages.map((m,i) =>
+    `<article id="msg${i}" class="${m.user?"user":""}">
+      <div class="row byline">${m.user?"<strong>You</strong>":mark+"<strong>ACE</strong>"}<time>${m.time}</time></div>
+      <p>${esc(m.text)}</p>${m.ref==="trace" ? trace() : m.ref ? button(m.ref,`View ${esc(m.label||"task")}${icon("arrow")}`,"link") : ""}
+    </article>`).join("");
+  $("draft").value = c.draft || "";
+  resizeDraft();
+  if (bottom) {
+    reading = null;
+    restoreReading();
+  }
+}
+function resizeDraft() {
+  $("draft").style.height = "38px";
+  $("draft").style.height = $("draft").scrollHeight + "px";
+}
+
+
+function taskRow([id,t]) {
+  return entry("task:"+id, stateIcon(t.state), t.goal, t.progress);
+}
+function historyList(events, compact = false) {
+  return `<div class="timeline">${events.map(e =>
+    button("event:"+(context().events.length-1-context().events.indexOf(e)), `<time>${e.time}</time><span class="dot"></span><span class="grow"><b>${esc(e.title)}</b>${compact?"":`<small>${e.tag}</small>`}</span>`,"")).join("")}</div>`;
+}
+function overview() {
+  const {events,memories} = context();
+  const active = taskList("active"), waiting = taskList("waiting"), paused = taskList("paused");
+  const [id,attention] = waiting[0] || [];
+  const objective = memories.objective;
+  const counts = ["active","waiting",...(paused.length ? ["paused"] : []),"done"];
+  const group = active.length ? active : paused.length ? paused : taskList("done").slice(0,2);
+  return `<section>
+    ${objective && !objective.retired ? button("memory:objective",
+      `<span class="eyebrow row">Objective ${icon("chevronRight")}</span><h2>${esc(objective.text)}</h2>`, "focus") : ""}
+    <div class="stats">${counts.map(key => button("work:"+key,
+      `<strong>${taskList(key).length}</strong><small><span class="dot ${key}"></span>${key==="waiting" ? "Waiting" : key==="active" ? "Active" : statuses[key]}</small>`, "")).join("")}</div>
+    </section>
+    ${attention ? `<section class="needs">
+      <div class="eyebrow">${icon("waiting")}Needs your input</div>
+      <h3>${esc(attention.goal)}</h3><p>${esc(attention.progress)}</p>
+      ${button("task:"+id,`Review decision ${icon("arrow")}`,"btn primary")}
+      </section>` : ""}
+    <section>${heading(active.length ? "Active work" : paused.length ? "Paused work" : "Completed work",button("work:all","View all","link"))}
+      ${group.map(taskRow).join("") || '<p class="empty">No tasks here yet.</p>'}</section>
+    <section>${heading("Recent history",button("tab:3","View history","link"))}${historyList(events.slice(0,3),true)}</section>`;
+}
+function filter(id, label, options, value) {
+  return `<select id="${id}" aria-label="${label}">${Object.entries(options).map(([key,text]) =>
+    `<option value="${key}" ${key===value?"selected":""}>${text}</option>`).join("")}</select>`;
+}
+function work() {
+  const matches = Object.keys(statuses).filter(s => workFilter === "all" || workFilter === s || (workFilter==="open" && s!=="done"));
+  const groups = matches.map(s => {
+    const list = taskList(s);
+    return list.length ? `<section class="${s==="waiting"?"attention":""}">${heading(statuses[s])}${list.map(taskRow).join("")}</section>` : "";
+  }).join("");
+  return `<div class="row filter">${filter("workFilter","Filter tasks",{all:"All tasks",open:"Outstanding",...statuses},workFilter)}
+      ${button("new",icon("plus")+"New task")}</div>` + (groups || '<p class="empty">No matching tasks. Choose All tasks to see saved results.</p>');
+}
+function sharedContext(id) {
+  const items = Object.entries(context().memories).filter(([key,m]) =>
+    !m.inferred && !m.retired && (key==="objective" || m.tasks.includes(id)));
+  return `<details class="shared"><summary>Assigned by ACE · Shared context</summary>
+    <p class="record">${esc(context().title)}</p>
+    ${items.map(([key,m])=>memoryRow([key,m])).join("")}
+    ${button("message:0","Show original request"+icon("arrow"),"link")}</details>`;
+}
+function taskDetail(id) {
+  const t = context().tasks[id];
+  const finished = t.state === "done", needs = t.state === "waiting";
+  const labels = {main:"ACE · Main chat",agent:t.agent,user:"You"};
+  const activity = t.log.map(([time,who,note])=>`<div class="update ${who==="user"?"mine":""}">
+    <div class="row speaker">${who==="main"?mark:who==="agent"?icon("branch"):""}<b>${esc(labels[who])}</b><time>${time}</time></div>
+    <p class="plain">${esc(note)}</p></div>`).join("");
+  $("taskHeading").innerHTML = `<div class="row taskMeta ${t.state}">${stateIcon(t.state)}${statuses[t.state]}<span class="muted">${esc(t.agent)}</span></div>
+    <h1>${esc(t.goal)}</h1>`;
+  return `${sharedContext(id)}
+    ${t.runs.length > (finished?1:0) ? `<details><summary>Previous results</summary>${t.runs.slice(0,finished?-1:undefined).reverse().map(r=>`<p class="record">${esc(r)}</p>`).join("")}</details>` : ""}
+    ${activity ? `<section class="activity" aria-label="Task activity">${activity}</section>` : ""}
+    <div class="latest" role="status">
+      <h3 class="${t.state}">${finished?"Result":needs?"Your decision":t.state==="paused"?"Saved position":"Working on"}</h3>
+      <p class="plain">${esc(finished?t.runs.at(-1):t.progress)}</p>
+      ${needs && t.scopeQuestion ? `<div class="row">${button("foldOnly:"+id,"Fold only","btn primary")}${button("include:"+id,"Include desktop")}</div>` : ""}
+      ${t.state==="active" ? `<div class="row">${button("finish:"+id,icon("done")+"Simulate completion","link")}</div>` : ""}
+    </div>`;
+}
+function renderTaskDock() {
+  const dock = $("taskDock");
+  const t = route.kind === "task" && context().tasks[route.id];
+  dock.hidden = !t;
+  if (!t) { dock.replaceChildren(); return; }
+  const id = route.id;
+  if (t.state === "done" || t.state === "paused") {
+    const restart = t.state === "done" ? "continue" : "resume";
+    dock.innerHTML = `<div class="row">${button(restart+":"+id,icon("play")+(restart==="resume"?"Resume":"Continue task"),"btn primary")}</div>`;
+    return;
+  }
+  const waiting = t.state === "waiting";
+  const label = waiting ? "Answer the agent" : "Steer this task";
+  dock.innerHTML = `<form id="steering">
+    <textarea id="instruction" rows="1" maxlength="600" placeholder="${label}…" aria-label="${label}">${esc(t.draft||"")}</textarea>
+    <div class="row">
+      ${waiting ? button("defer:"+id,icon("pause")+"Decide later","link") :
+        (t.lastReply && t.lastReply===clarification(id).reply ?
+          `<small class="row">${icon("check","active")}ACE replied</small>` :
+          button("consult:"+id,icon("prism")+"Ask ACE","link",'title="Have this agent ask the main chat for clarification"'))+
+        button("pause:"+id,icon("pause")+"Pause","link")}
+      <div class="grow"></div>
+      <button aria-label="${waiting?"Send answer":"Send instruction"}" class="primary icon">${icon("send")}</button>
+    </div>
+  </form>`;
+  const input = $("instruction");
+  function size() {
+    input.style.height = "40px";
+    input.style.height = input.scrollHeight+"px";
+    $("steering").querySelector(".primary").disabled = !input.value.trim();
+  }
+  size();
+  input.oninput = () => { t.draft = input.value; size(); save(); };
+  input.onkeydown = e => {
+    if (e.key==="Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      $("steering").requestSubmit();
+    }
+  };
+  $("steering").onsubmit = e => {
+    e.preventDefault();
+    const value = input.value.trim();
+    if (!value) return;
+    t.draft = "";
+    taskAction(waiting?"answer":"steer",id,value);
+    $("instruction").focus({preventScroll:true});
+  };
+}
+function records(list) {
+  return list.slice().reverse().map(([time,note])=>`<div class="record"><small>${esc(time)}</small><p class="plain">${esc(note)}</p></div>`).join("");
+}
+function memoryRow([id,m]) {
+  return entry("memory:"+id,icon(kindIcon[m.kind],"muted"),m.title,m.retired?"Retired":m.inferred?"Inferred · Review":m.text);
+}
+function understanding() {
+  const items = Object.entries(context().memories);
+  const groups = [["Objective","Objective"],["Decision","Decisions"],["Knowledge","Knowledge"],["Preference","Preferences"],["retired","Retired"]];
+  return `<div class="row filter"><small>This context only</small>${button("remember",icon("plus")+"Remember")}</div>` +
+    groups.map(([kind,title]) => {
+      const list = items.filter(([,m]) => m.retired ? kind==="retired" : m.kind===kind);
+      return list.length ? `<section>${heading(title)}${list.map(memoryRow).join("")}</section>` : "";
+    }).join("");
+}
+function memoryDetail(id) {
+  const m = context().memories[id];
+  const chat = typeof m.source === "number";
+  const quote = chat ? context().messages[m.source].text : m.source;
+  const actions = m.retired ? button("restore:"+id,"Restore") :
+    button("edit:"+id,icon("edit")+(m.kind==="Decision"?"Revise":"Correct"),"btn primary")+
+    (m.inferred?button("confirm:"+id,"Confirm"):"")+button("retire:"+id,"Retire");
+  return `<div><small>${m.kind} · ${m.retired?"Retired":m.inferred?"Inferred":"Confirmed"} · This context</small><h1>${esc(m.title)}</h1>
+    <p class="plain">${esc(m.text)}</p></div>
+    <div class="row">${actions}${button("forget:"+id,"Forget","link")}</div>
+    <div>${heading("Why ACE believes this")}<p>${esc(m.why)}</p></div>
+    <div>${heading("Original source")}<blockquote>${esc(quote)}</blockquote>
+    ${chat ? button("message:"+m.source,`Show in conversation ${icon("arrow")}`,"link") : id.startsWith("note") ?
+      "<small>Added directly in Understanding</small>" : "<small>From an earlier conversation</small>"}</div>
+    ${m.tasks.length ? `<div>${heading(m.retired?"Previously used by":"Applies to")}${m.tasks.map(key=>taskRow([key,context().tasks[key]])).join("")}</div>` : ""}
+    ${m.revisions.length ? `<details open><summary>Revision history</summary>${records(m.revisions)}</details>` : ""}`;
+}
+function historyView() {
+  const matches = context().events.filter(e => historyFilter==="all" || e.tag===historyFilter);
+  const days = [false,true].map(yesterday => {
+    const list = matches.filter(e=>e.yesterday===yesterday);
+    return list.length ? `<section>${heading(yesterday?"Yesterday":"Today")}${historyList(list)}</section>` : "";
+  }).join("");
+  return `<div class="filter row">${filter("historyFilter","Filter history",{all:"All events",...Object.fromEntries(eventTags.map(k=>[k,k]))},historyFilter)}</div>` +
+    (days || '<p class="empty">No matching events in this context.</p>');
+}
+function eventDetail(id) {
+  const e = context().events.at(-1-Number(id));
+  const dest = {task:"Open task",memory:"View understanding",message:"Show in conversation"};
+  return `<div><small>${e.yesterday?"Yesterday":"Today"} · ${e.time} · ${e.tag}</small>
+    <h1>${esc(e.title)}</h1></div><p class="plain">${esc(e.note)}</p>
+    ${e.ref ? button(e.ref,dest[e.ref.split(":")[0]]+icon("arrow")) : ""}`;
+}
+const views = [overview,work,understanding,historyView];
+const details = {task:taskDetail,memory:memoryDetail,event:eventDetail};
+function renderPanel(top = 0) {
+  $("taskHeading").hidden = route.kind!=="task";
+  $("taskHeading").replaceChildren();
+  $("taskHeading").scrollTop = 0;
+  $("tabs").innerHTML = sections.map((name,i) => button("tab:"+i,name,"",i===route.tab?'aria-current="page"':"")).join("");
+  const previous = trail.at(-1);
+  const backLabel = previous?.kind ? "Back" : sections[previous?.tab ?? route.tab];
+  const backControl = route.kind==="task" ? "" : button("back",icon("chevronLeft")+backLabel,"link");
+  $("content").innerHTML = route.kind ?
+    `<div class="detail">${backControl}${details[route.kind](route.id)}</div>` : views[route.tab]();
+  renderTaskDock();
+  $("content").scrollTop = route.kind==="task" ? $("content").scrollHeight : top;
+}
+function tab(index, filterValue = "all") {
+  route = {tab:index};
+  trail = [];
+  if (index===1) workFilter = filterValue;
+  if (index===3) historyFilter = filterValue;
+  panelOpen = true;
+  renderShell();
+  renderPanel();
+}
+function inspect(kind,id) {
+  if (kind === "task" && !panelOpen) {
+    workFilter = "all";
+    trail = [{tab:1,top:0}];
+  } else if (route.kind !== kind || route.id !== id) {
+    trail.push({...route,top:$("content").scrollTop});
+  }
+  route = {tab:{task:1,memory:2,event:3}[kind],kind,id};
+  panelOpen = true;
+  renderShell();
+  renderPanel();
+}
+function back() {
+  if (inDrawer()) drawer = false;
+  else if (panelOpen && trail.length) {
+    route = trail.pop();
+    renderPanel(route.top);
+  } else panelOpen = false;
+  renderShell();
+}
+function refresh() {
+  save();
+  renderRail();
+  renderShell();
+  renderPanel();
+}
+function init() {
+  $("devices").innerHTML = Object.entries(viewportNames).map(([key,label]) =>
+    button("mode:"+key,icon(key==="outer"?"phone":key)+`<span>${label}</span>`,"",`aria-label="${label}" title="${label}"`)).join("");
+  document.querySelector("#rail .head").insertAdjacentHTML("beforeend",tool("rail","menu","Close workspaces"));
+  document.querySelector(".search").insertAdjacentHTML("afterbegin",icon("search"));
+  document.querySelector("#rail footer").innerHTML = button("settings",icon("settings")+"Settings","",'aria-haspopup="dialog"');
+  $("composeActions").innerHTML = button("suggest",icon("sparkle")+"Examples"+icon("down"),"", 'id="suggest"') +
+    `<div class="grow"></div>` + tool("dictate","mic","Try sample dictation") +
+    `<button class="icon" id="send" aria-label="Send message">${icon("send")}</button>`;
+  layout();
+  renderRail();
+  transcript(true);
+  renderPanel();
+}
+
+
+// Dialogs never contact a host. The microphone replays a selected example.
+const prompts = [
+  "What’s everyone doing?",
+  "What’s waiting for me?",
+  "Show me outstanding work.",
+  "What did we finish?",
+  "What have we decided?",
+  "What changed today?",
+  "What do you think my preferences are?"
+];
+function modal(title,body,submit,callback) {
+  const dialog = $("modal");
+  dialog.innerHTML = `<form><header class="row"><h2 class="grow" id="dialogTitle">${esc(title)}</h2>${tool("dismiss","close","Close dialog")}</header>
+    ${body}${submit ? `<footer class="row">${button("dismiss","Cancel")}<button class="btn primary">${esc(submit)}</button></footer>` : ""}</form>`;
+  dialog.querySelector("form").onsubmit = e => {
+    e.preventDefault();
+    const fields = new FormData(e.target);
+    for (const field of e.target.querySelectorAll("[required]")) {
+      if (!field.value.trim()) { field.focus(); return; }
+    }
+    dialog.close();
+    callback?.(fields);
+  };
+  dialog.showModal();
+  dialog.querySelector("input,textarea")?.focus();
+}
+function askText(title,label,submit,callback,initial = "",before = "") {
+  modal(title,`${before}<label>${esc(label)}<textarea name="value" maxlength="600" required>${esc(initial)}</textarea></label>`,
+    submit, data => callback(data.get("value").trim()));
+}
+function suggestions(dictation) {
+  modal(dictation ? "Sample dictation" : "Ask about context",
+    `<p>${dictation ? "Pick a phrase to insert into the draft. Your microphone stays off." : "Choose a question to send in this sample chat."}</p>` +
+    prompts.map((text,i)=>entry((dictation?"insert:":"ask:")+i,icon(dictation?"mic":"prism"),text)).join(""));
+}
+function guide() {
+  modal("Explore the prototype",`<p>Everything here is illustrative. Changes stay in this browser when storage is available. Reset restores the original sample.</p>
+    <p><b>Open Tasks</b><br>Tap the bulleted list in the chat header or swipe left from the right side. An amber dot means a task needs you. Swipe right to go back.</p>
+    <p><b>Try a handoff</b><br>Open “Show pending messages immediately” and tap Ask ACE. The agent checks a decision with the main chat. Open “Check sending on both Fold screens” to answer a question yourself.</p>
+    <p><b>Steer a task</b><br>Type in the task panel. ACE can see your instructions and results in this chat’s history. The main draft stays separate.</p>
+    <p><b>Try the Fold</b><br>Switch screens with a task open. Select the same screen twice to return to automatic sizing. Tap the chat title for context and history.</p>
+    <p><b>Shortcuts</b><br>Alt + 1–4 switches sections. / searches contexts. Escape goes back. Drag the desktop panel edge to resize it. Double-click to reset its width.</p>
+    <p>Chat recognises the sample questions and “Remember that…”. No agent, device or microphone is connected.</p>`, "Got it");
+}
+function reset() {
+  modal("Reset sample data?", "<p>This clears your prototype edits, drafts and simulated task results in this browser.</p>", "Reset sample", () => {
+    db = sample();
+    positions.clear();
+    expanded = new Set([context().space]);
+    panelWidth = undefined;
+    railOpen = true;
+    drawer = false;
+    $("search").value = "";
+    route = {tab:1};
+    trail = [];
+    workFilter = historyFilter = "all";
+    panelOpen = false;
+    refresh();
+    transcript(true);
+    notify("Sample restored");
+  });
+}
+function switchContext(i) {
+  const current = db.selected;
+  positions.set(current,reading);
+  db.selected = i;
+  drawer = false;
+  expanded.add(context().space);
+  $("search").value = "";
+  if (current !== i) {
+    route = {tab:1};
+    trail = [];
+    panelOpen = !onPhone() && panelOpen && db.keepOpen !== false;
+    workFilter = historyFilter = "all";
+  }
+  refresh();
+  transcript(true);
+  reading = positions.get(i);
+  restoreReading();
+}
+function settings() {
+  modal("Settings",`<h3>All chats</h3>
+    <label class="setting"><input type="checkbox" name="times" ${db.hideTimes?"":"checked"}>Show times in conversations</label>
+    <label class="setting"><input type="checkbox" name="keepOpen" ${db.keepOpen===false?"":"checked"}>Keep the side panel open when switching chats on wide screens</label>
+    <label>Current chat<input name="name" value="${esc(context().title)}" maxlength="48" required></label>
+    <div class="extras">${entry("help",icon("help"),"Prototype guide")}${entry("reset",icon("refresh"),"Reset sample data")}</div>`,
+    "Save", data => {
+      db.hideTimes = !data.has("times");
+      db.keepOpen = data.has("keepOpen");
+      const name = data.get("name").trim();
+      if (name !== context().title) {
+        context().title = name;
+        log(tick(),"Work","Chat renamed",name);
+      }
+      drawer = false;
+      refresh();
+    });
+}
+function newTask() {
+  askText("New task","What goal should ACE give the agent?","Start task",goal=>{
+    const id = "task"+db.minute;
+    const time = tick();
+    context().tasks[id] = task(goal, "active","Task agent","Reviewing the request from ACE.",
+      "The sample agent reviewed the instruction and recorded the outcome in this chat.",[[time,"main","I’ve assigned this goal and shared the chat objective."]]);
+    log(time,"Work","Task started",goal,"task:"+id);
+    workFilter = "all";
+    refresh();
+    inspect("task",id);
+  });
+}
+
+// The task asks a sample question. ACE uses the current chat's confirmed
+// information, or hands the decision to the user when that source is absent.
+function clarification(id) {
+  const [key,question] = {
+    recovery:["pending","How should the message look before it’s delivered?"],
+    connection:["receipt","Can the host save a message even if we never get a receipt?"],
+    verify:["scope","Which screens should I test?"]
+  }[id] || ["objective","What’s the goal of this chat?"];
+  const source = context().memories["answer"+id] || context().memories[key];
+  return {question,reply:source && !source.retired && !source.inferred ? source.text : null};
+}
+function consult(id,t,time) {
+  const {question,reply} = clarification(id);
+  t.log.push([time,"agent",question]);
+  if (!reply) {
+    t.log.push([time,"main","I can’t confirm that from this chat. I’ll ask you."]);
+    t.progress = question;
+    t.state = "waiting";
+    return "ACE needs your input";
+  }
+  t.log.push([time,"main",reply]);
+  t.lastReply = reply;
+  if (id==="recovery" && !t.steered) t.progress = "Testing the pending state ACE described.";
+  if (id==="connection" && !t.steered) t.progress = "Checking that a lost receipt can’t cause a second send.";
+  return "ACE answered the agent";
+}
+function taskAction(action,id,text) {
+  const t = context().tasks[id];
+  if (action==="continue" && !text) {
+    askText("Continue task","What should the agent do next?","Continue",
+      value => taskAction(action,id,value),"",`<p>${esc(t.goal)} · ${esc(t.agent)}</p>`);
+    return;
+  }
+  const time = tick();
+  let title, tag = "Work";
+  if (action==="consult") {
+    title = consult(id,t,time);
+  } else if (action==="pause" || action==="defer") {
+    title = action==="defer" ? "Decision deferred" : "Task paused";
+    t.beforePause = t.state;
+    t.state = "paused";
+    t.log.push([time,"user",title]);
+  } else if (action==="resume") {
+    title = "Task resumed";
+    t.state = t.beforePause;
+    t.log.push([time,"user",title]);
+  } else if (action==="finish") {
+    title = "Task completed";
+    t.state = "done";
+    const result = t.followup ? `Sample follow-up completed for “${t.followup}”.` : t.result;
+    t.runs.push(result);
+    delete t.followup;
+    t.progress = result;
+    t.log.push([time,"agent","I’ve shared the result with ACE."]);
+  } else {
+    const decision = t.state==="waiting";
+    const continuing = action==="continue";
+    tag = decision ? "Decision" : "Instruction";
+    title = decision ? "Question answered" : continuing ? "Task continued" : "Instruction acknowledged";
+    if (action==="include") text = "Compare the Fold with desktop too.";
+    if (action==="foldOnly") text = "Keep this check on the Fold only.";
+    if (decision) {
+      const {question} = clarification(id);
+      const memoryKey = id==="verify" ? "scope" : "answer"+id;
+      context().memories[memoryKey] = memory("Decision",id==="verify" ? "Screens to verify" : question,text,"You answered the task’s question.",text,[id]);
+      t.scopeQuestion = false;
+      if (action==="include") t.result = "The sample replay showed matching feedback on the Fold and desktop.";
+    }
+    t.steered = true;
+    if (continuing) t.followup = text;
+    t.state = "active";
+    t.progress = action==="include" ? "Comparing the Fold with desktop." :
+      action==="foldOnly" ? "Testing the outer and inner screens on the Fold only." :
+      `Following your instruction · ${text}`;
+    t.log.push([time,"user",text],[time,"agent",decision?"Thanks, I can continue now.":"I’ve picked up your instruction."]);
+  }
+  const note = action==="consult" ? t.log.at(-1)[2] : text || t.progress;
+  log(time,tag,title+" · "+t.goal,note,"task:"+id);
+  refresh();
+}
+function newMemory(text,source) {
+  const id = "note"+db.minute;
+  const title = text.length>48 ? text.slice(0,46)+"…" : text;
+  context().memories[id] = memory("Knowledge",title,text,"You asked ACE to remember this.",source ?? text);
+  log(tick(),"Understanding","Note remembered",text,"memory:"+id);
+  return id;
+}
+function memoryAction(action,id,value) {
+  const m = context().memories[id];
+  if (action==="edit" && !value) {
+    askText(m.kind==="Decision"?"Revise decision":"Correct understanding",m.title,"Save change",
+      text=>memoryAction(action,id,text),m.text);
+    return;
+  }
+  if (action==="forget") {
+    modal("Forget this item?",`<p>Remove “${esc(m.title)}” and its revisions from sample understanding. Original messages and task records stay in the conversation.</p>`,"Forget item",()=>{
+      delete context().memories[id];
+      for (const e of context().events) if (e.ref==="memory:"+id) {
+        e.ref = "";
+        e.note = "This item has been forgotten.";
+      }
+      for (const msg of context().messages) if (msg.ref==="memory:"+id) msg.ref="";
+      log(tick(),"Understanding","Item forgotten","Removed from context understanding.");
+      tab(2);
+      refresh();
+    });
+    return;
+  }
+  const time = tick();
+  const label = {edit:m.kind==="Decision"?"Decision revised":"Understanding corrected",retire:"Item retired",restore:"Item restored",confirm:"Preference confirmed"}[action];
+  m.revisions.push([time,action==="edit"?`Previously ${m.inferred?"inferred":"recorded"} · ${m.text}`:label]);
+  if (action==="retire" || action==="restore") m.retired = action==="retire";
+  else {
+    m.inferred = false;
+    m.why = action==="edit" ? "You supplied this wording in a correction." : "You confirmed this preference.";
+    if (value) {
+      m.text = value;
+      if (id.startsWith("note")) m.title = value.length>48 ? value.slice(0,46)+"…" : value;
+    }
+  }
+  log(time,m.kind==="Decision"?"Decision":"Understanding",label+" · "+m.title,m.text,"memory:"+id);
+  refresh();
+  notify(label);
+}
+function showMessage(id) {
+  if (onPhone()) { panelOpen = false; renderShell(); }
+  const article = $("msg"+id);
+  article.scrollIntoView({block:"center"});
+  article.classList.remove("highlight");
+  void article.offsetWidth;
+  article.classList.add("highlight");
+}
+
+// A few deterministic conversation routes keep the prototype fully offline.
+function answer(text) {
+  const q = text.toLowerCase();
+  const c = context();
+  const list = s => taskList(s).map(([,t])=>t.goal+" — "+t.progress).join("\n");
+  const remembered = text.match(/^remember\s+(?:that\s+)?(.+)/is);
+  if (remembered) {
+    const id = newMemory(remembered[1],c.messages.length-1);
+    return ["I’ve saved this in the current sample context.","memory:"+id,"note"];
+  }
+  if (/wait|block|need.*input/.test(q)) return [list("waiting")||"Nothing is waiting for your input.","work:waiting","waiting work"];
+  if (/outstanding|unfinished/.test(q)) return [[list("active"),list("waiting"),list("paused")].filter(Boolean).join("\n")||"All tasks are complete.","work:open","outstanding work"];
+  if (/finish|complet|done/.test(q)) return [list("done")||"No tasks have finished yet.","work:done","completed work"];
+  if (/chang|history|yesterday/.test(q)) {
+    const data = c.events.filter(e=>e.yesterday===q.includes("yesterday"));
+    return [data.map(e=>`${e.time}  ${e.title}`).slice(0,5).join("\n")||"No changes in that period.","tab:3","history"];
+  }
+  if (/decid|decision|prefer|understand|objective|remember/.test(q)) {
+    const kind = /decid|decision/.test(q)?"Decision":q.includes("prefer")?"Preference":q.includes("objective")?"Objective":null;
+    const notes = Object.values(c.memories).filter(m=>!m.retired && (!kind || kind===m.kind));
+    return [notes.map(m=>`${m.inferred?"Inferred":"Confirmed"} · ${m.text}`).join("\n")||"There are no matching notes here.","tab:2","understanding"];
+  }
+  const found = taskList().find(([,t])=>q.includes(t.goal.toLowerCase()));
+  if (found) return [found[1].progress,"task:"+found[0],"task"];
+  if (/everyone|doing|active|work|agents|tasks/.test(q)) return [[list("waiting"),list("active")].filter(Boolean).join("\n") || "No tasks are running. You can still review saved results.","work:all","tasks"];
+  return ["This offline demo can show work, decisions and history. Try “What’s waiting for me?” or choose a sample question.","overview","overview"];
+}
+function send(text,fromMenu = false) {
+  if (!text) { suggestions(false); return; }
+  const c = context();
+  if (!fromMenu) c.draft = "";
+  c.messages.push(message(tick(),text,true));
+  const [reply,ref,label] = answer(text);
+  c.messages.push({...message(tick(),reply,false,ref),label});
+  save();
+  renderRail();
+  transcript(true);
+  if (/^(open|show)\b/i.test(text) || (!onPhone() && (fromMenu || /^remember\b/i.test(text)))) act(ref);
+}
+
+
+function act(command) {
+  const [action,id] = command.split(":");
+  switch (action) {
+    case "mode": {
+      // Tapping the selected device returns to automatic sizing.
+      preview = preview===id ? null : id;
+      layout();
+      $("stage").scrollLeft = 0;
+      if (!preview) notify("Following the window size");
+      break;
+    }
+    case "rail":
+      if (mode === "desktop") railOpen = !railOpen;
+      else drawer = !drawer;
+      renderShell();
+      break;
+    case "space": {
+      const space = [...new Set(db.contexts.map(c=>c.space))][id];
+      if (expanded.has(space)) expanded.delete(space);
+      else expanded.add(space);
+      $("search").value = "";
+      renderRail();
+      break;
+    }
+    case "context": switchContext(+id); break;
+    case "tasks":
+      if (panelOpen && route.tab===1 && !route.kind && workFilter==="all") {
+        panelOpen = false;
+        renderShell();
+      } else tab(1);
+      break;
+    case "taskList":
+      if (trail.at(-1)?.tab===1 && !trail.at(-1).kind) back();
+      else tab(1);
+      break;
+    case "panel": panelOpen = false; renderShell(); break;
+    case "overview": tab(0); break;
+    case "tab": tab(+id); break;
+    case "work": tab(1,id); break;
+    case "task": case "event": case "memory": inspect(action,id); break;
+    case "message": showMessage(id); break;
+    case "back": back(); break;
+    case "help": $("modal").close(); guide(); break;
+    case "reset": $("modal").close(); reset(); break;
+    case "settings": settings(); break;
+    case "new": newTask(); break;
+    case "pause": case "resume": case "consult": case "foldOnly": case "include": case "defer": case "continue": case "finish":
+      taskAction(action,id);
+      break;
+    case "retire": case "restore": case "forget": case "confirm": case "edit":
+      memoryAction(action,id);
+      break;
+    case "remember":
+      askText("Remember in this context","What should ACE remember?","Remember", text=>{
+        const key = newMemory(text);
+        refresh();
+        inspect("memory",key);
+      });
+      break;
+    case "dismiss": $("modal").close(); break;
+    case "dictate": case "suggest": suggestions(action==="dictate"); break;
+    case "ask": $("modal").close(); send(prompts[id],true); break;
+    case "insert":
+      $("modal").close();
+      $("draft").value = [$("draft").value, prompts[id]].filter(Boolean).join(" ");
+      $("draft").dispatchEvent(new Event("input"));
+      $("draft").focus();
+      break;
+  }
+}
+document.addEventListener("click",e=>{
+  const target = e.target.closest("[data-action]");
+  if (!target) return;
+  const action = target.dataset.action;
+  act(action);
+  if (!e.detail && !$("modal").open && !target.isConnected) {
+    (document.querySelector(`[data-action="${action}"]`) || (panelOpen ? $("content") : $("draft"))).focus({preventScroll:true});
+  }
+});
+$("search").oninput = renderRail;
+$("content").onchange = e=>{
+  if (e.target.id==="workFilter") workFilter = e.target.value;
+  if (e.target.id==="historyFilter") historyFilter = e.target.value;
+  renderPanel();
+  $(e.target.id).focus();
+};
+$("draft").oninput = () => {
+  context().draft = $("draft").value;
+  resizeDraft();
+  save();
+};
+$("composer").onsubmit = e => {
+  e.preventDefault();
+  send($("draft").value.trim());
+};
+$("draft").onkeydown = e => {
+  if (e.key==="Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    $("composer").requestSubmit();
+  }
+};
+document.addEventListener("keydown",e=>{
+  if ($("modal").open) return;
+  if (e.key==="Escape") {
+    if (e.target === $("search") && e.target.value) return;
+    if (inDrawer() || panelOpen) back();
+    return;
+  }
+  if (e.altKey && /^[1-4]$/.test(e.key)) {
+    e.preventDefault();
+    drawer = false;
+    tab(Number(e.key)-1);
+    $("content").focus();
+  }
+  if (e.key==="/" && !e.ctrlKey && !e.metaKey && !e.target.matches("input,textarea,select")) {
+    e.preventDefault();
+    if ($("rail").hidden) act("rail");
+    $("search").focus();
+  }
+});
+function resizePanel(width) {
+  panelWidth = Math.round(Math.min(600,$("app").clientWidth*.49,Math.max(354,width)));
+  $("app").style.setProperty("--panel",panelWidth+"px");
+  restoreReading();
+}
+$("resize").onpointerdown = e=>{
+  e.preventDefault();
+  $("resize").setPointerCapture(e.pointerId);
+};
+$("resize").onpointermove = e=>{
+  if ($("resize").hasPointerCapture(e.pointerId)) {
+    const bounds = $("app").getBoundingClientRect();
+    resizePanel((bounds.right-e.clientX)*$("app").clientWidth/bounds.width);
+  }
+};
+$("resize").ondblclick = ()=>{ panelWidth = undefined; renderShell(); };
+$("resize").onkeydown = e=>{
+  if (["ArrowRight","ArrowLeft"].includes(e.key)) {
+    e.preventDefault();
+    resizePanel($("panel").offsetWidth+(e.key==="ArrowLeft"?18:-18));
+  }
+};
+// Leave vertical reading, pinch zoom and text editing to the browser.
+// Start inside the right side of chat so Android's edge gesture isn't required.
+let swipe;
+$("app").addEventListener("touchstart",e=>{
+  swipe = null;
+  if (inDrawer() || e.touches.length!==1 || e.target.closest("textarea,input,select,#resize")) return;
+  const touch = e.touches[0];
+  const opening = !panelOpen && e.target.closest("#chat");
+  const closing = panelOpen && e.target.closest("#panel");
+  if (!opening && !closing) return;
+  const bounds = $("chat").getBoundingClientRect();
+  if (opening && bounds.right-touch.clientX > Math.min(200,bounds.width*.45)) return;
+  swipe = {x:touch.clientX,y:touch.clientY,open:!!opening};
+},{passive:true});
+// Keep the browser from navigating back a second time on a panel swipe.
+$("app").addEventListener("touchmove",e=>{
+  if (!swipe || !e.cancelable || e.touches.length!==1) return;
+  const touch = e.touches[0];
+  const dx = (touch.clientX-swipe.x)*(swipe.open?-1:1);
+  if (dx>0 && Math.abs(touch.clientY-swipe.y)<=dx*.6) e.preventDefault();
+},{passive:false});
+$("app").addEventListener("touchcancel",()=>{swipe=null;},{passive:true});
+$("app").addEventListener("touchend",e=>{
+  if (!swipe) return;
+  const {x,y,open} = swipe;
+  swipe = null;
+  const end = e.changedTouches[0];
+  const distance = (end.clientX-x)*(open?-1:1);
+  if (distance < 55 || Math.abs(end.clientY-y) > distance*.6) return;
+  if (open) tab(1);
+  else back();
+},{passive:true});
+$("conversation").addEventListener("scroll",rememberReading);
+window.addEventListener("popstate",()=>{
+  if (closingOverlay) {
+    closingOverlay = false;
+    syncBack();
+  } else if (overlay()) back();
+});
+window.addEventListener("resize",()=>{
+  layout();
+  resizeDraft();
+  restoreReading();
+});
+init();
+
+</script>
+</body>
+</html>
