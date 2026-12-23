@@ -2,19 +2,35 @@
 **/*.rs.bk
 *.pdb
 .DS_Store
+node_modules/
+__pycache__/
+
+# Local host data, recordings and credentials
 .ace/
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
 *.wav
 .env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.key
+*.pem
+
+# Generated Android and iOS files
 android/build/
-android/ace-controller.apk
+android/*.apk
 android/*.apk.idsig
-# Local captures include a pairing link or host address.
-/docs/screenshots/ace-host-qr.png
-/docs/screenshots/ace-pairing.png
 ios/Resources/ui/
 ios/Resources/Assets.xcassets/AppIcon.appiconset/icon.png
 ios/AceController.xcodeproj/
 ios/build/
+
+# Local captures include a pairing link or host address.
+/docs/screenshots/ace-host-qr.png
+/docs/screenshots/ace-pairing.png

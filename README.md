@@ -55,6 +55,8 @@ The Android app and desktop browsers with a writable file picker support downloa
 
 **Run** beside a completed `bash`, `sh` or `shell` block starts the whole script immediately in a new Bash terminal in the chat’s workspace. Review the script before tapping. It runs with your host account’s permissions. The terminal shows the output and exit code. Use **Chat** to return to the conversation.
 
+Scroll back through up to 5,000 lines of terminal output. Choose **Jump to latest output** to resume following the live session.
+
 Use **Paste** in the terminal header to insert clipboard text. If your browser blocks clipboard access, long-press in the text field or use Ctrl+V or ⌘V, then select **Paste into terminal**.
 
 Choose a provider, model and thinking level below the draft. Use **Profiles** to save settings or make a profile the default for new contexts. The **Permissions** picker works the same way in chat, profiles, schedules and standalone loops.
@@ -145,7 +147,6 @@ ACE handles short corrections like “Use blue instead” locally. The main chat
 Expand **Sent to subagent** or **Subagent progress** to follow a task. Open **Thinking** for the provider’s public reasoning summary, when available. **Tool calls** shows each call’s text result, timing, status and exit code. Results appear as calls finish, both here and in **View full task**. Completion checks have a separate timeline. Older calls and tools without text results may have no saved output. Plain-text providers only supply reply text.
 
 ACE saves up to 16 KiB of result text per call for the latest 96 steps per pass. Your device fetches the results when you open **Tool calls**. Results can include sensitive file contents or logs. ACE masks common credentials, but the filter can miss secrets. Only pair devices you trust. ACE excludes raw arguments and private reasoning from the timeline and keeps activity, summaries and tool output out of future prompts.
-
 
 Choose **View full task** from a progress update or select a goal in **Tasks**. Type directly in the task to steer the assigned agent or continue a finished task. Each task has a separate local draft. Use the back arrow to switch goals or **Show in chat** to jump to the original request.
 
@@ -246,9 +247,26 @@ cargo build --release --features ace-voice/vulkan                    # AMD / Int
 cargo build --release                                                # Universal lean build (CPU + remote/local TTS bridge)
 ```
 
+## Local prototypes
+
+- [Browser Handoff](docs/browser-handoff.md) lets a designated local viewer take over an isolated Brave or Chromium tab, complete a simulated sign-in and return control to a waiting task. This Linux demo is off by default. Use only the practice code and keep real credentials out of the demo.
+- Open [the Tasks design study](docs/context-prototype/index.html) from a local checkout to try the phone, unfolded and desktop layouts with sample conversations. Run `node docs/context-prototype/verify.cjs` to check the offline interactions.
+
 ## Chat verification
 
+Run the commands from the repository root. For the local browser suites, install Chromium and make Playwright available to Node. Build a test host and point the suites at it with the following commands.
+
+```sh
+cargo build --locked --bin ace
+export ACE_TEST_BIN="$PWD/target/debug/ace"
+```
+
 - `cargo test --workspace --locked` runs the Rust tests.
+- `node tests/tasks.cjs`, `node tests/orchestrator.cjs` and `node tests/subagent-approvals.cjs` exercise task navigation, consultation, approvals and resuming work.
+- `node tests/context-archive.cjs` checks archival and restoration. `node tests/chat-stream.cjs` checks live updates and draft handling.
+- `node tests/navigation-cache.cjs` checks cached navigation and recovery over HTTP and WebRTC. The WebRTC checks need a network interface in addition to loopback.
+- `node tests/terminal-scroll.cjs` checks scrollback, touch gestures, keyboard paging and live output.
+- `node tests/browser-handoff.cjs` checks the isolated practice session, explicit handback, revocation and shutdown. See the [Linux demo prerequisites](docs/browser-handoff.md#try-it-locally).
 - `node tests/pwa.cjs` uses temporary loopback HTTPS, OpenSSL and Playwright Chromium to check pairing, Home Screen startup, updates, offline recovery and revocation. Optional `zbarimg` decodes the rendered QR. Set `ACE_TEST_BIN` to select the host binary. Set `ACE_TEST_BEFORE_BIN` to an earlier PWA build to test an upgrade between two releases.
 - `node tests/sidebar-status.cjs` checks sidebar indicators, manual and automatic reads, cross-device updates and persistence after restart. Set `ACE_TEST_PEER=1` for WebRTC.
 - `node tests/needs-input.cjs` checks the needs-input locator banner, cross-pagination jump, superseded badges, inline and Context details dismissal, cross-device sync and approval replay rejection.
