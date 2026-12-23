@@ -1,5 +1,5 @@
 import { confirmMode, display, jobModes, key, targetOf } from "./profiles.js";
-import { api, LOOP_PRESETS, syncSavedLoopMenu } from "./chat.js";
+import { api, canSetLoopTimeout, LOOP_PRESETS, setLoopTimeout, syncSavedLoopMenu } from "./chat.js";
 import { activeWorkspaces, defaultWorkspacePath } from "./workspaces.js";
 
 const $ = (id) => document.getElementById(id);
@@ -16,7 +16,8 @@ const path = (item, action = "") => `loop-configs/${item.id}${action}?revision=$
 const summary = (cfg) => [
   LOOP_PRESETS[cfg.methodology].label,
   cfg.infinite ? "Infinite" : cfg.max_iterations === 1 ? "1 iteration" : `Up to ${cfg.max_iterations} iterations`,
-].join(" · ");
+  cfg.iteration_timeout_minutes && `${cfg.iteration_timeout_minutes} min per iteration`,
+].filter(Boolean).join(" · ");
 
 function showMessage(el, message) {
   el.textContent = message;
@@ -99,7 +100,8 @@ function selectProvider(target) {
 }
 
 function changeProvider() {
-  selectProvider(loopAgents.find((a) => key(a) === provider.value) || { provider: provider.value });
+  const a = loopAgents.find((a) => key(a) === provider.value);
+  selectProvider(a ? { ...a, mode: supportsTargets ? a.suggested_mode || null : null } : { provider: provider.value });
 }
 
 function selectWorkspace(path = "") {
@@ -145,6 +147,7 @@ function edit(item, cfg = item?.config) {
   pending = item;
   editor.reset();
   selectWorkspace(cfg?.workspace_path);
+  setLoopTimeout($("loopTimeout"), cfg?.iteration_timeout_minutes);
   $("loopFormTitle").textContent = item ? "Edit configuration" : "New configuration";
   if (cfg) {
     $("loopName").value = item ? cfg.name : copyName(cfg.name);
@@ -173,6 +176,7 @@ function readConfig() {
     verify_command: $("loopVerify").value.trim() || null,
     infinite: $("loopInfinite").checked,
     max_iterations: $("loopInfinite").checked ? null : $("loopMaxIter").valueAsNumber,
+    iteration_timeout_minutes: Number($("loopTimeout").value) || null,
     breaker_threshold: $("loopBreaker").valueAsNumber,
     cooldown_secs: $("loopCooldown").valueAsNumber,
     adversarial_review: $("loopReview").checked,
@@ -241,6 +245,7 @@ export function initLoopConfigs(refreshRuns) {
     const cfg = readConfig();
     if (!cfg.name) throw Error("Enter a configuration name.");
     if (workspace.value === "custom" && !cfg.workspace_path) throw Error("Enter a workspace path.");
+    if (!canSetLoopTimeout(cfg.iteration_timeout_minutes)) throw Error("Update the ACE host to set a time limit per iteration.");
     if (!confirmMode(cfg, pending?.config)) return;
     const saved = await api(pending ? path(pending) : "loop-configs", cfg, pending ? "PUT" : "POST");
     if (!saved?.id) throw Error("Update the ACE host to save configurations.");

@@ -63,8 +63,11 @@ struct Pending {
 }
 
 pub struct Permissions {
+    #[cfg(unix)]
+    pub browser: std::sync::OnceLock<mpsc::Sender<super::browser::Task>>,
     entries: Mutex<Vec<Pending>>,
     events: broadcast::Sender<ServerEvent>,
+    deny_all: bool,
 }
 
 pub(super) struct Ticket {
@@ -82,9 +85,29 @@ impl Drop for Ticket {
 impl Permissions {
     pub fn new(events: broadcast::Sender<ServerEvent>) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(unix)]
+            browser: Default::default(),
             entries: Mutex::new(Vec::new()),
             events,
+            deny_all: false,
         })
+    }
+
+    /// Non-interactive broker that rejects every ACP tool permission request
+    /// without surfacing banners or blocking on user approval.
+    pub fn deny_all() -> Arc<Self> {
+        let (events, _) = broadcast::channel(1);
+        Arc::new(Self {
+            #[cfg(unix)]
+            browser: Default::default(),
+            entries: Mutex::new(Vec::new()),
+            events,
+            deny_all: true,
+        })
+    }
+
+    pub fn is_deny_all(&self) -> bool {
+        self.deny_all
     }
 
     // Never put a capability, path or command on the public event bus.

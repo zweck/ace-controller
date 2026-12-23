@@ -63,11 +63,6 @@ async function run() {
     if (process.env.ACE_CONTROL_SHOTS) await page.screenshot({path:process.env.ACE_CONTROL_SHOTS+"/"+name+".png", animations:"disabled"});
   };
   await shot("saved");
-  page.once("dialog", d => d.dismiss());
-  await full.click();
-  assert.equal(await page.inputValue("#chatMode"), "auto");
-  assert.equal(await saved(), "auto");
-  page.once("dialog", d => d.accept());
   await full.click();
   await page.waitForSelector('#turnOptions [data-permission="full"][aria-pressed=true]');
   assert.equal(await saved(), "full-access");
@@ -79,21 +74,33 @@ async function run() {
   await page.waitForSelector('#turnOptions [data-permission="ask"][aria-pressed=true]');
   assert.equal(await saved(), "default");
   await shot("ask");
-  console.log("PASS saved sandbox, cancel, explicit full access, reload and return to Ask");
+  console.log("PASS saved sandbox, Don’t ask switch, reload and return to Ask");
+  // Verify all built-in providers default to Don't ask (even after switching a chat to Ask
+  // or with legacy localStorage settings) while remembering effort and keeping saved chats intact.
+  await page.evaluate(() => {
+    localStorage.setItem("ace.settings.codex", JSON.stringify({ provider: "codex", mode: "dontAsk", effort: "high" }));
+    localStorage.setItem("ace.settings.claude_code", JSON.stringify({ provider: "claude_code", mode: "acceptEdits" }));
+  });
   await page.click("#tune");
   const mode = page.locator("#profileMode");
   const ask = page.locator('#profileDialog [data-permission="ask"]');
   const allow = page.locator('#profileDialog [data-permission="full"]');
   for (const [id, askId, fullId] of cases) {
     await page.selectOption("#profileAgent", id);
-    assert.equal(await allow.getAttribute("aria-pressed"), "false", id);
+    assert.equal(await mode.inputValue(), fullId, id);
+    assert.equal(await allow.getAttribute("aria-pressed"), "true", id);
     assert.equal(await ask.isDisabled(), !askId, id);
+    if (id === "codex") {
+      assert.equal(await page.inputValue("#profileEffort"), "high");
+    }
     if (askId) {
       await ask.click();
       assert.equal(await mode.inputValue(), askId, id);
+      assert.equal(await allow.getAttribute("aria-pressed"), "false", id);
     }
     await allow.click();
     assert.equal(await mode.inputValue(), fullId, id);
+    assert.equal(await allow.getAttribute("aria-pressed"), "true", id);
     assert.match(await page.innerText("#modeHelp"), /Full access/);
     assert.ok(await page.locator("#profileDialog").evaluate(e => e.scrollWidth <= e.clientWidth));
     if (id === "codex") {
@@ -104,14 +111,24 @@ async function run() {
       assert.equal(await allow.getAttribute("aria-pressed"), "false");
     }
   }
-  for (const id of ["@named","@other"]) {
-    await page.selectOption("#profileAgent",id);
-    assert.ok(await allow.isHidden());
-    assert.ok(await mode.isVisible());
-  }
+  await page.selectOption("#profileAgent", "@named");
+  assert.equal(await mode.inputValue(), "auto");
+  assert.ok(await allow.isHidden());
+  assert.ok(await mode.isVisible());
+  await page.selectOption("#profileAgent", "@other");
+  assert.equal(await mode.inputValue(), "");
+  assert.ok(await allow.isHidden());
+  assert.ok(await mode.isVisible());
   assert.equal(await saved(),"default");
+  await page.keyboard.press("Escape");
+  // Starting a brand-new chat defaults to Don't ask even when the previous chat was Ask.
+  await page.click("#historyButton");
+  await page.click("#newButton");
+  await open();
+  assert.equal(await page.inputValue("#chatMode"), "full-access");
+  assert.equal(await full.getAttribute("aria-pressed"), "true");
   assert.deepEqual(errors, []);
-  console.log("PASS all 11 permission mappings, Pi limitation, no full access carry-over, native and custom launchers");
+  console.log("PASS all 11 permission mappings default to Don’t ask, new chat reset, Pi limitation, native and custom launchers");
 }
 run().catch(e=>{console.error(e);process.exitCode=1}).finally(async()=>{
   if (browser) await browser.close();

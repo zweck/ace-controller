@@ -5,10 +5,12 @@ mod loop_configs;
 mod media;
 mod pairing;
 mod peer;
+mod pwa;
 pub mod server;
 pub mod state;
 pub mod static_ui;
 mod terminals;
 mod uploads;
 
+pub use pwa::PwaOptions;
 pub use server::{DaemonOptions, run_daemon};

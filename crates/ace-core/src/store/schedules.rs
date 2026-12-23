@@ -47,7 +47,11 @@ pub struct Schedule {
     #[serde(default)]
     pub run_now: bool,
     pub workspace_id: i64,
+    /// Settings of the parent chat (or the new chat for fresh schedules).
     pub target: ChatTarget,
+    /// Optional per-schedule agent. Older attached jobs inherit the chat's routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_target: Option<ChatTarget>,
     pub name: String,
     pub prompt: String,
     pub cron: Option<String>,
@@ -104,7 +108,7 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
 }
 
 impl Schedule {
-    fn due_ms(&self) -> Option<i64> {
+    pub(super) fn due_ms(&self) -> Option<i64> {
         if self.run_now {
             return Some(0);
         }
@@ -119,6 +123,8 @@ impl Schedule {
         )
     }
 }
+
+type ScheduledContext = (Schedule, String, bool, Option<ChatTarget>);
 
 impl AceStore {
     pub fn create_schedule(&self, job: &Schedule, new_chat: Option<&Chat>) -> Result<()> {
@@ -141,10 +147,11 @@ impl AceStore {
         Ok(())
     }
 
-    pub fn scheduled_contexts(&self) -> Result<Vec<(Schedule, String)>> {
+    pub fn scheduled_contexts(&self) -> Result<Vec<ScheduledContext>> {
         let db = self.conn.lock();
         let mut stmt = db.prepare_cached(
-            "SELECT s.data, coalesce(c.title,'') FROM schedules s LEFT JOIN chats c ON c.id=s.chat_id
+            "SELECT s.data, coalesce(c.title,''), coalesce(c.archived,0) != 0, c.subagent_target
+             FROM schedules s LEFT JOIN chats c ON c.id=s.chat_id
              ORDER BY s.due_ms IS NULL, s.due_ms, s.rowid DESC",
         )?;
         let mut rows = stmt.query([])?;
@@ -153,6 +160,11 @@ impl AceStore {
             items.push((
                 serde_json::from_str(&row.get::<_, String>(0)?)?,
                 row.get(1)?,
+                row.get(2)?,
+                row.get::<_, Option<String>>(3)?
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?,
             ));
         }
         Ok(items)
@@ -226,8 +238,10 @@ impl AceStore {
         let db = self.conn.lock();
         let mut stmt = db.prepare_cached(
             "SELECT r.chat_id,r.request_id,u.created_at,m.status,r.manual,
-                r.archive AND EXISTS(SELECT 1 FROM archived_schedule_chats a WHERE a.chat_id=r.chat_id),m.error
-             FROM schedule_runs r JOIN messages u ON u.chat_id=r.chat_id AND u.request_id=r.request_id AND u.role='user'
+                (c.archived != 0) OR (r.archive AND EXISTS(SELECT 1 FROM archived_schedule_chats a WHERE a.chat_id=r.chat_id)),m.error
+             FROM schedule_runs r
+             JOIN chats c ON c.id=r.chat_id
+             JOIN messages u ON u.chat_id=r.chat_id AND u.request_id=r.request_id AND u.role='user'
              JOIN messages m ON m.id=(SELECT max(x.id) FROM messages x WHERE x.chat_id=r.chat_id AND x.request_id=r.request_id)
              WHERE r.schedule_id=?1 ORDER BY u.id DESC LIMIT 50")?;
         let mut rows = stmt.query([id.to_string()])?;
@@ -278,7 +292,7 @@ mod tests {
                     revision INTEGER NOT NULL, due_ms INTEGER, data TEXT NOT NULL);
                 CREATE INDEX schedule_due ON schedules(due_ms);").unwrap();
             conn.execute(
-                "INSERT INTO chats VALUES(?, 'Old chat', ?, '/tmp', NULL, ?)",
+                "INSERT INTO chats(id, title, target, workspace_path, worktree_path, updated_at) VALUES(?, 'Old chat', ?, '/tmp', NULL, ?)",
                 params![
                     chat.to_string(),
                     data["target"].to_string(),
@@ -303,6 +317,7 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         let job = &jobs[0];
         assert_eq!(job.kind, ScheduleKind::Subagent);
+        assert!(job.run_target.is_none());
         assert_eq!(
             (job.chat_id, job.id, job.request_id, job.revision),
             (Some(chat), id, request, 7)

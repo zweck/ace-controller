@@ -23,6 +23,9 @@ const reply = [
   "[Recording](recording.mp4)",
   "[Missing](absent.txt) · [Hidden](.secret.md) · [Blocked](escape.txt)",
   "[Unsafe](javascript:alert) [Custom](intent://test) [Credentials](https://admin@example.invalid/) [Remote](//example.invalid)",
+  "| Task | Status | Details | Time |\n| --- | --- | --- | ---: |\n" +
+    "| Messages | Ready | Display a pending message immediately and check delivery after a reconnect. | 1 min |",
+  "| Device | Build |\n| --- | --- |\n| Fold | Stable |",
 ].join("\n\n");
 let server, browser;
 
@@ -76,6 +79,15 @@ async function test() {
   await pg.goto(host);
   const guide = pg.getByRole("link", { name: "Guide" });
   await guide.waitFor();
+  const [wide, compact] = await pg.locator(".message-body table").evaluateAll(tables => tables.map(table => ({
+    widths: Array.from(table.rows[0].cells, cell => cell.offsetWidth),
+    overflow: table.scrollWidth - table.clientWidth,
+  })));
+  assert(wide.widths.every(width => width >= 90), JSON.stringify(wide));
+  assert(wide.overflow > 0, "Wide tables should scroll horizontally on a phone");
+  assert.equal(compact.overflow, 0);
+  assert(await pg.locator("#scrollback").evaluate(el => el.scrollWidth === el.clientWidth));
+  console.log("PASS Markdown column widths and table-only overflow");
   assert.equal(await pg.locator(".message-body a").count(), 2);
   assert.deepEqual(outside, []);
   assert.deepEqual(reads, []);

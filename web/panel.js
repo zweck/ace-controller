@@ -20,13 +20,11 @@ const sheetBtn = $("composerOptionsBtn");
 
 const tabs = Array.from(panelTabs.querySelectorAll("[role=tab]"));
 panelTabs.style.setProperty("--seg-count", String(tabs.length));
-const mobile = matchMedia("(max-width: 929px)");
 let activeTab = "host";
 let activeIdx = 0;
 let onDrawerClose = null;
 let lastPanelTrigger = panelButton;
 let panelDrag = null;
-let panelOpenDrag = null;
 let sheetDrag = null;
 let settlePanelTimer;
 
@@ -64,7 +62,6 @@ export function selectPanelTab(tab, { scrollTop = true } = {}) {
 
 function settlePanel(open, { duration } = {}) {
   panelDrag = null;
-  panelOpenDrag = null;
   clearTimeout(settlePanelTimer);
   panelRoot.classList.remove("dragging");
   panelRoot.style.removeProperty("--panel-p");
@@ -96,6 +93,7 @@ function settlePanel(open, { duration } = {}) {
 }
 
 export function openPanel(tab = activeTab, { trigger = panelButton, scrollTop = true } = {}) {
+  $("taskDialog").close();
   lastPanelTrigger = trigger || panelButton;
   selectPanelTab(tab, { scrollTop });
   settlePanel(true);
@@ -233,106 +231,132 @@ panel.addEventListener("lostpointercapture", (e) => {
   if (e.target === panel && e.pointerId === panelDrag?.id) cancelPanelDrag();
 });
 
-// Swipe-left from the main screen on touch layouts (clear of Android's right-edge back gesture)
-// to open the Right Settings & Ops panel symmetrically opposite the Workspaces drawer.
-viewPrism.addEventListener("pointerdown", (e) => {
-  if (!mobile.matches || e.pointerType !== "touch") return;
-  if (!e.isPrimary) {
-    if (panelOpenDrag?.moving) settlePanel(false);
-    panelOpenDrag = null;
-    return;
-  }
-  if (
-    isPanelOpen() ||
-    isComposerSheetOpen() ||
-    viewPrism.classList.contains("drawer") ||
-    viewPrism.classList.contains("dragging") ||
-    document.querySelector("dialog[open]")
-  )
-    return;
-  if (
-    e.target.closest(
-      ".workspace-terminal, .compose-area, .voice-chips, pre, table, a, .copy, .run-code, input, select, textarea",
-    ) ||
-    !window.getSelection()?.isCollapsed
-  )
-    return;
-  const width = panel.offsetWidth;
-  if (!width) return;
-  panelOpenDrag = {
-    id: e.pointerId,
-    x0: e.clientX,
-    y0: e.clientY,
-    lastX: e.clientX,
-    lastT: e.timeStamp,
-    vx: 0,
-    width,
-    moving: false,
-  };
-});
+// Drag the real task list (or the selected task) so updates, scroll position
+// and drafts survive reversing direction. Keep the dialog mounted through exit.
+const tasks = $("taskDialog");
+let swipe;
+let taskSettle;
 
-viewPrism.addEventListener("pointermove", (e) => {
-  if (panelOpenDrag?.id !== e.pointerId) return;
-  if (viewPrism.classList.contains("dragging")) {
-    panelOpenDrag = null;
+// Chromium can consume the next tap to stop a native fling. Only suppress
+// touch scrolling after the horizontal drag wins over scrolling or zooming.
+function preventTaskFling(e) {
+  if (e.cancelable && e.touches.length === 1) e.preventDefault();
+}
+
+function clearTaskSwipe() {
+  swipe = null;
+  viewPrism.removeEventListener("touchmove", preventTaskFling);
+}
+
+function finishTaskSlide(open) {
+  taskSettle = null;
+  viewPrism.classList.remove("task-sliding");
+  viewPrism.style.removeProperty("--task-p");
+  viewPrism.style.removeProperty("--task-dur");
+  if (!open) {
+    tasks.classList.add("task-instant-close");
+    tasks.close();
+    void tasks.offsetHeight;
+    tasks.classList.remove("task-instant-close");
+  }
+}
+
+function settleTasks(open) {
+  const gesture = swipe;
+  clearTaskSwipe();
+  if (!gesture?.moving) return;
+  if (!tasks.open) return finishTaskSlide(false);
+  if (open !== gesture.open) haptic();
+  // Read the last dragged position before enabling transitions, including
+  // when the final move and lift arrive in the same frame.
+  const revealed = (innerWidth - tasks.getBoundingClientRect().left) / gesture.width;
+  const remaining = open ? 1 - revealed : revealed;
+  viewPrism.style.setProperty("--task-dur", Math.round(120 + remaining * 160) + "ms");
+  viewPrism.style.setProperty("--task-p", open ? "1" : "0");
+  const settle = taskSettle = { open };
+  Promise.allSettled(tasks.getAnimations().map((a) => a.finished)).then(() => {
+    if (taskSettle === settle) finishTaskSlide(open);
+  });
+}
+
+viewPrism.addEventListener("pointerdown", (e) => {
+  if (e.pointerType !== "touch") return;
+  if (!e.isPrimary) {
+    if (swipe) settleTasks(swipe.open);
     return;
   }
-  const dx = e.clientX - panelOpenDrag.x0;
-  if (!panelOpenDrag.moving) {
-    const dy = e.clientY - panelOpenDrag.y0;
-    if (Math.max(Math.abs(dx), Math.abs(dy)) < 10) return;
-    if (dx >= 0 || Math.abs(dx) < Math.abs(dy) * 1.3 || !window.getSelection()?.isCollapsed) {
-      panelOpenDrag = null;
+  if (isPanelOpen() || isComposerSheetOpen() ||
+      viewPrism.classList.contains("drawer") || document.querySelector("dialog[open]:not(#taskDialog)") ||
+      e.target.closest("#history, .workspace-terminal, .compose-area, #taskComposer, .voice-chips, pre, table, a, input, select, textarea") ||
+      !window.getSelection()?.isCollapsed) return;
+  if (tasks.open ? !tasks.contains(e.target) : e.clientX < innerWidth * 0.5) return;
+  swipe = { id: e.pointerId, x: e.clientX, y: e.clientY, open: taskSettle?.open ?? tasks.open,
+    lastX: e.clientX, lastT: e.timeStamp, vx: 0 };
+});
+viewPrism.addEventListener("pointermove", (e) => {
+  if (swipe?.id !== e.pointerId) return;
+  const dx = e.clientX - swipe.x;
+  if (!swipe.moving) {
+    const dy = Math.abs(e.clientY - swipe.y);
+    if (Math.max(Math.abs(dx), dy) < 10) return;
+    if ((swipe.open ? dx : -dx) < dy * 1.3 || !window.getSelection()?.isCollapsed ||
+        (!taskSettle && tasks.open !== swipe.open) || document.querySelector("dialog[open]:not(#taskDialog)")) {
+      swipe = null;
       return;
     }
-    viewPrism.setPointerCapture(e.pointerId);
-    panelOpenDrag.moving = true;
-    panelRoot.classList.add("dragging");
+    // Catch a panel still settling at its visible edge. Capture on the dialog
+    // itself so a refresh of the task rows can't turn a drag into a tap.
+    swipe.start = tasks.open ? innerWidth - tasks.getBoundingClientRect().left : 0;
+    taskSettle = null;
+    viewPrism.classList.add("task-sliding");
+    viewPrism.style.removeProperty("--task-dur");
+    if (!tasks.open) {
+      viewPrism.style.setProperty("--task-p", "0");
+      $("tasksButton").click();
+    }
+    tasks.setPointerCapture(e.pointerId);
+    swipe.width = tasks.getBoundingClientRect().width;
+    swipe.moving = true;
+    viewPrism.addEventListener("touchmove", preventTaskFling, { passive: false });
   }
-  const dt = Math.max(1, e.timeStamp - panelOpenDrag.lastT);
-  panelOpenDrag.vx = panelOpenDrag.vx * 0.6 + ((e.clientX - panelOpenDrag.lastX) / dt) * 0.4;
-  panelOpenDrag.lastX = e.clientX;
-  panelOpenDrag.lastT = e.timeStamp;
-
-  const rawP = -dx / panelOpenDrag.width;
-  const p = Math.max(0, Math.min(1, rawP));
-  const over = rawP > 1 ? 14 * Math.tanh(((rawP - 1) * panelOpenDrag.width) / 90) : 0;
-  panelRoot.style.setProperty("--panel-p", p.toFixed(4));
-  panelRoot.style.setProperty("--panel-over", over.toFixed(1) + "px");
+  const dt = Math.max(1, e.timeStamp - swipe.lastT);
+  swipe.vx = (dt < 90 ? swipe.vx * 0.5 : 0) + (e.clientX - swipe.lastX) / dt * 0.5;
+  swipe.lastX = e.clientX;
+  swipe.lastT = e.timeStamp;
+  const p = Math.max(0, Math.min(1, (swipe.start - dx) / swipe.width));
+  viewPrism.style.setProperty("--task-p", p.toFixed(4));
 });
-
 viewPrism.addEventListener("pointerup", (e) => {
-  if (panelOpenDrag?.id !== e.pointerId) return;
-  if (!panelOpenDrag.moving) {
-    panelOpenDrag = null;
+  if (swipe?.id !== e.pointerId) return;
+  if (!swipe.moving) {
+    swipe = null;
     return;
   }
-  const p = parseFloat(panelRoot.style.getPropertyValue("--panel-p")) || 0;
-  const v = panelOpenDrag.vx;
-  const open = v < -0.42 || p > 0.3;
-  const remaining = open ? 1 - p : p;
-  const baseMs = open ? 300 : 230;
-  const speed = 1 / (1 + Math.abs(v) * 0.8);
-  const duration = Math.round(Math.max(145, Math.min(320, baseMs * (0.45 + 0.55 * remaining) * speed)));
-  settlePanel(open, { duration });
+  const dx = e.clientX - swipe.x;
+  // A short flick should finish the slide, but a pause loses momentum.
+  const flick = Math.abs(dx) >= 40 && e.timeStamp - swipe.lastT < 90 && Math.abs(swipe.vx) > 0.45;
+  const open = flick ? swipe.vx < 0 : (swipe.start - dx) / swipe.width > (swipe.open ? 0.68 : 0.32);
+  settleTasks(open);
 });
-
-const cancelPanelOpenDrag = () => {
-  if (panelOpenDrag?.moving) settlePanel(false);
-  else panelOpenDrag = null;
-};
-viewPrism.addEventListener("pointercancel", cancelPanelOpenDrag);
-viewPrism.addEventListener("lostpointercapture", (e) => {
-  if (e.target === viewPrism && e.pointerId === panelOpenDrag?.id) cancelPanelOpenDrag();
+viewPrism.addEventListener("pointercancel", (e) => {
+  if (swipe?.id === e.pointerId) settleTasks(swipe.open);
 });
-window.addEventListener("blur", () => {
+tasks.addEventListener("lostpointercapture", (e) => {
+  if (e.target === tasks && swipe?.id === e.pointerId) settleTasks(swipe.open);
+});
+tasks.addEventListener("close", () => {
+  if (!tasks.open) cancelTaskSlide();
+});
+function cancelTaskSlide() {
+  if (swipe?.moving || taskSettle) finishTaskSlide(taskSettle?.open ?? swipe.open);
+  clearTaskSwipe();
+}
+function cancelGestures() {
   cancelPanelDrag();
-  cancelPanelOpenDrag();
-});
-window.addEventListener("resize", () => {
-  cancelPanelDrag();
-  cancelPanelOpenDrag();
-});
+  cancelTaskSlide();
+}
+window.addEventListener("blur", cancelGestures);
+window.addEventListener("resize", cancelGestures);
 
 // Swipe-down to dismiss mobile Composer Options bottom sheet
 sheet.addEventListener("pointerdown", (e) => {
@@ -386,7 +410,7 @@ window.addEventListener("keydown", (event) => {
     else openPanel(activeTab, { trigger: panelButton });
     return;
   }
-  if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
+  if (event.key !== "Escape" || document.querySelector("dialog:modal")) return;
   if (isComposerSheetOpen()) {
     event.preventDefault();
     closeComposerSheet({ restoreFocus: true });

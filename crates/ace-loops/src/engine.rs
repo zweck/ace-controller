@@ -31,6 +31,28 @@ enum ControlSignal {
     Stop,
 }
 
+fn execution_minutes(provider: &AgentProviderKind, configured: Option<u16>) -> u16 {
+    configured.unwrap_or(match provider {
+        AgentProviderKind::Antigravity => 30,
+        _ => 5,
+    })
+}
+
+// Keep the wall-clock deadline separate from the provider's inactivity watchdog.
+// The provider owns cleanup of its child process and any outstanding approvals.
+async fn iteration_stop(
+    control: &mut watch::Receiver<ControlSignal>,
+    minutes: u16,
+) -> anyhow::Result<()> {
+    tokio::select! {
+        biased;
+        _ = control.wait_for(|s| *s != ControlSignal::Run) => Ok(()),
+        _ = tokio::time::sleep(Duration::from_secs(u64::from(minutes) * 60)) => {
+            anyhow::bail!("Agent reached the {minutes}-minute iteration limit")
+        }
+    }
+}
+
 /// Opinionated Perpetual Loop & Methodology Engine.
 /// Implements Ralph fresh-context loops, deterministic verify gates, adversarial reviews,
 /// context hygiene handoffs, circuit breakers, and compounding repository memory.
@@ -82,6 +104,30 @@ impl LoopEngine {
             .count()
     }
 
+    /// Edit only a suspended run. Resume remains a separate, explicit action.
+    pub fn set_iteration_timeout(
+        &self,
+        id: Uuid,
+        minutes: Option<u16>,
+        on_update: &LoopEventCallback,
+    ) -> anyhow::Result<Option<PerpetualLoop>> {
+        let mut loops = self.loops.lock();
+        let Some(lp) = loops
+            .get_mut(&id)
+            .filter(|lp| matches!(lp.status, LoopStatus::Paused | LoopStatus::TrippedBreaker))
+        else {
+            return Ok(None);
+        };
+        let mut updated = lp.clone();
+        updated.config.iteration_timeout_minutes = minutes;
+        updated.updated_at = Utc::now();
+        self.store.upsert_loop(&updated)?;
+        *lp = updated.clone();
+        drop(loops);
+        on_update(updated.clone());
+        Ok(Some(updated))
+    }
+
     pub fn start_loop(
         self: &Arc<Self>,
         id: Uuid,
@@ -105,12 +151,11 @@ impl LoopEngine {
             updated_at: now,
         };
 
+        let (tx, rx) = watch::channel(ControlSignal::Run);
+        self.controls.lock().insert(lp.id, tx);
         self.loops.lock().insert(lp.id, lp.clone());
         let _ = self.store.upsert_loop(&lp);
         on_update(lp.clone());
-
-        let (tx, rx) = watch::channel(ControlSignal::Run);
-        self.controls.lock().insert(lp.id, tx);
 
         let engine = Arc::clone(self);
         let loop_id = lp.id;
@@ -124,10 +169,7 @@ impl LoopEngine {
     }
 
     pub fn pause(&self, id: Uuid, on_update: &LoopEventCallback) -> Option<PerpetualLoop> {
-        if let Some(tx) = self.controls.lock().get(&id) {
-            let _ = tx.send(ControlSignal::Pause);
-        }
-        self.set_status(id, LoopStatus::Paused, on_update)
+        self.interrupt(id, LoopStatus::Paused, on_update)
     }
 
     pub fn resume(
@@ -137,39 +179,46 @@ impl LoopEngine {
         on_log: LoopLogCallback,
         on_memory: MemoryCallback,
     ) -> Option<PerpetualLoop> {
-        if let Some(tx) = self.controls.lock().get(&id) {
-            let _ = tx.send(ControlSignal::Run);
-            return self.set_status(id, LoopStatus::Running, &on_update);
-        }
-
-        // Loop was restored from SQLite after restart — respawn its task cleanly
-        let updated = {
+        // Reserve the task before publishing Running. Replayed Resume requests
+        // must not bypass cooldown, duplicate a task or undo a Stop.
+        let (updated, rx) = {
+            let mut controls = self.controls.lock();
             let mut guard = self.loops.lock();
             let lp = guard.get_mut(&id)?;
+            if matches!(lp.status, LoopStatus::Running | LoopStatus::Stopped) {
+                return Some(lp.clone());
+            }
+            let rx = if matches!(lp.status, LoopStatus::Paused | LoopStatus::WaitingApproval)
+                && let Some(tx) = controls.get(&id)
+                && tx.send(ControlSignal::Run).is_ok()
+            {
+                None
+            } else {
+                let (tx, rx) = watch::channel(ControlSignal::Run);
+                controls.insert(id, tx);
+                lp.consecutive_failures = 0;
+                Some(rx)
+            };
             lp.status = LoopStatus::Running;
-            lp.consecutive_failures = 0;
             lp.updated_at = Utc::now();
-            lp.clone()
+            (lp.clone(), rx)
         };
         let _ = self.store.upsert_loop(&updated);
         on_update(updated.clone());
 
-        let (tx, rx) = watch::channel(ControlSignal::Run);
-        self.controls.lock().insert(id, tx);
-        let engine = Arc::clone(self);
-        tokio::spawn(async move {
-            engine
-                .run_loop_task(id, rx, on_update, on_log, on_memory)
-                .await;
-        });
+        if let Some(rx) = rx {
+            let engine = Arc::clone(self);
+            tokio::spawn(async move {
+                engine
+                    .run_loop_task(id, rx, on_update, on_log, on_memory)
+                    .await;
+            });
+        }
         Some(updated)
     }
 
     pub fn stop(&self, id: Uuid, on_update: &LoopEventCallback) -> Option<PerpetualLoop> {
-        if let Some(tx) = self.controls.lock().remove(&id) {
-            let _ = tx.send(ControlSignal::Stop);
-        }
-        self.set_status(id, LoopStatus::Stopped, on_update)
+        self.interrupt(id, LoopStatus::Stopped, on_update)
     }
 
     pub fn pause_all(&self, on_update: &LoopEventCallback) -> usize {
@@ -202,18 +251,33 @@ impl LoopEngine {
         n
     }
 
-    fn set_status(
+    fn interrupt(
         &self,
         id: Uuid,
         status: LoopStatus,
         on_update: &LoopEventCallback,
     ) -> Option<PerpetualLoop> {
+        let controls = self.controls.lock();
         let mut guard = self.loops.lock();
         let lp = guard.get_mut(&id)?;
+        if matches!(
+            lp.status,
+            LoopStatus::Completed | LoopStatus::Stopped | LoopStatus::TrippedBreaker
+        ) {
+            return Some(lp.clone());
+        }
+        if let Some(tx) = controls.get(&id) {
+            let _ = tx.send(if status == LoopStatus::Paused {
+                ControlSignal::Pause
+            } else {
+                ControlSignal::Stop
+            });
+        }
         lp.status = status;
         lp.updated_at = Utc::now();
         let cloned = lp.clone();
         drop(guard);
+        drop(controls);
         let _ = self.store.upsert_loop(&cloned);
         on_update(cloned.clone());
         Some(cloned)
@@ -274,7 +338,10 @@ impl LoopEngine {
         on_memory: MemoryCallback,
     ) {
         loop {
-            let sig = *ctrl_rx.borrow();
+            if ctrl_rx.has_changed().is_err() {
+                break;
+            }
+            let sig = *ctrl_rx.borrow_and_update();
             match sig {
                 ControlSignal::Stop => break,
                 ControlSignal::Pause => {
@@ -336,6 +403,8 @@ impl LoopEngine {
             // Stage 2: EXECUTE
             self.update_loop(loop_id, |lp| lp.stage = LoopStage::Execute, &on_update);
 
+            let limit =
+                execution_minutes(&target.provider, snapshot.config.iteration_timeout_minutes);
             let exec_result = if !matches!(
                 target.provider,
                 AgentProviderKind::Shell | AgentProviderKind::Conductor
@@ -351,19 +420,6 @@ impl LoopEngine {
                 };
                 // Stop or Pause revokes an open review. A human denial or expiry
                 // should not run verification or start a new attempt on its own.
-                let limit = if target.provider == AgentProviderKind::Antigravity {
-                    30
-                } else {
-                    5
-                };
-                let stop = async {
-                    tokio::select! {
-                        _ = ctrl_rx.wait_for(|s| *s != ControlSignal::Run) => Ok(()),
-                        _ = tokio::time::sleep(Duration::from_secs(limit * 60)) => {
-                            anyhow::bail!("Agent reached the {limit}-minute iteration limit")
-                        }
-                    }
-                };
                 match ace_agents::chat::run_iteration(
                     Path::new(&snapshot.config.workspace_path),
                     &composed_prompt,
@@ -371,13 +427,17 @@ impl LoopEngine {
                     launcher.as_ref(),
                     review,
                     Default::default(),
-                    stop,
+                    iteration_stop(&mut ctrl_rx, limit),
                 )
                 .await
                 {
                     Ok(Some(answer)) => StepOutcome {
                         ok: true,
-                        summary: tail_line(answer.as_bytes()),
+                        summary: if answer.trim().is_empty() {
+                            format!("{} exited without a response", target.provider)
+                        } else {
+                            tail_line(answer.as_bytes())
+                        },
                     },
                     Ok(None) => continue,
                     Err(error) if error.is::<ace_agents::chat::ReviewClosed>() => {
@@ -402,15 +462,21 @@ impl LoopEngine {
                     },
                 }
             } else {
-                execute_local_iteration(
-                    &target.provider,
-                    &snapshot.config.workspace_path,
-                    &composed_prompt,
-                )
-                .await
+                tokio::select! {
+                    biased;
+                    stop = iteration_stop(&mut ctrl_rx, limit) => match stop {
+                        Ok(()) => continue,
+                        Err(error) => StepOutcome { ok: false, summary: error.to_string() },
+                    },
+                    result = execute_local_iteration(
+                        &target.provider,
+                        &snapshot.config.workspace_path,
+                        &composed_prompt,
+                    ) => result,
+                }
             };
-            if *ctrl_rx.borrow() == ControlSignal::Stop {
-                break;
+            if *ctrl_rx.borrow() != ControlSignal::Run {
+                continue;
             }
 
             on_log(
@@ -426,13 +492,20 @@ impl LoopEngine {
             self.update_loop(loop_id, |lp| lp.stage = LoopStage::Verify, &on_update);
 
             let verify_result = if let Some(cmd) = &snapshot.config.verify_command {
-                run_verify_command(cmd, &snapshot.config.workspace_path).await
+                tokio::select! {
+                    biased;
+                    _ = ctrl_rx.changed() => continue,
+                    result = run_verify_command(cmd, &snapshot.config.workspace_path) => result,
+                }
             } else {
                 StepOutcome {
                     ok: exec_result.ok,
                     summary: "No explicit verify command; relying on execution exit status".into(),
                 }
             };
+            if *ctrl_rx.borrow() != ControlSignal::Run {
+                continue;
+            }
 
             on_log(
                 loop_id,
@@ -454,12 +527,9 @@ impl LoopEngine {
                 );
                 let stat = diff_stat(&snapshot.config.workspace_path);
                 review_note = if stat.is_empty() {
-                    "Adversarial review: clean tree verified.".into()
+                    "Review found no diff statistics.".into()
                 } else {
-                    format!(
-                        "Adversarial review checked diff: {}",
-                        stat.replace('\n', "; ")
-                    )
+                    format!("Review of unstaged changes: {}", stat.replace('\n', "; "))
                 };
                 on_log(
                     loop_id,
@@ -478,21 +548,41 @@ impl LoopEngine {
                 &on_update,
             );
 
-            let summary = format!(
+            let limit_reached = !cycle_passed
+                && !snapshot.config.infinite
+                && snapshot
+                    .config
+                    .max_iterations
+                    .is_some_and(|max| next_iter >= max);
+            let mut summary = format!(
                 "Iter #{}: {} | {} {}",
                 next_iter, exec_result.summary, verify_result.summary, review_note
             );
+            if limit_reached {
+                summary.push_str("Iteration limit reached without a passing cycle.");
+            }
             // Passing tests alone don't prove that the agent finished its work.
             let lesson = if exec_result.ok {
                 verify_result.summary.clone()
             } else {
                 format!("Agent execution failed. {}", verify_result.summary)
             };
+            // Keep provider diagnostics in this loop's handoff, not in the
+            // repository-wide Markdown memory available to unrelated tasks.
+            let diagnostic = if exec_result.ok {
+                String::new()
+            } else {
+                format!(" {}", exec_result.summary)
+            };
+            let outcome = if cycle_passed {
+                "PASS"
+            } else if limit_reached {
+                "FAILED"
+            } else {
+                "RETRY"
+            };
             let handoff = format!(
-                "Last cycle #{} ({}) -> {}. Keep changes minimal, verify early, avoid repeating failed paths.",
-                next_iter,
-                if cycle_passed { "PASS" } else { "RETRY" },
-                lesson
+                "Last cycle #{next_iter} ({outcome}) -> {lesson}.{diagnostic} Keep changes minimal, verify early, avoid repeating failed paths."
             );
 
             let duration_ms = iter_start.elapsed().as_millis() as u64;
@@ -505,29 +595,37 @@ impl LoopEngine {
                 duration_ms,
             );
 
-            // Stage 6: DISTILL MEMORY (every failure or every 3rd passing cycle)
+            // Stage 6: DISTILL MEMORY (every failure or every 3rd passing cycle,
+            // skipping identical recent lessons to avoid duplicate memory churn).
             if !cycle_passed || next_iter == 1 || next_iter % 3 == 0 {
-                self.update_loop(
-                    loop_id,
-                    |lp| lp.stage = LoopStage::DistillMemory,
-                    &on_update,
-                );
-                let entry = MemoryEntry {
-                    id: Uuid::new_v4(),
-                    workspace_path: snapshot.config.workspace_path.clone(),
-                    category: if cycle_passed {
-                        "verified_pattern".into()
-                    } else {
-                        "pitfall".into()
-                    },
-                    title: format!("{} #{}", snapshot.config.name, next_iter),
-                    lesson,
-                    source_loop_id: Some(loop_id),
-                    created_at: Utc::now(),
+                let category = if cycle_passed {
+                    "verified_pattern"
+                } else {
+                    "pitfall"
                 };
-                let _ = self.store.add_memory(&entry);
-                let _ = append_workspace_memory_md(&snapshot.config.workspace_path, &entry);
-                on_memory(entry);
+                let normalized = lesson.trim();
+                let duplicate = memories.iter().take(5).any(|m| {
+                    m.category == category && m.lesson.trim() == normalized
+                });
+                if !duplicate {
+                    self.update_loop(
+                        loop_id,
+                        |lp| lp.stage = LoopStage::DistillMemory,
+                        &on_update,
+                    );
+                    let entry = MemoryEntry {
+                        id: Uuid::new_v4(),
+                        workspace_path: snapshot.config.workspace_path.clone(),
+                        category: category.into(),
+                        title: format!("{} #{}", snapshot.config.name, next_iter),
+                        lesson,
+                        source_loop_id: Some(loop_id),
+                        created_at: Utc::now(),
+                    };
+                    let _ = self.store.add_memory(&entry);
+                    let _ = append_workspace_memory_md(&snapshot.config.workspace_path, &entry);
+                    on_memory(entry);
+                }
             }
 
             // Evaluate Circuit Breaker & Continuation Policy
@@ -539,7 +637,10 @@ impl LoopEngine {
                 snapshot.consecutive_failures + 1
             };
 
-            if consecutive_failures >= snapshot.config.breaker_threshold.max(1) {
+            if limit_reached {
+                next_status = LoopStatus::Stopped;
+                should_stop = true;
+            } else if consecutive_failures >= snapshot.config.breaker_threshold.max(1) {
                 next_status = LoopStatus::TrippedBreaker;
                 should_stop = true;
                 on_log(
@@ -550,16 +651,9 @@ impl LoopEngine {
                         snapshot.config.name, consecutive_failures
                     ),
                 );
-            } else if !snapshot.config.infinite {
-                if cycle_passed {
-                    next_status = LoopStatus::Completed;
-                    should_stop = true;
-                } else if let Some(max_i) = snapshot.config.max_iterations {
-                    if next_iter >= max_i {
-                        next_status = LoopStatus::Completed;
-                        should_stop = true;
-                    }
-                }
+            } else if !snapshot.config.infinite && cycle_passed {
+                next_status = LoopStatus::Completed;
+                should_stop = true;
             }
 
             self.update_loop(
@@ -589,7 +683,14 @@ impl LoopEngine {
             }
         }
 
-        self.controls.lock().remove(&loop_id);
+        // A breaker can be resumed from the terminal event before we unwind.
+        let mut controls = self.controls.lock();
+        if controls
+            .get(&loop_id)
+            .is_some_and(|tx| tx.subscribe().same_channel(&ctrl_rx))
+        {
+            controls.remove(&loop_id);
+        }
     }
 }
 
@@ -614,30 +715,46 @@ fn compose_fresh_prompt(lp: &PerpetualLoop, iter: u32, memories: &[MemoryEntry])
         }
     };
 
-    let mem_block: String = memories
-        .iter()
-        .take(5)
-        .map(|m| format!("- [{}] {}: {}", m.category, m.title, m.lesson))
-        .collect::<Vec<_>>()
-        .join("\n");
-
     let handoff = lp
         .handoff_digest
         .as_deref()
-        .unwrap_or("First iteration — no prior handoff.");
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    format!(
-        "{}\nITERATION: #{}\nGOAL: {}\nPRIOR HANDOFF: {}\nCOMPOUNDING REPO MEMORY:\n{}",
-        methodology_directive,
-        iter,
-        lp.config.goal,
-        handoff,
-        if mem_block.is_empty() {
-            "(none yet)"
-        } else {
-            &mem_block
-        }
-    )
+    // Skip lessons already shown in PRIOR HANDOFF and deduplicate repeated entries.
+    let mut seen = std::collections::HashSet::new();
+    let mem_lines: Vec<String> = memories
+        .iter()
+        .filter_map(|m| {
+            let lesson = m.lesson.trim();
+            if lesson.is_empty() {
+                return None;
+            }
+            if handoff.is_some_and(|h| h.contains(lesson)) {
+                return None;
+            }
+            if !seen.insert((m.category.as_str(), lesson)) {
+                return None;
+            }
+            Some(format!("- [{}] {}: {}", m.category, m.title, lesson))
+        })
+        .take(5)
+        .collect();
+
+    // Keep the static methodology + goal first for provider prefix caching across iterations.
+    let mut out = format!(
+        "{methodology_directive}\nGOAL: {}\nITERATION: #{iter}",
+        lp.config.goal
+    );
+    if let Some(h) = handoff {
+        out.push_str("\nPRIOR HANDOFF: ");
+        out.push_str(h);
+    }
+    if !mem_lines.is_empty() {
+        out.push_str("\nCOMPOUNDING REPO MEMORY:\n");
+        out.push_str(&mem_lines.join("\n"));
+    }
+    out
 }
 
 async fn execute_local_iteration(
@@ -656,30 +773,14 @@ async fn execute_local_iteration(
     debug_assert_eq!(*provider, AgentProviderKind::Shell);
     let binary = "sh";
     let args = ["-lc", prompt];
-    let out = tokio::time::timeout(
-        Duration::from_secs(300),
-        Command::new(binary)
-            .args(args)
-            .current_dir(workspace)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-
-    let out = match out {
-        Ok(res) => res,
-        Err(_) => {
-            return StepOutcome {
-                ok: false,
-                summary: format!(
-                    "Active Watchdog terminated hung '{}' iteration after 300s timeout",
-                    binary
-                ),
-            };
-        }
-    };
+    let out = Command::new(binary)
+        .args(args)
+        .current_dir(workspace)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await;
 
     match out {
         Ok(o) if o.status.success() => {
@@ -748,9 +849,10 @@ async fn run_verify_command(cmd_str: &str, workspace: &str) -> StepOutcome {
             summary: format!("Verify `{}` passed", cmd_str),
         },
         Ok(o) => {
-            let err = tail_line(&o.stderr);
-            let out_t = tail_line(&o.stdout);
-            let detail = if !err.is_empty() { err } else { out_t };
+            let mut detail = verify_failure(&o.stderr, &o.stdout);
+            if detail.is_empty() {
+                detail = o.status.to_string();
+            }
             StepOutcome {
                 ok: false,
                 summary: format!("Verify `{}` failed: {}", cmd_str, detail),
@@ -761,6 +863,36 @@ async fn run_verify_command(cmd_str: &str, workspace: &str) -> StepOutcome {
             summary: format!("Verify command error: {}", e),
         },
     }
+}
+
+fn verify_failure(stderr: &[u8], stdout: &[u8]) -> String {
+    // Cargo's last line can be just an OS error or a rerun hint. Keep
+    // the cause and failing test name without copying the entire build log.
+    let mut detail = tail_line(stderr);
+    if detail.is_empty() {
+        return tail_line(stdout);
+    }
+    if let Some(process) = String::from_utf8_lossy(stderr)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with("could not execute process "))
+        && !detail.starts_with("could not execute process ")
+    {
+        detail = format!(
+            "{} | {detail}",
+            process.chars().take(240).collect::<String>()
+        );
+    }
+    if detail.contains("test failed")
+        && let Some(test) = String::from_utf8_lossy(stdout)
+            .lines()
+            .find(|line| line.starts_with("test ") && line.ends_with(" ... FAILED"))
+    {
+        detail.push_str(" | ");
+        detail.extend(test.chars().take(240));
+    }
+    detail
 }
 
 fn tail_line(bytes: &[u8]) -> String {
@@ -790,4 +922,206 @@ fn append_workspace_memory_md(workspace: &str, entry: &MemoryEntry) -> std::io::
         entry.lesson
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    async fn run_once(check: &str, stop_at_verify: bool) -> Arc<LoopEngine> {
+        let engine = Arc::new(LoopEngine::new(
+            Arc::new(AceStore::open_in_memory().unwrap()),
+            Vec::new(),
+            |_, _| String::new(),
+            Permissions::deny_all(),
+            Box::new(|_| unreachable!()),
+        ));
+        let id = Uuid::new_v4();
+        let dir = std::env::temp_dir().join(format!("ace-verify-{id}"));
+        std::fs::create_dir(&dir).unwrap();
+        let state = engine.clone();
+        let (events, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        engine.start_loop(
+            id,
+            PerpetualLoopConfig {
+                name: "Verification".into(),
+                goal: "Check the workspace".into(),
+                workspace_path: dir.display().to_string(),
+                target: ChatTarget::from_mode(AgentProviderKind::Conductor, None),
+                methodology: MethodologyPreset::PlanExecuteReview,
+                verify_command: Some(check.into()),
+                infinite: false,
+                max_iterations: Some(1),
+                iteration_timeout_minutes: None,
+                breaker_threshold: 3,
+                cooldown_secs: 2,
+                context_hygiene_pct: 65,
+                adversarial_review: false,
+                isolate_worktree: false,
+            },
+            Arc::new(move |lp| {
+                if stop_at_verify && lp.stage == LoopStage::Verify {
+                    let noop: LoopEventCallback = Arc::new(|_| {});
+                    state.stop(id, &noop).unwrap();
+                }
+                events.send(lp).unwrap();
+            }),
+            Arc::new(|_, _, _| {}),
+            Arc::new(|_| {}),
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while updates.recv().await.is_some() {}
+        })
+        .await
+        .unwrap();
+        let ran = dir.join("ran").exists();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!ran, "Stop must prevent starting verification");
+        engine
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_final_verification_keeps_the_cause_and_cannot_be_replayed() {
+        let engine = run_once(
+            r#"echo "error: test failed" >&2
+               echo "Caused by:" >&2
+               echo "  could not execute process $PWD/missing-runner" >&2
+               echo "Caused by:" >&2
+               echo "  No such file or directory (os error 2)" >&2
+               exit 101"#,
+            false,
+        )
+        .await;
+        let lp = engine.store.list_loops().unwrap().pop().unwrap();
+        assert_eq!(lp.status, LoopStatus::Stopped);
+        let digest = lp.handoff_digest.unwrap();
+        assert!(digest.contains("could not execute process /"));
+        assert!(digest.contains("No such file or directory"));
+        assert!(!digest.contains("RETRY"));
+        let retried = engine
+            .resume(
+                lp.id,
+                Arc::new(|_| {}),
+                Arc::new(|_, _, _| {}),
+                Arc::new(|_| {}),
+            )
+            .unwrap();
+        assert_eq!(retried.status, LoopStatus::Stopped);
+        assert!(engine.controls.lock().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_before_verify_skips_command_and_success_memory() {
+        let engine = run_once("touch ran", true).await;
+        let lp = engine.store.list_loops().unwrap().pop().unwrap();
+        assert_eq!(lp.status, LoopStatus::Stopped);
+        assert!(engine.store.list_iterations(lp.id).unwrap().is_empty());
+        assert!(engine.store.list_memory(None).unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn execution_deadline_preserves_defaults_and_honours_overrides() {
+        use AgentProviderKind::{Antigravity, Codex, Shell};
+        for (provider, configured, expected) in [
+            (Codex, None, 5),
+            (Antigravity, None, 30),
+            (Shell, None, 5),
+            (Codex, Some(30), 30),
+            (Antigravity, Some(1), 1),
+            (Shell, Some(120), 120),
+        ] {
+            let (_tx, mut rx) = watch::channel(ControlSignal::Run);
+            let start = tokio::time::Instant::now();
+            let minutes = execution_minutes(&provider, configured);
+            let error = iteration_stop(&mut rx, minutes).await.unwrap_err();
+            assert_eq!(start.elapsed(), Duration::from_secs(expected * 60));
+            assert!(error.to_string().contains(&format!("{expected}-minute")));
+        }
+        assert_eq!(
+            ace_agents::chat::Watchdog::default().limit,
+            Duration::from_secs(300)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pause_and_stop_interrupt_an_extended_iteration_without_failure() {
+        for signal in [ControlSignal::Pause, ControlSignal::Stop] {
+            let (tx, mut rx) = watch::channel(ControlSignal::Run);
+            let start = tokio::time::Instant::now();
+            let elapsed = Duration::from_secs(301);
+            let (result, ()) = tokio::join!(iteration_stop(&mut rx, 30), async {
+                tokio::time::sleep(elapsed).await;
+                tx.send(signal).unwrap();
+            });
+            result.unwrap();
+            assert_eq!(start.elapsed(), elapsed);
+        }
+    }
+
+    #[test]
+    fn compose_fresh_prompt_caches_prefix_omits_empty_sections_and_deduplicates_handoff_memory() {
+        let mut lp = PerpetualLoop {
+            id: Uuid::new_v4(),
+            config: PerpetualLoopConfig {
+                name: "Nightly".into(),
+                goal: "Keep parser tests green".into(),
+                workspace_path: ".".into(),
+                target: ChatTarget::from_mode(AgentProviderKind::Codex, None),
+                methodology: MethodologyPreset::RalphPerpetual,
+                verify_command: Some("cargo test".into()),
+                infinite: true,
+                max_iterations: None,
+                iteration_timeout_minutes: None,
+                breaker_threshold: 3,
+                context_hygiene_pct: 68,
+                adversarial_review: false,
+                cooldown_secs: 2,
+                isolate_worktree: false,
+            },
+            status: LoopStatus::Running,
+            stage: LoopStage::Plan,
+            iteration: 0,
+            consecutive_failures: 0,
+            last_summary: None,
+            handoff_digest: None,
+            active_agent_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let iter1 = compose_fresh_prompt(&lp, 1, &[]);
+        assert!(!iter1.contains("First iteration"));
+        assert!(!iter1.contains("(none yet)"));
+        assert!(iter1.find("GOAL: Keep parser tests green").unwrap() < iter1.find("ITERATION: #1").unwrap());
+
+        lp.handoff_digest = Some(
+            "Last cycle #1 (RETRY) -> Verify `cargo test` failed: timeout. Keep changes minimal."
+                .into(),
+        );
+        let mk = |title: &str, category: &str, lesson: &str| MemoryEntry {
+            id: Uuid::new_v4(),
+            workspace_path: ".".into(),
+            category: category.into(),
+            title: title.into(),
+            lesson: lesson.into(),
+            source_loop_id: Some(lp.id),
+            created_at: Utc::now(),
+        };
+        let memories = vec![
+            mk("Nightly #1", "pitfall", "Verify `cargo test` failed: timeout"),
+            mk("Old #2", "pitfall", "Avoid blocking stdout"),
+            mk("Old #1", "pitfall", "Avoid blocking stdout"),
+        ];
+        let iter2 = compose_fresh_prompt(&lp, 2, &memories);
+        // Methodology + GOAL remain identical prefix across iterations for provider caching.
+        let prefix_end = iter1.find("\nITERATION:").unwrap();
+        assert_eq!(&iter1[..prefix_end], &iter2[..prefix_end]);
+        // Handoff lesson is NOT duplicated in COMPOUNDING REPO MEMORY.
+        assert_eq!(iter2.matches("Verify `cargo test` failed: timeout").count(), 1);
+        // Duplicate repo memory entries appear only once.
+        assert_eq!(iter2.matches("Avoid blocking stdout").count(), 1);
+    }
 }

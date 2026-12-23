@@ -4,7 +4,7 @@ use super::{Output, Session, activity, read_record};
 use ace_protocol::{ChatTarget, ReplyStatus};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
@@ -47,6 +47,10 @@ pub(super) async fn run(
     let mut pending = false;
     let mut has_text = false;
     let mut streaming: Option<(String, String)> = None;
+    // A steer keeps the same thread and turn IDs. Retire earlier items on
+    // acknowledgement so their late deltas and completions cannot be reported
+    // as the answer to the correction. Keep the same bound as the timeline.
+    let mut recent = VecDeque::<(String, bool)>::new();
     // Some server versions only supply the text in deltas. Prefer the final
     // record, and keep separate, bounded fallbacks per item until completion.
     let mut commands = HashMap::<String, activity::output::Buffer>::new();
@@ -63,7 +67,7 @@ pub(super) async fn run(
                 pending = true;
                 continue;
             }
-            _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => bail!("Agent timed out after five minutes of silence"),
+            _ = super::sleep_unless_paused(std::time::Duration::from_secs(300), &mut session.idle_paused) => bail!("Agent timed out after five minutes of silence"),
             n = read_record(&mut reader, &mut line, 8*1024*1024) => {
                 ensure!(n? != 0,"Codex app server closed before the reply finished");
             }
@@ -136,6 +140,9 @@ pub(super) async fn run(
                     pending = false;
                     has_text = false;
                     streaming = None;
+                    for (_, closed) in &mut recent {
+                        *closed = true;
+                    }
                     commands.clear();
                     summaries.clear();
                     emit(Output::Adjusted)?;
@@ -148,10 +155,34 @@ pub(super) async fn run(
         if thread.is_empty() || params["threadId"] != thread {
             continue;
         }
-        match event["method"].as_str() {
+        let method = event["method"].as_str();
+        if method.is_some_and(|m| m.starts_with("item/")) {
+            if turn.is_empty() || params["turnId"] != turn {
+                continue;
+            }
+            if let Some(id) = params["itemId"]
+                .as_str()
+                .or_else(|| params["item"]["id"].as_str())
+                .filter(|id| !id.is_empty() && id.len() <= 256)
+            {
+                let completed = method == Some("item/completed");
+                if let Some((_, closed)) = recent.iter_mut().rev().find(|(key, _)| key == id) {
+                    if *closed {
+                        continue;
+                    }
+                    *closed = completed;
+                } else {
+                    if recent.len() == activity::MAX_STEPS {
+                        recent.pop_front();
+                    }
+                    recent.push_back((id.to_owned(), completed));
+                }
+            }
+        }
+        match method {
             Some(
                 method @ ("item/reasoning/summaryTextDelta" | "item/commandExecution/outputDelta"),
-            ) if session.task.is_some() && !turn.is_empty() && params["turnId"] == turn => {
+            ) if session.task.is_some() => {
                 let (Some(id), Some(delta)) = (
                     params["itemId"]
                         .as_str()
@@ -176,7 +207,7 @@ pub(super) async fn run(
             }
             // Main chat uses the same public text stream. The daemon holds
             // possible handoff prefixes before persisting or broadcasting.
-            Some("item/agentMessage/delta") if !turn.is_empty() && params["turnId"] == turn => {
+            Some("item/agentMessage/delta") => {
                 if let (Some(id), Some(delta)) =
                     (params["itemId"].as_str(), params["delta"].as_str())
                     && !delta.is_empty()
@@ -192,11 +223,7 @@ pub(super) async fn run(
                     has_text = true;
                 }
             }
-            Some("item/completed")
-                if !turn.is_empty()
-                    && params["turnId"] == turn
-                    && params["item"]["type"] == "agentMessage" =>
-            {
+            Some("item/completed") if params["item"]["type"] == "agentMessage" => {
                 let item = &params["item"];
                 if let Some(text) = item["text"].as_str().filter(|s| !s.is_empty()) {
                     if streaming
@@ -204,7 +231,10 @@ pub(super) async fn run(
                         .is_some_and(|(id, _)| Some(id.as_str()) == item["id"].as_str())
                     {
                         let (_, sent) = streaming.take().unwrap();
-                        if let Some(tail) = text.strip_prefix(&sent).filter(|s| !s.is_empty()) {
+                        let tail = text.strip_prefix(&sent).context(
+                            "Codex's final answer disagrees with its streamed text. Check the partial reply before retrying.",
+                        )?;
+                        if !tail.is_empty() {
                             emit(Output::Text(tail))?;
                         }
                     } else {
@@ -216,9 +246,7 @@ pub(super) async fn run(
                     has_text = true;
                 }
             }
-            Some(method @ ("item/started" | "item/completed"))
-                if !turn.is_empty() && params["turnId"] == turn =>
-            {
+            Some(method @ ("item/started" | "item/completed")) => {
                 let item = &params["item"];
                 let id = item["id"].as_str().unwrap_or_default();
                 if session.task.is_some()
@@ -264,5 +292,92 @@ pub(super) async fn run(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::chat::permissions::{Permissions, Source};
+    use std::{process::Stdio, time::Duration};
+    use tokio::{process::Command, sync::mpsc, time::timeout};
+    use uuid::Uuid;
+
+    async fn steered_answer(final_text: &str) -> Result<String> {
+        let mut child = Command::new("sh")
+            .args(["-c", r#"
+                read -r init
+                echo '{"id":1,"result":{}}'
+                read -r initialized
+                read -r thread
+                echo '{"id":2,"result":{"thread":{"id":"t"},"sandbox":{"type":"workspaceWrite"},"approvalPolicy":"never"}}'
+                read -r turn
+                echo '{"id":3,"result":{"turn":{"id":"a"}}}'
+                event() {
+                    printf '{"method":"%s","params":{"threadId":"t","turnId":"a",%s}}\n' "$1" "$2"
+                }
+                event item/started '"item":{"id":"pending","type":"agentMessage"}'
+                event item/agentMessage/delta '"itemId":"old","delta":"Before"'
+                read -r steer
+                echo '{"id":4,"result":{"turnId":"a"}}'
+                event item/agentMessage/delta '"itemId":"old","delta":" correction"'
+                event item/completed '"item":{"id":"pending","type":"agentMessage","text":"Outdated"}'
+                event item/agentMessage/delta '"itemId":"new","delta":"After "'
+                event item/completed '"item":{"id":"old","type":"agentMessage","text":"Before correction"}'
+                event item/completed "$1"
+                event item/completed "$1"
+                event turn/completed '"turn":{"id":"a","status":"completed"}'
+            "#, "fixture", &format!(r#""item":{{"id":"new","type":"agentMessage","text":"{final_text}"}}"#)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let (signal, updates) = mpsc::channel(1);
+        let session = Session {
+            context: Uuid::new_v4(),
+            task: Some(Uuid::new_v4()),
+            source: Source::Agent {
+                agent_id: Uuid::new_v4(),
+                title: "fixture".into(),
+            },
+            permissions: Permissions::deny_all(),
+            port: 0,
+            updates,
+            idle_paused: None,
+            take_update: Box::new(|| Ok("Use teal".into())),
+        };
+        let target = serde_json::from_value(json!({"provider":"codex","mode":"dontAsk"}))?;
+        let mut text = String::new();
+        let result = run(
+            child.stdin.take().unwrap(),
+            child.stdout.take().unwrap(),
+            &target,
+            "Pick a colour",
+            session,
+            |event| {
+                match event {
+                    Output::Text("Before") => signal.try_send(())?,
+                    Output::Adjusted => text.clear(),
+                    Output::Text(part) | Output::Response(part) => text.push_str(part),
+                    _ => {}
+                }
+                Ok(())
+            },
+        );
+        let status = timeout(Duration::from_secs(2), result).await??;
+        assert_eq!(status, ReplyStatus::Completed);
+        child.wait().await?;
+        Ok(text)
+    }
+
+    #[tokio::test]
+    async fn steered_reply_ignores_late_items_and_duplicate_completions() {
+        assert_eq!(steered_answer("After 🦊").await.unwrap(), "After 🦊");
+    }
+
+    #[tokio::test]
+    async fn conflicting_final_text_cannot_complete_a_partial_stream() {
+        let error = steered_answer("Unexpected rewrite").await.unwrap_err();
+        assert!(error.to_string().contains("streamed text"));
     }
 }

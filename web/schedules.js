@@ -1,5 +1,5 @@
 import { icon } from "./icons.js";
-import { confirmMode, display, jobModes, scheduleAgents, targetOf } from "./profiles.js";
+import { agentName, confirmMode, display, jobModes, same, scheduleAgents, targetOf } from "./profiles.js";
 import { activeSpace, activeWorkspaces, sidebarRow, spaceFor } from "./workspaces.js";
 
 const $ = (id) => document.getElementById(id);
@@ -7,7 +7,7 @@ const dialog = $("scheduleDialog");
 const form = $("scheduleForm");
 const time = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 let api, select, getCurrent, notify, onChange, session, version = 0;
-let schedules = [], pendingTitles;
+let schedules = [], pendingChats;
 const byChat = new Map();
 export const pendingSchedules = (id) => byChat.get(id)?.pending || [];
 let collapsed = false;
@@ -29,10 +29,16 @@ function describe(job) {
 
 export function updateScheduledChat(chat) {
   // A live update may arrive before an older schedule list finishes loading.
-  pendingTitles?.set(chat.id, chat.title);
+  pendingChats?.set(chat.id, chat);
   const jobs = byChat.get(chat.id)?.all;
-  if (!jobs || jobs[0].chat_title === chat.title) return;
-  for (const job of jobs) job.chat_title = chat.title;
+  if (!jobs) return;
+  const previous = jobs[0].chat_subagent_target;
+  if (jobs[0].chat_title === chat.title &&
+      ((!previous && !chat.subagent_target) || same(previous, chat.subagent_target))) return;
+  for (const job of jobs) {
+    job.chat_title = chat.title;
+    job.chat_subagent_target = chat.subagent_target;
+  }
   render();
 }
 
@@ -78,7 +84,7 @@ function render() {
     const workspace = activeWorkspaces().find((space) => space.id === job.workspace_id);
     const source = job.kind === "fresh" ? "Fresh chat" :
       (job.kind === "heartbeat" ? "Heartbeat · " : "") + (job.chat_title || "New context");
-    parent.textContent = source + " · " + (workspace?.name || "Archived");
+    parent.textContent = [source, job.chat_archived && "Archived", workspace?.name || "Archived workspace"].filter(Boolean).join(" · ");
     link.append(name, meta, parent);
     link.title = "Open " + parent.textContent + " · " + job.name + " · " + meta.textContent;
     link.onclick = () => job.chat_id ? openChat(job.chat_id) : editor(job);
@@ -92,7 +98,7 @@ function render() {
 
 export async function loadSchedules() {
   const revision = ++version;
-  pendingTitles = new Map();
+  pendingChats = new Map();
   try {
     const list = await api("schedules");
     if (revision !== version) return;
@@ -109,7 +115,11 @@ export async function loadSchedules() {
     byChat.clear();
     for (const job of list) {
       if (!job.chat_id) continue;
-      job.chat_title = pendingTitles.get(job.chat_id) ?? job.chat_title;
+      const chat = pendingChats.get(job.chat_id);
+      if (chat) {
+        job.chat_title = chat.title;
+        job.chat_subagent_target = chat.subagent_target;
+      }
       if (!byChat.has(job.chat_id)) byChat.set(job.chat_id, { all: [], pending: [] });
       const group = byChat.get(job.chat_id);
       group.all.push(job);
@@ -126,7 +136,7 @@ export async function loadSchedules() {
       else notify(error.message);
     }
   } finally {
-    if (revision === version) pendingTitles = null;
+    if (revision === version) pendingChats = null;
   }
 }
 
@@ -145,18 +155,55 @@ function localTime(instant) {
   return new Date(+when - when.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 }
 
+// The editor displays minutes, but an agent-only edit must keep the original
+// seconds and the exact occurrence of a repeated local time.
+function formTime(field, original) {
+  const value = $(field).value;
+  return original && value === localTime(original) ? original : new Date(value).toISOString();
+}
+
+function selectDestination() {
+  const { job, chat, target, chosen } = session;
+  const kind = $("scheduleDestination").value;
+  const fresh = kind === "fresh";
+  const saved = fresh ? job?.target : job?.run_target;
+  const agents = scheduleAgents(saved || (fresh ? target : null));
+  if (saved) agents[0].name = "Saved settings";
+  if (!fresh) {
+    // An editor opened from the sidebar may belong to a different chat.
+    const parent = job ? job.target : chat;
+    const sub = job ? job.chat_subagent_target : chat.subagent_target;
+    const inherited = kind === "subagent" && sub ? sub : parent;
+    const defaults = [{ name: "Chat default", target: targetOf(inherited), inherit: true }];
+    if (!same(inherited, parent)) defaults.push({ name: "Chat agent", target: targetOf(parent) });
+    agents.splice(saved ? 1 : 0, 0, ...defaults);
+  }
+  // Carry an explicit selection across destination changes. Keep the original
+  // profile and chat defaults available after customising permissions.
+  let index = chosen ? agents.findIndex(a => a.name === chosen.name && same(a.target, chosen.target)) : 0;
+  if (index < 0) index = agents.push(chosen) - 1;
+  session.agents = agents;
+  $("scheduleAgent").replaceChildren(...agents.map((a, i) => {
+    const prefix = a.name === agentName(a.target) ? "" : a.name + " · ";
+    return new Option(prefix + display(a.target), i);
+  }));
+  $("scheduleAgent").selectedIndex = index;
+  destination();
+}
+
 function destination() {
   const { job, chat, agents } = session;
   const kind = $("scheduleDestination").value;
   const fresh = kind === "fresh", heartbeat = kind === "heartbeat";
   $("scheduleFresh").hidden = $("freshOptions").hidden = !fresh;
   $("scheduleWorkspace").disabled = !!job || !fresh;
-  $("scheduleAgent").disabled = !fresh;
+  $("scheduleAgentSettings").hidden = $("scheduleAgent").disabled = !!job && !job.kind;
   $("immediateOption").hidden = !!job || heartbeat;
   $("scheduleKind").disabled = heartbeat;
   if (heartbeat) $("scheduleKind").value = "cron";
-  const target = fresh ? agents[$("scheduleAgent").value]?.target : job?.target || chat;
-  if (fresh && target) jobModes($("scheduleMode"), target);
+  const target = agents[$("scheduleAgent").value]?.target;
+  if (target) jobModes($("scheduleMode"), target);
+  else $("scheduleMode").parentElement.hidden = true;
   $("scheduleSummary").textContent = [
     fresh ? "Fresh chat" : (heartbeat ? "Heartbeat" : "Subagent"),
     !fresh && (job?.chat_title || chat?.title || "New context"),
@@ -208,20 +255,17 @@ async function loadRuns() {
 
 export function editor(job = null) {
   const { chat, target } = getCurrent();
-  const agents = scheduleAgents(job?.target || target);
   const kind = job ? job.kind || "subagent" : "fresh";
-  session = { job, agents, chat, logVersion: 0 };
+  session = { job, target, chat, logVersion: 0 };
   form.reset();
   $("scheduleTitle").textContent = job ? (kind === "heartbeat" ? "Manage heartbeat" : "Manage schedule") : "New schedule";
   $("destinationField").hidden = !!job;
   for (const opt of $("scheduleDestination").options)
-    opt.disabled = !job && opt.value !== "fresh" && (!chat || !!chat.loop_config);
+    opt.disabled = !job && opt.value !== "fresh" && (!chat || !!chat.archived || !!chat.loop_config);
   $("scheduleDestination").value = kind;
   const workspace = job?.workspace_id || activeSpace()?.id;
   $("scheduleWorkspace").replaceChildren(...activeWorkspaces().map((w) => new Option(w.name, w.id)));
   $("scheduleWorkspace").value = workspace;
-  $("scheduleAgent").replaceChildren(...agents.map((a, i) =>
-    new Option((job && !i ? "Saved settings" : a.name) + " · " + display(a.target), i)));
   $("scheduleArchive").checked = job ? !!job.archive_on_finish : true;
   $("scheduleIsolate").checked = !!job?.isolate;
   $("schedulePrompt").readOnly = kind === "heartbeat";
@@ -253,7 +297,7 @@ export function editor(job = null) {
   $("scheduleDelete").hidden = !job;
   $("scheduleSave").disabled = !!job?.run_now;
   $("scheduleSave").textContent = job ? "Save" : "Create schedule";
-  destination();
+  selectDestination();
   if (refreshHistory) loadRuns();
   dialog.showModal();
   dialog.scrollTop = 0;
@@ -264,27 +308,32 @@ function planFromForm(active) {
   const plan = { prompt: $("schedulePrompt").value.trim(), name: $("scheduleName").value.trim() };
   if (!active.job || active.job.kind) {
     plan.kind = kind;
+    const agent = active.agents[$("scheduleAgent").value];
     if (kind === "fresh") {
       plan.workspace_id = Number($("scheduleWorkspace").value);
-      plan.target = active.agents[$("scheduleAgent").value].target;
+      plan.target = agent.target;
       plan.isolate = $("scheduleIsolate").checked;
       plan.archive_on_finish = $("scheduleArchive").checked;
-    } else if (!active.job) {
-      plan.chat_id = active.chat.id;
-      plan.target = targetOf(active.chat);
-      plan.workspace_id = spaceFor(active.chat)?.id;
+    } else {
+      if (!active.job) {
+        plan.chat_id = active.chat.id;
+        plan.target = targetOf(active.chat);
+        plan.workspace_id = spaceFor(active.chat)?.id;
+      }
+      if (!agent.inherit) plan.run_target = agent.target;
+      else if (active.job?.run_target) plan.run_target = null;
     }
     if (!active.job && kind !== "heartbeat") plan.run_now = $("scheduleImmediate").checked;
     plan.clear_limits = true;
     if ($("scheduleMax").value) plan.max_runs = Number($("scheduleMax").value);
-    if ($("scheduleExpires").value) plan.expires_at = new Date($("scheduleExpires").value).toISOString();
+    if ($("scheduleExpires").value) plan.expires_at = formTime("scheduleExpires", active.job?.expires_at);
   }
   switch ($("scheduleKind").value) {
     case "delay":
       plan.delay_seconds = Number($("scheduleDelay").value) * Number($("scheduleUnit").value);
       break;
     case "at":
-      plan.at = new Date($("scheduleAt").value).toISOString();
+      plan.at = formTime("scheduleAt", active.job?.next_run);
       break;
     case "cron":
       plan.cron = $("scheduleCron").value.trim();
@@ -309,7 +358,8 @@ async function change(action) {
     else if (action === "run") await api("schedules/" + job.id + "/runs?revision=" + job.revision, {});
     else {
       const plan = planFromForm(active);
-      if (plan.target && !confirmMode(plan.target, job?.target)) return;
+      const agent = plan.run_target || plan.target;
+      if (agent && !confirmMode(agent, job?.run_target || job?.target)) return;
       const saved = await api(path || "schedules", plan, job ? "PUT" : "POST");
       if (!saved?.id) throw Error("Update the ACE host to use schedules.");
       if (!job) {
@@ -344,12 +394,17 @@ export function initSchedules(request, open, notice, refresh, current) {
     render();
   };
   $("addSchedule").onclick = () => editor();
-  $("scheduleDestination").onchange = $("scheduleAgent").onchange = destination;
+  $("scheduleDestination").onchange = selectDestination;
+  $("scheduleAgent").onchange = () => {
+    const selected = session.agents[$("scheduleAgent").value];
+    session.chosen = selected.inherit ? null : selected;
+    destination();
+  };
   $("scheduleMode").onchange = () => {
     const selected = session.agents[$("scheduleAgent").value];
-    selected.target.mode = $("scheduleMode").value || null;
-    $("scheduleAgent").selectedOptions[0].textContent = "Custom · " + display(selected.target);
-    destination();
+    const target = { ...selected.target, mode: $("scheduleMode").value || null };
+    session.chosen = { name: "Custom", target };
+    selectDestination();
   };
   $("scheduleHistory").ontoggle = () => {
     if (dialog.open && session?.job && $("scheduleHistory").open) loadRuns();

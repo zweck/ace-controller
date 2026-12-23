@@ -9,6 +9,9 @@ pub struct Launcher {
     pub provider: Kind,
     pub label: String,
     pub command: Vec<String>,
+    /// A dedicated offline practice worker. Never run it as a normal CLI.
+    #[serde(default)]
+    pub browser_sandbox: bool,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
@@ -49,6 +52,24 @@ pub fn valid_model(model: &str) -> bool {
 }
 impl Launcher {
     pub fn validate(&self, id: &str) -> Result<()> {
+        if self.browser_sandbox {
+            ensure!(
+                cfg!(target_os = "linux")
+                    && self.provider == Kind::Custom
+                    && self.command.len() == 1
+                    && std::path::Path::new(&self.command[0]).is_absolute()
+                    && self.env.is_empty()
+                    && self.swarm_args.is_empty()
+                    && self.models.is_empty()
+                    && self.modes.is_empty()
+                    && self.efforts.is_empty()
+                    && self.model_flag.is_none()
+                    && self.mode_flag.is_none()
+                    && self.effort_flag.is_none()
+                    && self.prompt_flag.is_none(),
+                "Browser sandbox requires one absolute custom worker executable without options"
+            );
+        }
         ensure!(
             valid_id(id),
             "Use a launcher ID of up to 64 letters, digits, underscores or hyphens"

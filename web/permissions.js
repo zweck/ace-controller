@@ -1,7 +1,7 @@
 // Reviews come exclusively from the paired host. Agent text, ACE cards, drafts
 // and Assumed Intent timers never enter the decision path.
+import { localDashboard as local } from "./pwa.js";
 const $ = (id) => document.getElementById(id);
-const local = !window.AceDirect && ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
 
 export function permissionQueue(api, onChange) {
   const dialog = $("permissionDialog"), items = $("permissionItems"), banner = $("permissionBanner");
@@ -10,9 +10,11 @@ export function permissionQueue(api, onChange) {
   const route = "chats/permissions";
   let generation = 0;
   let pending = new Set();
+  let pendingTasks = new Set();
 
-  function updateContexts(ids) {
+  function updateContexts(ids, taskIds = []) {
     pending = new Set(ids.filter(Boolean));
+    pendingTasks = new Set(taskIds.filter(Boolean));
     onChange();
   }
 
@@ -27,7 +29,7 @@ export function permissionQueue(api, onChange) {
     items.replaceChildren();
     error.textContent = "";
     banner.hidden = taskButton.hidden = true;
-    if (pending.size) updateContexts([]);
+    if (pending.size || pendingTasks.size) updateContexts([], []);
   }
 
   function card(r) {
@@ -94,10 +96,10 @@ export function permissionQueue(api, onChange) {
       $("permissionCount").textContent = requests.length === 1
         ? "Antigravity needs permission" : requests.length + " permissions pending";
       banner.hidden = taskButton.hidden = false;
-      updateContexts(requests.map((r) => r.chat_id));
+      updateContexts(requests.map((r) => r.chat_id), requests.map((r) => r.task_id));
     } catch {
       if (current === generation) clear();
     }
   }
-  return { refresh, clear, pending: (id) => pending.has(id) };
+  return { refresh, clear, pending: (id) => pending.has(id), pendingTask: (id) => Boolean(id && pendingTasks.has(id)) };
 }

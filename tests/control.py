@@ -57,7 +57,12 @@ if live:
           approvalPolicy=options["approvalPolicy"],approvalsReviewer=options["approvalsReviewer"])
     turn=receive("turn/start")
     prompt = turn["input"][0]["text"]
-    assert full == prompt.endswith("Check full access")
+    if prompt.endswith("Check workspace sandbox"):
+        assert not full and not auto
+    elif prompt.endswith("Check full access"):
+        assert full
+    elif not auto:
+        assert full
     if prompt.endswith("draw a badge"):
         gate("starting")
     if prompt.endswith("hold at startup"):
@@ -65,11 +70,15 @@ if live:
     reply(3,turn={"id":"live"})
 else:
     prompt = sys.argv[-1]
-if "ACE_TASK_ID" in env:
+if "ACE completion check:" in prompt:
+    assert "ACE_TASK_ID" in env
+    assert "ACE completion reviewer" in prompt
+    assert "You are the ACE task subagent" not in prompt
+elif "ACE_TASK_ID" in env:
     assert env["ACE_TASK_ID"] != env["ACE_CONTEXT_ID"]
-    assert prompt.startswith("You are the ACE task subagent")
+    assert "You are the ACE task subagent" in prompt
 else:
-    assert prompt.startswith("You are the main ACE chat")
+    assert "You are the main ACE chat" in prompt
     assert "90 seconds" in prompt and "questions and commands" in prompt
 if prompt.endswith("spoken follow up"):
     assert "[ACE dictation]" in prompt
@@ -197,6 +206,7 @@ with tempfile.TemporaryDirectory() as d:
     assert len(tools) == len(manifest) and all(t["usage"].startswith("ace ") for t in manifest)
     assert tools["activity"]["read_only"] and tools["context messages"]["read_only"]
     assert not tools["context rename"]["read_only"]
+    assert not tools["context archive"]["read_only"] and not tools["context restore"]["read_only"]
     assert not tools["schedule create"]["read_only"] and not tools["voice set"]["read_only"]
     assert not any(k.startswith(("provider", "pair", "daemon")) for k in tools)
     server = start()
@@ -267,7 +277,7 @@ with tempfile.TemporaryDirectory() as d:
         t = call("thread", "create", "--provider", "chatgpt", "--workspace", "scratch",
                  "--title", "Test notes", "--thinking", "high")
         cid = t["id"]
-        assert t["provider"] == "codex" and t["mode"] == "dontAsk" and t["completion_check"]
+        assert t["provider"] == "codex" and t["mode"] == "danger-full-access" and t["completion_check"]
         assert len(call("context", "list", "--workspace", "scratch")) == 1
         assert call("context", "list", "--workspace", wid) == []
         assert call("context", "list", "--workspace", "default") == []
@@ -284,6 +294,9 @@ with tempfile.TemporaryDirectory() as d:
         assert fast["task_id"] and [m["role"] for m in fast["messages"]] == ["user", "assistant", "check"]
         assert fast["messages"][-1]["text"] == "Completed remaining work"
         assert (folder / "work.txt").read_text() == cid * 2
+        call("context", "set", cid, "--mode", "dontAsk")
+        sandboxed = call("context", "send", cid, "Check workspace sandbox", "--wait")
+        assert sandboxed["messages"][-1]["status"] == "completed"
         call("context", "set", cid, "--mode", "danger-full-access")
         full = call("context", "send", cid, "Check full access", "--wait")
         assert full["messages"][-1]["status"] == "completed"
@@ -291,7 +304,7 @@ with tempfile.TemporaryDirectory() as d:
         refused = call("context", "send", cid, "Check full access", "--wait")
         assert refused["messages"][-1]["status"] == "failed"
         (folder / "refuse-full").unlink()
-        print("PASS Codex full access is explicit and mismatched sandbox blocks the prompt")
+        print("PASS Codex defaults to full access, workspace sandbox stays separate, and mismatched sandbox blocks the prompt")
         assert call("context", "set", cid, "--mode", "read-only", "--thinking", "cli").get("effort") is None
         failed = call("context", "send", cid, "fail", "--wait")["messages"]
         assert len(failed) == 2 and failed[-1]["status"] == "failed"
@@ -310,6 +323,7 @@ with tempfile.TemporaryDirectory() as d:
         for invalid in ("   ", "x" * 101, "two\nlines"):
             call("context", "rename", cid, invalid, reject=True)
         assert call("context", "list", "--workspace", "scratch")[0] == renamed
+        assert "running tasks" in call("context", "archive", cid, reject=True)
         call("context", "stop", cid, "--message-id", message)
         for _ in range(80):
             if not call("context", "show", cid).get("active_message"):
@@ -319,6 +333,20 @@ with tempfile.TemporaryDirectory() as d:
         stopped = call("thread", "send", cid, "pause", "--request-id", held, "--wait", "--timeout", 0)
         assert stopped["messages"][-1]["status"] == "stopped"
         assert not call("activity")
+        archived_ctx = call("context", "archive", cid)
+        assert archived_ctx["archived"]
+        assert call("context", "show", cid)["archived"]
+        assert call("context", "list", "--workspace", "scratch") == []
+        assert [c["id"] for c in call("context", "list", "--workspace", "scratch", "--archived")] == [cid]
+        assert [c["id"] for c in call("context", "list", "--workspace", "scratch", "--all")] == [cid]
+        assert call("workspace", "scratch")["chats"] == 0 and call("workspace", "scratch")["archived_chats"] == 1
+        assert len(call("context", "messages", cid)) >= 2
+        assert "Restore this context" in call("context", "send", cid, "blocked while archived", reject=True)
+        restored_ctx = call("context", "restore", cid)
+        assert not restored_ctx["archived"]
+        assert [c["id"] for c in call("context", "list", "--workspace", "scratch")] == [cid]
+        assert call("context", "list", "--workspace", "scratch", "--archived") == []
+        assert call("workspace", "scratch")["chats"] == 1 and call("workspace", "scratch")["archived_chats"] == 0
         call("context", "auto-check", cid, "off")
         server.terminate()
         server.wait(timeout=10)
@@ -537,6 +565,10 @@ print("Team answer")
         assert one["manual"] and one["archived"]
         assert one["chat_id"] != timed
         assert len(call("context", "messages", one["chat_id"])) == 2
+        assert not any(c["id"] == one["chat_id"] for c in call("context", "list", "--workspace", "scratch"))
+        call("context", "unarchive", one["chat_id"])
+        assert any(c["id"] == one["chat_id"] for c in call("context", "list", "--workspace", "scratch"))
+        call("context", "archive", one["chat_id"])
         assert not any(c["id"] == one["chat_id"] for c in call("context", "list", "--workspace", "scratch"))
         assert call("schedule", "pause", fresh["id"])["next_run"] == fresh["next_run"]
         assert call("schedule", "run-once", fresh["id"])["paused"]

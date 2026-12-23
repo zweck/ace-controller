@@ -18,7 +18,7 @@ mod catalog;
 mod chats;
 mod loop_configs;
 mod schedules;
-pub use chats::{Assignment, IntentTurn, concise_reply};
+pub use chats::{ArchiveChatOutcome, Assignment, ChatArchiveFilter, IntentTurn, concise_reply};
 pub use schedules::{Schedule, ScheduleKind, ScheduleRun};
 
 impl AceStore {

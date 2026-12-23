@@ -4,7 +4,7 @@ const { chromium } = require("playwright");
 const { execFileSync, spawn, spawnSync } = require("node:child_process");
 const { once } = require("node:events");
 const { writeFileSync, existsSync, readFileSync, readlinkSync } = require("node:fs");
-const { randomBytes } = require("node:crypto");
+const { randomBytes, randomUUID } = require("node:crypto");
 const { createInterface } = require("node:readline");
 const { setTimeout: pause } = require("node:timers/promises");
 const assert = require("node:assert/strict");
@@ -81,12 +81,21 @@ async function stop() {
 }
 async function test() {
   writeFileSync(dir + "/agy", readFileSync("tests/agy.cjs"), { mode: 0o755 });
+  const choice = JSON.stringify({
+    type: "item.completed",
+    item: {
+      type: "agent_message",
+      text: '```ace-ui\n{"kind":"decision","title":"Network test","options":[{"name":"Continue test"},{"name":"Pause test"}]}\n```',
+    },
+  });
   writeFileSync(
     dir + "/codex",
     `#!/bin/sh
 if [ "$1" = --version ]; then echo test; exit; fi
 case "$*" in
-  *"ACE completion check:"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"Checked the work"}}'; exit 0;;
+  *"ACE completion check:"*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"Checked the work. Verification passed."}}'; exit 0;;
+  *"Ask for a network choice") printf '%s\\n' '${choice}'; exit 0;;
+  *"Hold the history read") exec sleep 15;;
 esac
 sleep 0.6
 echo '{"type":"item.completed","item":{"type":"reasoning","id":"r","summary":["Checking the connection."],"text":"private"}}'
@@ -232,6 +241,7 @@ printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"
       assert.equal(code, 404);
     }
     console.log("PASS certificate mismatch, invitation replay and remote admin requests rejected");
+    if (await page.locator("#history").evaluate((el) => el.inert)) await page.click("#historyButton");
     await page.click("#panelButton");
     assert.match(await page.innerText("#hostList button:first-child"), /Office/);
     await page.click("#hostList [aria-current]");
@@ -262,16 +272,16 @@ printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"
     await page.click("#closeComposerSheet");
     await page.fill("#draft", "New task: Test the connection from another network 🌍");
     await page.click("#send");
-    await page.waitForSelector(".top-bar #tasksButton:visible");
+    await page.waitForSelector('.top-bar #tasksButton[data-running="1"]');
     await page.waitForSelector("#messages .delegation-link");
-    const badge = page.locator("#spaces .history-row.selected .subagent-badge");
-    assert.equal(await badge.textContent(), "1 subagent");
+    const badge = page.locator("#spaces .history-row.selected .chat-status-label:text-is('Working')");
+    assert.equal(await badge.textContent(), "Working");
     assert.ok(await page.isHidden(".thread-header"));
     assert.ok(await page.isEditable("#draft"));
     assert.equal(await page.locator('#messages [data-status="running"]').count(), 0);
     await page.getByText("Across two networks ✓", { exact: true }).first().waitFor();
     await page.locator("article.check.is-green .check-preview", { hasText: "Checked the work" }).waitFor();
-    await page.waitForFunction(()=>document.querySelector("#tasksButton").hidden);
+    await page.waitForFunction(()=>document.querySelector("#tasksButton").dataset.running === "0");
     await badge.waitFor({state: "detached"});
     const progress = page.locator("#messages .delegation");
     await progress.locator(".delegation-link").click();
@@ -377,7 +387,7 @@ printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"
     assert.equal(await page.inputValue("#draft"), "draft to keep");
     await page.click("#tasksButton");
     await page.waitForSelector("#taskList .schedule-link:has-text('Paused')");
-    assert.equal(await page.locator("#taskList .task-turn").count(), 0);
+    assert.equal(await page.locator('#taskList .task-turn[data-status="running"]').count(), 0);
     await page.click("#taskDialog [data-close]");
     console.log("PASS Direct scheduled task, parent context, pause and draft preservation");
     console.log("PASS signed APK assets, Java transport and fixture agent chat");
@@ -443,7 +453,7 @@ printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"
     await require("./permissions.cjs")(page, controls, async () => { client.stdin.end(); await reconnecting(); await wake(); await live(); });
     // Android can reclaim a background WebView. Recreate it with the host
     // offline and edit the draft before the context list can be restored.
-    await page.waitForSelector("#pendingScheduleCount:visible");
+    await page.waitForSelector('#tasksButton[data-schedules]:not([data-schedules="0"])');
     await page.fill("#draft", "offline edit");
     await stop();
     await reconnecting();
@@ -457,6 +467,31 @@ printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"
     await page.waitForFunction(() => document.querySelectorAll("article.user").length === 2);
     assert.equal(await page.inputValue("#draft"), "still editing");
     console.log("PASS offline restart, edit before reconnect and resume the same context");
+    // An outstanding long poll must not hold a decision behind it on the
+    // same authenticated socket. Stop the fixture only after acceptance.
+    const path = "chats/" + chatId + "/messages";
+    const { provider, model, mode, effort } = controls("chats/" + chatId);
+    const startTask = (text, request_id = randomUUID()) =>
+      controls(path, { provider, model, mode, effort, text, new_task: true, request_id });
+    const offer = startTask("Ask for a network choice");
+    const card = page.locator(`article[data-id="${offer.message_id}"] .genui-decision`);
+    const choose = card.getByRole("button", { name: "Choose Continue test" });
+    await choose.waitFor();
+    const requestId = randomUUID();
+    const held = startTask("Hold the history read", requestId);
+    await page.evaluate(async (url) => {
+      const { request } = await import("/internet.js");
+      request(url).then((res) => { window.pollStatus = res.status; });
+    }, "/api/" + path + "?wait_ms=8000&request_id=" + requestId);
+    await choose.click();
+    await card.getByText("Selected: Continue test", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.pollStatus), undefined, "decision waited for history");
+    const answered = controls(path).filter((m) => m.role === "user" && m.text === "Go with Continue test.");
+    assert.deepEqual(answered.map((m) => m.task_id), [offer.task_id]);
+    assert.equal(await page.inputValue("#draft"), "still editing");
+    controls("chats/" + chatId + "/stop", { message_id: held.message_id, active_only: true });
+    await page.waitForFunction(() => window.pollStatus === 200);
+    console.log("PASS Direct decision delivered once on the original task ahead of a pending history read");
     assert.deepEqual(controls("internet").connections, { private: 1, public: 0 });
     const devices = controls("devices");
     assert.equal(devices.length, 1);

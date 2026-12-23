@@ -1,7 +1,9 @@
 import { permissionQueue } from "./permissions.js";
+import { openBrowserHandoff } from "./browser-handoff.js";
+import { localDashboard, pairedSession, pwaSettings, secureWeb, webDeviceLabel } from "./pwa.js";
 import { closeDrawer } from "./drawer.js";
-import { openComposerSheet, closeComposerSheet, isComposerSheetOpen } from "./panel.js";
-import { internet, internetSettings, request } from "./internet.js";
+import { openComposerSheet, closeComposerSheet, isComposerSheetOpen, closePanel } from "./panel.js";
+import { internet, internetSettings, request, setDirectFocus } from "./internet.js";
 import {
   initialTarget,
   remember,
@@ -12,6 +14,7 @@ import {
   targetOf,
   same,
   showTarget,
+  showSubagentTarget,
   setProviders,
   initProfiles,
   syncComposerSummary,
@@ -25,14 +28,16 @@ import {
   chatPath,
   inView,
   chatsQuery,
+  archivedChatsQuery,
+  totalArchivedChats,
   setSpaces,
   initSpaces,
   onSpaceChange,
   workspaceGroups,
   sidebarRow,
-  showSubagents,
 } from "./workspaces.js";
-import { direct, peerCall } from "./peer.js";
+import { direct, peerCall, setPeerFocus } from "./peer.js";
+import { cacheGet, cacheSet } from "./cache.js";
 import { editor as manageSchedule, initSchedules, loadSchedules, pendingSchedules, scheduleButton, showContextSchedules, updateScheduledChat } from "./schedules.js";
 import { runWorkspaceScript } from "./terminal.js";
 import markdownIt from "./vendor/markdown-it.min.js";
@@ -56,13 +61,75 @@ const input = $("draft"),
 const IMG_EXT = /\.(?:png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i;
 const VID_EXT = /\.(?:mp4|m4v|webm|mov|ogv)$/i;
 const AUD_EXT = /\.(?:mp3|wav|ogg|opus|m4a|flac|aac)$/i;
-const mediaBlobUrls = new Set();
-const mediaCache = new Map(); // cacheKey -> Promise<string> (direct URL or object URL)
+const MAX_MEDIA_CACHE_ITEMS = 32;
+const MAX_MEDIA_CACHE_BYTES = 24 * 1024 * 1024;
+const MAX_CONCURRENT_MEDIA = 2;
+const mediaCache = new Map(); // cacheKey -> { url, bytes, isBlob } (LRU)
+const mediaInflight = new Map(); // cacheKey -> { promise, controller }
+const mediaQueue = []; // { card, key, query, onUrl, onError }
+let mediaCacheBytes = 0;
+let activeMediaLoads = 0;
+let mediaGeneration = 0;
+const pendingMediaCards = new WeakMap(); // card -> triggerFn
+
+const mediaObserver =
+  typeof IntersectionObserver !== "undefined"
+    ? new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const trigger = pendingMediaCards.get(entry.target);
+            if (trigger) {
+              pendingMediaCards.delete(entry.target);
+              mediaObserver.unobserve(entry.target);
+              trigger();
+            }
+          }
+        },
+        { root: scroll, rootMargin: "350px 0px" },
+      )
+    : null;
+
+function isAbortError(err) {
+  return err?.name === "AbortError";
+}
+
+function setChatFocus(chatId) {
+  if (direct) setPeerFocus({ chatId: chatId || null });
+  if (internet) setDirectFocus({ chatId: chatId || null });
+}
+
+function evictMediaLru() {
+  while (mediaCache.size > MAX_MEDIA_CACHE_ITEMS || mediaCacheBytes > MAX_MEDIA_CACHE_BYTES) {
+    const oldestKey = mediaCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const entry = mediaCache.get(oldestKey);
+    mediaCache.delete(oldestKey);
+    if (entry) {
+      mediaCacheBytes = Math.max(0, mediaCacheBytes - (entry.bytes || 0));
+      if (entry.isBlob) URL.revokeObjectURL(entry.url);
+    }
+  }
+}
+
+function cancelPendingMedia() {
+  mediaGeneration++;
+  mediaQueue.length = 0;
+  for (const inflight of mediaInflight.values()) {
+    try {
+      inflight.controller.abort();
+    } catch {}
+  }
+  mediaInflight.clear();
+}
 
 function revokeMediaBlobs() {
-  for (const url of mediaBlobUrls) URL.revokeObjectURL(url);
-  mediaBlobUrls.clear();
+  cancelPendingMedia();
+  for (const entry of mediaCache.values()) {
+    if (entry.isBlob) URL.revokeObjectURL(entry.url);
+  }
   mediaCache.clear();
+  mediaCacheBytes = 0;
 }
 
 function stripFragmentQuery(raw) {
@@ -140,32 +207,101 @@ $("mediaLightbox")?.addEventListener("click", (e) => {
   if (e.target === $("mediaLightbox")) $("mediaLightbox").close();
 });
 
-function resolveMediaUrl(rawPath, workspaceId) {
-  const key = (workspaceId || "") + "|" + rawPath;
-  if (mediaCache.has(key)) return mediaCache.get(key);
-  const query =
+function mediaQueryFor(rawPath, workspaceId) {
+  return (
     "media?path=" +
     encodeURIComponent(rawPath) +
-    (workspaceId ? "&workspace_id=" + encodeURIComponent(workspaceId) : "");
-  if (!internet && !direct) {
-    const p = Promise.resolve("/api/" + query);
-    mediaCache.set(key, p);
-    return p;
-  }
-  const p = api(query + "&encoding=base64")
+    (workspaceId ? "&workspace_id=" + encodeURIComponent(workspaceId) : "")
+  );
+}
+
+function getCachedMediaUrl(key) {
+  const hit = mediaCache.get(key);
+  if (!hit) return null;
+  mediaCache.delete(key);
+  mediaCache.set(key, hit);
+  return hit.url;
+}
+
+function fetchMediaOverTransport(key, query) {
+  const cached = getCachedMediaUrl(key);
+  if (cached) return Promise.resolve(cached);
+  const existing = mediaInflight.get(key);
+  if (existing) return existing.promise;
+  const controller = new AbortController();
+  const promise = api(query + "&encoding=base64", undefined, "GET", { signal: controller.signal })
     .then((payload) => {
       if (!payload?.data || !payload?.mime) throw Error("Invalid media payload");
-      const blob = new Blob([decodeBase64Bytes(payload.data)], { type: payload.mime });
+      const bytes = decodeBase64Bytes(payload.data);
+      const blob = new Blob([bytes], { type: payload.mime });
       const url = URL.createObjectURL(blob);
-      mediaBlobUrls.add(url);
+      const prev = mediaCache.get(key);
+      if (prev) {
+        mediaCacheBytes = Math.max(0, mediaCacheBytes - (prev.bytes || 0));
+        if (prev.isBlob) URL.revokeObjectURL(prev.url);
+      }
+      mediaCache.set(key, { url, bytes: bytes.byteLength, isBlob: true });
+      mediaCacheBytes += bytes.byteLength;
+      evictMediaLru();
       return url;
     })
-    .catch((err) => {
-      mediaCache.delete(key);
-      throw err;
+    .finally(() => {
+      if (mediaInflight.get(key)?.promise === promise) mediaInflight.delete(key);
     });
-  mediaCache.set(key, p);
-  return p;
+  mediaInflight.set(key, { promise, controller });
+  return promise;
+}
+
+function pumpMediaQueue() {
+  while (activeMediaLoads < MAX_CONCURRENT_MEDIA && mediaQueue.length) {
+    const job = mediaQueue.shift();
+    if (job.gen !== mediaGeneration || !job.card.isConnected) continue;
+    const cached = getCachedMediaUrl(job.key);
+    if (cached) {
+      job.onUrl(cached);
+      continue;
+    }
+    activeMediaLoads++;
+    fetchMediaOverTransport(job.key, job.query)
+      .then((url) => {
+        if (job.gen === mediaGeneration && job.card.isConnected) job.onUrl(url);
+      })
+      .catch((err) => {
+        if (!isAbortError(err) && job.gen === mediaGeneration && job.card.isConnected) job.onError(err);
+      })
+      .finally(() => {
+        activeMediaLoads = Math.max(0, activeMediaLoads - 1);
+        pumpMediaQueue();
+      });
+  }
+}
+
+function attachMediaLoader(card, rawPath, workspaceId, onUrl, onError) {
+  const key = (workspaceId || "") + "|" + rawPath;
+  const query = mediaQueryFor(rawPath, workspaceId);
+  if (!internet && !direct) {
+    onUrl("/api/" + query);
+    return;
+  }
+  const cached = getCachedMediaUrl(key);
+  if (cached) {
+    onUrl(cached);
+    return;
+  }
+  const gen = mediaGeneration;
+  let queued = false;
+  const trigger = () => {
+    if (queued || gen !== mediaGeneration || !card.isConnected) return;
+    queued = true;
+    mediaQueue.push({ card, key, query, onUrl, onError, gen });
+    pumpMediaQueue();
+  };
+  if (mediaObserver) {
+    pendingMediaCards.set(card, trigger);
+    mediaObserver.observe(card);
+  } else {
+    trigger();
+  }
 }
 
 function createMediaCard(kind, rawPath, altText, wsId, message) {
@@ -206,13 +342,17 @@ function createMediaCard(kind, rawPath, altText, wsId, message) {
     audio.preload = "metadata";
     card.append(head, audio);
 
-    resolveMediaUrl(rawPath, wsId)
-      .then((url) => {
+    attachMediaLoader(
+      card,
+      rawPath,
+      wsId,
+      (url) => {
         audio.onloadedmetadata = () => card.classList.remove("is-loading");
         audio.onerror = () => showFailure(card, "Audio file could not be played (" + displayPath + ")");
         audio.src = url;
-      })
-      .catch((e) => showFailure(card, e.message));
+      },
+      (e) => showFailure(card, e.message),
+    );
     return { card, openZoom: null };
   }
 
@@ -231,14 +371,18 @@ function createMediaCard(kind, rawPath, altText, wsId, message) {
     video.preload = "metadata";
     card.append(video);
 
-    resolveMediaUrl(rawPath, wsId)
-      .then((url) => {
+    attachMediaLoader(
+      card,
+      rawPath,
+      wsId,
+      (url) => {
         resolvedUrl = url;
         video.onloadedmetadata = () => card.classList.remove("is-loading");
         video.onerror = () => showFailure(card, "Video file could not be played (" + displayPath + ")");
         video.src = url;
-      })
-      .catch((e) => showFailure(card, e.message));
+      },
+      (e) => showFailure(card, e.message),
+    );
   } else {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -254,14 +398,18 @@ function createMediaCard(kind, rawPath, altText, wsId, message) {
     btn.onclick = openZoom;
     card.append(btn);
 
-    resolveMediaUrl(rawPath, wsId)
-      .then((url) => {
+    attachMediaLoader(
+      card,
+      rawPath,
+      wsId,
+      (url) => {
         resolvedUrl = url;
         img.onload = () => card.classList.remove("is-loading");
         img.onerror = () => showFailure(card, "Image not found or unsupported (" + displayPath + ")");
         img.src = url;
-      })
-      .catch((e) => showFailure(card, e.message));
+      },
+      (e) => showFailure(card, e.message),
+    );
   }
 
   const cap = text("figcaption", "", "md-media-cap");
@@ -277,12 +425,14 @@ let loopBridge = null;
 let newLoopConfig = null;
 let loopCache = [];
 let loopSaveTimer = null;
+let supportsLoopTimeout = false;
 let newAssumedIntent = { enabled: false, timeout_minutes: 30 };
 let defaultAssumedIntent = { enabled: false, timeout_minutes: 30 };
 let newAssumedTouched = false;
 let assumedCountdownTimer = null;
 let voiceMode = false;
 let voicePhase = "off"; // "off" | "listening" | "sending" | "thinking" | "speaking" | "standby"
+let thinkingTone = null;
 let voiceAutoTimer = null;
 let lastSpokenTurnKey = "";
 let voiceSpeakingManual = false;
@@ -314,41 +464,167 @@ let current = null,
   messages = [],
   restoring = true,
   target,
+  subagentTarget = null,
+  newSubagentTarget = null,
   live = false,
   busy = false,
   dictating = false,
   finishingSend = false,
   newCheck = true;
 let epoch = 0,
-  revision = 0,
+  historyLoad,
   timer,
-  pendingRefresh = false,
+  pendingRefresh,
   hydratingThread = true,
   morphTimer;
 
 // Keyed DOM reconciliation caches (prevents flickering / re-animating during deltas & refreshes)
 const rowById = new Map();
 const seenIds = new Set();
-const chatsBySpace = new Map(); // workspaceId -> { items, hasMore, loading?, error? }
-const messagesByChat = new Map(); // chatId -> { items, hasOlder } (LRU, max 12)
+const chatsBySpace = new Map(); // workspaceId -> { items, hasMore, loading?, error?, stale?, dirty? }
+let archivedChatsState = { items: [], hasMore: false, loading: false, loaded: false, error: false };
+const messagesByChat = new Map(); // chatId -> { items, hasOlder, meta } (LRU, max 24)
+const mdHtmlCache = new Map(); // raw markdown -> HTML (LRU, max 240)
 const historySignatures = new WeakMap();
+// Message IDs are unique on this host. A pending choice belongs to its card,
+// even across history refreshes and switches to another chat.
+const pendingDecisions = new Map();
+// Keep local bubbles out of paginated history, task routing and read receipts.
+// A POST may finish before the matching history row arrives, or vice versa.
+const outgoing = new Map(); // request_id -> { chatId, row, draft, check? }
+const hasReceipt = (rows, chatId, requestId) =>
+  rows.some((m) => m.chat_id === chatId && m.role === "user" && m.request_id === requestId);
 
-function cacheChatMessages(chatId, items, older) {
+function renderMarkdownCached(reply) {
+  if (!reply) return "";
+  if (reply.length > 131072) return md.render(reply);
+  const hit = mdHtmlCache.get(reply);
+  if (hit !== undefined) {
+    mdHtmlCache.delete(reply);
+    mdHtmlCache.set(reply, hit);
+    return hit;
+  }
+  const html = md.render(reply);
+  mdHtmlCache.set(reply, html);
+  if (mdHtmlCache.size > 240) mdHtmlCache.delete(mdHtmlCache.keys().next().value);
+  return html;
+}
+
+function pendingInputsSig(chat) {
+  return (chat?.pending_inputs || [])
+    .map((p) => `${p.message_id}:${p.superseded ? 1 : 0}`)
+    .join(",");
+}
+
+function clarificationSig(chat) {
+  const c = chat?.pending_clarification;
+  return c ? `${c.message_id}:${c.approved ? 1 : 0}` : "";
+}
+
+function chatSyncMeta(chat, items) {
+  if (!chat) return null;
+  const hasRunning = items.some((m) => m.status === "running");
+  const hasOpenTimedApproval = items.some(
+    (m) => m.needs_input && !m.timed_approval && m.text?.includes("requires_approval"),
+  );
+  return {
+    updatedAt: chat.updated_at || "",
+    lastMessageId: Object.prototype.hasOwnProperty.call(chat, "last_message_id")
+      ? (chat.last_message_id ?? null)
+      : undefined,
+    activeKey: (chat.active_messages || []).join(","),
+    unread: Boolean(chat.unread),
+    attention: chat.attention || "",
+    pendingInputsSig: pendingInputsSig(chat),
+    clarificationSig: clarificationSig(chat),
+    hasRunning,
+    hasOpenTimedApproval,
+    synced: true,
+  };
+}
+
+function isCacheFreshForChat(cached, chat) {
+  if (!cached?.meta?.synced || !chat) return false;
+  if (cached.meta.lastMessageId === undefined || !Object.prototype.hasOwnProperty.call(chat, "last_message_id")) {
+    return false;
+  }
+  if (chat.active_message || (chat.active_messages && chat.active_messages.length > 0)) return false;
+  if (cached.meta.hasRunning || cached.meta.activeKey) return false;
+  if (cached.meta.hasOpenTimedApproval) return false;
+  if ((chat.last_message_id ?? null) !== cached.meta.lastMessageId) return false;
+  if ((chat.updated_at || "") !== cached.meta.updatedAt) return false;
+  if (Boolean(chat.unread) && !cached.meta.unread) return false;
+  if (Boolean(chat.unread) !== cached.meta.unread && Boolean(chat.unread)) return false;
+  if ((chat.attention || "") !== cached.meta.attention && !(chat.attention == null && cached.meta.attention === "unread" && !chat.unread)) {
+    return false;
+  }
+  if (pendingInputsSig(chat) !== cached.meta.pendingInputsSig) return false;
+  if (clarificationSig(chat) !== cached.meta.clarificationSig) return false;
+  if (chat.last_message_id != null && !cached.items.length) return false;
+  return true;
+}
+
+function cacheChatMessages(chatId, items, older, meta = null, { persist = true } = {}) {
   if (!chatId) return;
+  const existing = messagesByChat.get(chatId);
+  const resolvedMeta = meta !== undefined ? meta : existing?.meta || null;
+  const copy = items.slice();
+  const entry = { items: copy, hasOlder: Boolean(older), meta: resolvedMeta };
   messagesByChat.delete(chatId);
-  messagesByChat.set(chatId, { items: items.slice(), hasOlder: Boolean(older) });
-  if (messagesByChat.size > 12) {
+  messagesByChat.set(chatId, entry);
+  if (messagesByChat.size > 24) {
     const oldest = messagesByChat.keys().next().value;
     messagesByChat.delete(oldest);
   }
+  if (persist) {
+    const persistedItems = copy.length > 60 ? copy.slice(-60) : copy;
+    cacheSet(
+      "chat:" + chatId,
+      { items: persistedItems, hasOlder: Boolean(older) || copy.length > 60, meta: resolvedMeta },
+      { group: "chat", maxGroupItems: 60 },
+    );
+  }
+}
+
+let threadLoadTimer = null;
+function setThreadState(mode, message = "", onRetry = null) {
+  clearTimeout(threadLoadTimer);
+  threadLoadTimer = null;
+  const el = $("threadState");
+  if (!el) return;
+  if (!mode) {
+    el.hidden = true;
+    el.className = "thread-state";
+    el.replaceChildren();
+    return;
+  }
+  el.className = "thread-state is-" + mode;
+  el.replaceChildren(text("span", message));
+  if (onRetry) {
+    const retry = text("button", "Retry", "copy");
+    retry.type = "button";
+    retry.onclick = onRetry;
+    el.append(retry);
+  }
+  el.hidden = false;
+}
+
+function scheduleThreadLoadingState(expectedEpoch, chatId) {
+  clearTimeout(threadLoadTimer);
+  threadLoadTimer = setTimeout(() => {
+    if (epoch === expectedEpoch && current?.id === chatId && !messages.length) {
+      setThreadState("loading", "Loading conversation…");
+    }
+  }, 90);
 }
 
 // Android may have reclaimed the WebView while ACE was in the background.
 // Keep the draft tied to its original context until the host restores it.
 const savedSpace = Number(localStorage.getItem("ace.workspace")) || localStorage.getItem("ace.draftSpace");
 const savedDraft = localStorage.getItem("ace.active") || (savedSpace ? "new." + savedSpace : "new");
-const draftKey = () =>
+const draftRoot = () =>
   "ace.draft." + (restoring ? savedDraft : current?.id || "new." + (activeSpace()?.id || 0));
+const draftKey = () => draftRoot() + (separateDraft ? ".to." + taskRecipient : "");
 const text = (tag, str, cls = "") => {
   const el = document.createElement(tag);
   el.textContent = str;
@@ -380,6 +656,8 @@ export function notice(value, sticky = false) {
 }
 
 let pendingAttachments = [];
+const parkedAttachments = new Map();
+let attachmentDraft;
 const UPLOAD_CHUNK_BYTES = 192 * 1024;
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 
@@ -448,6 +726,7 @@ function renderAttachmentBar() {
       rm.setAttribute("aria-label", "Remove " + att.name);
       rm.innerHTML = icon("close");
       rm.onclick = () => {
+        att.cancelled = true;
         if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
         pendingAttachments = pendingAttachments.filter((x) => x.id !== att.id);
         renderAttachmentBar();
@@ -471,7 +750,9 @@ async function uploadSelectedFiles(fileList) {
     notice("Wait for ACE to connect before uploading files.");
     return;
   }
+  const owner = draftKey();
   for (const file of files) {
+    if (owner !== draftKey()) break;
     if (file.size > MAX_UPLOAD_BYTES) {
       notice(`"${file.name}" exceeds the 25 MB upload limit.`);
       continue;
@@ -508,7 +789,7 @@ async function uploadSelectedFiles(fileList) {
         att.progress = 100;
       } else {
         for (let offset = 0; offset < total; offset += UPLOAD_CHUNK_BYTES) {
-          if (!pendingAttachments.some((x) => x.id === id)) break;
+          if (att.cancelled) break;
           const end = Math.min(offset + UPLOAD_CHUNK_BYTES, total);
           const isFinal = end >= total;
           const chunk = buf.subarray(offset, end);
@@ -544,18 +825,26 @@ async function uploadSelectedFiles(fileList) {
   }
 }
 
-export async function api(path, body, method = body ? "POST" : "GET") {
+export async function api(path, body, method = body ? "POST" : "GET", opts = {}) {
   if (direct && /^(chats|schedules|loop-configs|workspaces|profiles|folders|catalog|uploads|providers\/|media\?)/.test(path)) {
-    const result = await peerCall(path, body, method);
+    const result = await peerCall(path, body, method, opts);
     if (result.status >= 400) throw Object.assign(Error(result.body?.error || "Chat request failed"), { detail: result.body });
     return result.body;
   }
-  const res = await request("/api/" + path, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    cache: "no-store",
-  });
+  const res = await request(
+    "/api/" + path,
+    {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      cache: "no-store",
+      // Direct and WebRTC already bound the wait for a send receipt.
+      signal:
+        opts?.signal ||
+        (!internet && body?.request_id && path.endsWith("/messages") ? AbortSignal.timeout(30000) : undefined),
+    },
+    opts?.timeoutMs || 30000,
+  );
   if (res.status === 204) return;
   const raw = await res.text();
   let data;
@@ -570,13 +859,14 @@ export async function api(path, body, method = body ? "POST" : "GET") {
 }
 
 function requirePair() {
+  $("installDialog").close();
   if (!$("pairDialog").open) $("pairDialog").showModal();
 }
 async function redeem(token) {
   try {
     await api("pair/redeem", {
       token,
-      label: window.AceNative ? "Android · ACE" : navigator.platform + " · Browser",
+      label: window.AceNative ? "Android · ACE" : secureWeb ? webDeviceLabel : navigator.platform + " · Browser",
     });
     window.AceNative?.savePairing?.();
     $("pairDialog").close();
@@ -599,7 +889,10 @@ export async function authorize() {
       requirePair();
       return false;
     }
-    if (res.ok) window.AceNative?.savePairing?.();
+    if (res.ok) {
+      window.AceNative?.savePairing?.();
+      pairedSession();
+    }
     return true;
   } catch {
     return true;
@@ -611,6 +904,15 @@ $("pasteInvite").onsubmit = (e) => {
   const raw = $("pairInput").value.trim();
   const token = raw.includes("#") ? new URLSearchParams(raw.split("#")[1]).get("pair") : raw;
   $("pairInput").value = "";
+  if (secureWeb || /^https:/i.test(raw)) {
+    try {
+      const url = new URL(raw);
+      if (url.origin !== location.origin || !/^[a-f0-9]{48}$/.test(token)) throw Error();
+    } catch {
+      $("pairIssue").textContent = "Paste a fresh pairing link for " + location.host + ".";
+      return;
+    }
+  }
   redeem(token);
 };
 if (window.AceNative?.switchHost) {
@@ -625,11 +927,12 @@ document
 
 export async function devices() {
   const box = $("deviceList");
-  if (!["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)) {
+  if (!localDashboard) {
     box.textContent =
       "Paired with " + (internet?.host() || location.host) + ". Manage devices from ACE on your computer.";
     return;
   }
+  pwaSettings(api, copyButton);
   $("invite").hidden = false;
   $("deviceIssue").textContent = "";
   const invite = async (path) => {
@@ -677,12 +980,34 @@ export const LOOP_PRESETS = {
   overnight_caretaker: { label: "Overnight Caretaker", short: "Caretaker" },
 };
 
+function validLoopTimeout(minutes) {
+  return Number.isInteger(minutes) && minutes >= 1 && minutes <= 120;
+}
+
+export function canSetLoopTimeout(minutes) {
+  return minutes == null || supportsLoopTimeout;
+}
+
+export function setLoopTimeout(select, minutes) {
+  const value = validLoopTimeout(minutes) ? String(minutes) : "";
+  if (select.options.length && select.value === value) return;
+  const choices = [1, 5, 10, 15, 30, 45, 60, 90, 120];
+  // Preserve any custom limit supplied through the API or a launch card.
+  if (value && !choices.includes(minutes)) choices.push(minutes);
+  select.replaceChildren(
+    new Option("Default · 5 min (30 for Antigravity)", ""),
+    ...choices.sort((a, b) => a - b).map((m) => new Option(formatTimeoutLabel(m), String(m))),
+  );
+  select.value = value;
+}
+
 function defaultLoopConfig(methodology = "ralph_perpetual") {
   return {
     methodology,
     verify_command: null,
     infinite: false,
     max_iterations: 8,
+    iteration_timeout_minutes: null,
     breaker_threshold: 3,
     cooldown_secs: 3,
     adversarial_review: true,
@@ -705,7 +1030,13 @@ export function syncSavedLoopMenu(saved) {
     button.type = "button";
     button.setAttribute("role", "menuitem");
     const limit = config.infinite ? "Infinite" : `Up to ${config.max_iterations}`;
-    button.append(text("strong", config.name), text("small", LOOP_PRESETS[config.methodology].label + " · " + limit));
+    const timeout = config.iteration_timeout_minutes
+      ? ` · ${formatTimeoutLabel(config.iteration_timeout_minutes)} per iteration`
+      : "";
+    button.append(
+      text("strong", config.name),
+      text("small", LOOP_PRESETS[config.methodology].label + " · " + limit + timeout),
+    );
     button.onclick = async () => {
       closeLoopQuickMenu();
       clearTimeout(loopSaveTimer);
@@ -715,6 +1046,7 @@ export function syncSavedLoopMenu(saved) {
         verify_command: config.verify_command,
         infinite: config.infinite,
         max_iterations: config.max_iterations,
+        iteration_timeout_minutes: config.iteration_timeout_minutes ?? null,
         breaker_threshold: config.breaker_threshold,
         cooldown_secs: config.cooldown_secs,
         adversarial_review: config.adversarial_review,
@@ -751,6 +1083,11 @@ function toggleLoopQuickMenu() {
 }
 
 async function persistLoopConfig(nextCfg) {
+  if (!canSetLoopTimeout(nextCfg?.iteration_timeout_minutes)) {
+    syncLoopControls();
+    notice("Update the ACE host to set a time limit per iteration.");
+    return null;
+  }
   const normalized = nextCfg
     ? {
         ...defaultLoopConfig(nextCfg.methodology || "ralph_perpetual"),
@@ -928,6 +1265,330 @@ let inputFocusTimer = null;
 let jumpingUntil = 0;
 let jumpSeq = 0;
 let jumpFetch = Promise.resolve();
+const pendingSubagentApprovals = new Map();
+const approvalNotes = new Map();
+
+function liveSubagentApprovals(chat = current) {
+  if (!chat || chat.archived) return [];
+  return Array.isArray(chat.subagent_approvals) ? chat.subagent_approvals : [];
+}
+
+function liveApprovalForTask(taskId, chat = current) {
+  if (!taskId) return null;
+  return liveSubagentApprovals(chat).find((a) => a.task_id === taskId) || null;
+}
+
+function extractDecisionSpecs(raw) {
+  const specs = [];
+  const textVal = String(raw || "");
+  const rx = /```(?:ace-ui|ace-loop)\s*\n([\s\S]*?)```/g;
+  let match;
+  while ((match = rx.exec(textVal))) {
+    try {
+      const spec = JSON.parse(match[1].trim());
+      if (spec?.kind === "decision" && Array.isArray(spec.options) && spec.options.length) {
+        specs.push(spec);
+      }
+    } catch {}
+  }
+  return specs;
+}
+
+async function decideSubagentApproval(approval, decision) {
+  if (!live || !approval || pendingSubagentApprovals.has(approval.id)) return false;
+  const note = (approvalNotes.get(approval.id) || "").trim();
+  pendingSubagentApprovals.set(approval.id, decision);
+  renderSubagentApprovals();
+  renderTaskApproval();
+  try {
+    const payload = { decision };
+    if (note) payload.note = note;
+    const saved = await api(
+      "chats/" + approval.chat_id + "/subagent-approvals/" + approval.id,
+      payload,
+      "POST",
+    );
+    approvalNotes.delete(approval.id);
+    if (saved?.id === approval.chat_id) {
+      if (current?.id === approval.chat_id) current = saved;
+      const ws = spaceFor(saved);
+      const cached = ws && chatsBySpace.get(ws.id);
+      if (cached) cached.items = cached.items.map((c) => (c.id === saved.id ? saved : c));
+      syncLoadedNeedsInput(saved);
+      renderHistory();
+      updateTools();
+    }
+    return true;
+  } catch (e) {
+    notice(e.message);
+    return false;
+  } finally {
+    pendingSubagentApprovals.delete(approval.id);
+    renderSubagentApprovals();
+    renderTaskApproval();
+  }
+}
+
+function renderLiveApprovalCard(approval, { inTaskPanel = false } = {}) {
+  const busyDecision = pendingSubagentApprovals.get(approval.id) || "";
+  const card = text("div", "", "subagent-approval-card");
+  card.dataset.approvalId = approval.id;
+  card.dataset.taskId = approval.task_id;
+  card.dataset.sig = `${approval.id}|${busyDecision}|${inTaskPanel ? 1 : 0}|${live ? 1 : 0}`;
+
+  const head = text("div", "", "subagent-approval-head");
+  const tag = text("span", "", "subagent-approval-tag");
+  tag.append(text("span", "", "needs-input-dot"), text("span", approval.browser_handoff ? "Task paused" : "Subagent approval"));
+  head.append(tag);
+  if (!inTaskPanel) {
+    const openBtn = text("button", "Open task", "subagent-approval-open");
+    openBtn.type = "button";
+    openBtn.onclick = () => openTask({ chat_id: approval.chat_id, task_id: approval.task_id });
+    head.append(openBtn);
+  }
+  card.append(head);
+
+  const titleEl = text("strong", approval.title || "Subagent approval needed", "subagent-approval-title");
+  card.append(titleEl);
+  if (approval.question && approval.question.trim() !== (approval.title || "").trim()) {
+    card.append(text("p", approval.question, "subagent-approval-question"));
+  }
+  if (approval.detail) {
+    const detail = text("pre", approval.detail, "subagent-approval-detail");
+    detail.dir = "ltr";
+    card.append(detail);
+  }
+  if (approval.orchestrator_note) {
+    card.append(text("p", "Main agent: " + approval.orchestrator_note, "subagent-approval-orch"));
+  }
+
+  if (approval.browser_handoff) {
+    const actions = text("div", "", "subagent-approval-actions");
+    const take = text("button", "Take control", "genui-btn genui-primary");
+    const cancel = text("button", "Cancel handoff", "genui-btn");
+    take.type = cancel.type = "button";
+    take.disabled = cancel.disabled = !live || !!busyDecision;
+    take.onclick = (event) => {
+      if (event.isTrusted) openBrowserHandoff(approval, notice);
+    };
+    cancel.onclick = (event) => {
+      if (event.isTrusted) decideSubagentApproval(approval, "deny");
+    };
+    if (secureWeb) actions.append(take);
+    else card.append(text("p", "Use the paired local HTTPS app to take control.", "subagent-approval-question"));
+    actions.append(cancel);
+    card.append(actions);
+    return card;
+  }
+
+  const noteInput = document.createElement("input");
+  noteInput.type = "text";
+  noteInput.className = "subagent-approval-note";
+  noteInput.placeholder = "Optional guidance or reason…";
+  noteInput.setAttribute("aria-label", "Optional approval guidance");
+  noteInput.maxLength = 500;
+  noteInput.value = approvalNotes.get(approval.id) || "";
+  noteInput.disabled = !live || !!busyDecision;
+  noteInput.oninput = () => {
+    approvalNotes.set(approval.id, noteInput.value);
+    for (const other of document.querySelectorAll(`.subagent-approval-card[data-approval-id="${CSS.escape(approval.id)}"] .subagent-approval-note`)) {
+      if (other !== noteInput && other.value !== noteInput.value) other.value = noteInput.value;
+    }
+  };
+  card.append(noteInput);
+
+  const actions = text("div", "", "subagent-approval-actions");
+  const approveBtn = text(
+    "button",
+    busyDecision === "approve" ? "Approving…" : "Approve",
+    "genui-btn genui-primary",
+  );
+  approveBtn.type = "button";
+  approveBtn.disabled = !live || !!busyDecision;
+  approveBtn.setAttribute("aria-label", "Approve " + (approval.title || "subagent action"));
+  approveBtn.onclick = (event) => {
+    if (!event.isTrusted) return;
+    decideSubagentApproval(approval, "approve");
+  };
+
+  const denyBtn = text(
+    "button",
+    busyDecision === "deny" ? "Denying…" : "Deny",
+    "genui-btn",
+  );
+  denyBtn.type = "button";
+  denyBtn.disabled = !live || !!busyDecision;
+  denyBtn.setAttribute("aria-label", "Deny " + (approval.title || "subagent action"));
+  denyBtn.onclick = (event) => {
+    if (!event.isTrusted) return;
+    decideSubagentApproval(approval, "deny");
+  };
+
+  actions.append(approveBtn, denyBtn);
+  card.append(actions);
+  return card;
+}
+
+function renderSubagentApprovals() {
+  const stack = $("subagentApprovalStack");
+  if (!stack) return;
+  const approvals = liveSubagentApprovals(current);
+  if (!approvals.length) {
+    stack.hidden = true;
+    if (stack.childElementCount) stack.replaceChildren();
+    return;
+  }
+  stack.hidden = false;
+  const existing = new Map(Array.from(stack.children, (el) => [el.dataset.approvalId, el]));
+  const nextNodes = approvals.map((a) => {
+    const busyDecision = pendingSubagentApprovals.get(a.id) || "";
+    const sig = `${a.id}|${busyDecision}|0|${live ? 1 : 0}`;
+    const prev = existing.get(a.id);
+    if (prev && prev.dataset.sig === sig) return prev;
+    return renderLiveApprovalCard(a, { inTaskPanel: false });
+  });
+  let same = nextNodes.length === stack.children.length;
+  for (let i = 0; same && i < nextNodes.length; i++) {
+    if (stack.children[i] !== nextNodes[i]) same = false;
+  }
+  if (!same) stack.replaceChildren(...nextNodes);
+}
+
+function renderTaskApproval() {
+  const host = $("taskApproval");
+  if (!host) return;
+  if (!taskPanel.open || !taskView || !current || current.archived || taskView.chat !== current.id) {
+    host.hidden = true;
+    if (host.childElementCount) host.replaceChildren();
+    return;
+  }
+  const liveApproval = liveApprovalForTask(taskView.id, current);
+  if (liveApproval) {
+    const busyDecision = pendingSubagentApprovals.get(liveApproval.id) || "";
+    const sig = `${liveApproval.id}|${busyDecision}|1|${live ? 1 : 0}`;
+    host.hidden = false;
+    if (host.firstElementChild?.dataset.sig !== sig) {
+      host.replaceChildren(renderLiveApprovalCard(liveApproval, { inTaskPanel: true }));
+    }
+    return;
+  }
+  const latest = taskView.latest;
+  const pendingMeta = latest ? pendingInputFor(latest.id) : null;
+  const counting = Boolean(latest && current?.pending_clarification?.message_id === latest.id);
+  const open = Boolean(latest && (pendingMeta || counting));
+  if (!open) {
+    host.hidden = true;
+    if (host.childElementCount) host.replaceChildren();
+    return;
+  }
+  const specs = extractDecisionSpecs(latest.text);
+  const spec = specs.at(-1);
+  if (spec) {
+    const sending = pendingDecisions.get(latest.id);
+    const sig = `dec|${latest.id}|${sending?.name || ""}|${pendingMeta ? 1 : 0}|${counting ? 1 : 0}|${live ? 1 : 0}`;
+    host.hidden = false;
+    if (host.firstElementChild?.dataset.sig === sig) return;
+    const approval = spec.requires_approval || spec.options.some((o) => o?.requires_approval);
+    const card = text("div", "", "subagent-approval-card");
+    card.dataset.sig = sig;
+    card.dataset.msgId = String(latest.id);
+    const head = text("div", "", "subagent-approval-head");
+    const tag = text("span", "", "subagent-approval-tag");
+    tag.append(text("span", "", "needs-input-dot"), text("span", approval ? "Approval required" : "Decision"));
+    head.append(tag);
+    if (sending) head.append(text("span", "Sending " + sending.name + "…", "genui-status-badge"));
+    card.append(head, text("strong", spec.title || "Choose an approach", "subagent-approval-title"));
+    if (spec.summary) card.append(text("p", spec.summary, "subagent-approval-question"));
+    const actions = text("div", "", "subagent-approval-actions");
+    const pickKey = "ace.genui.pick." + latest.id;
+    for (const opt of spec.options) {
+      const name = String(opt?.name || opt?.title || "Option");
+      const btn = text("button", name, "genui-btn" + (opt.recommended ? " genui-primary" : ""));
+      btn.type = "button";
+      btn.disabled = !live || !!sending;
+      btn.setAttribute("aria-label", "Choose " + name);
+      btn.onclick = async (event) => {
+        if (!event.isTrusted || pendingDecisions.has(latest.id) || current?.id !== latest.chat_id) return;
+        await submitMessage(opt.prompt || `Go with ${name}.`, {
+          taskId: latest.task_id,
+          answerTo: latest.id,
+          decision: { chatId: latest.chat_id, name },
+          onAccepted: () => {
+            localStorage.setItem(pickKey, name);
+            latest.needs_input = false;
+          },
+        });
+        renderTaskApproval();
+      };
+      actions.append(btn);
+    }
+    if (pendingMeta) {
+      const dismissBtn = text("button", "Dismiss", "genui-btn genui-dismiss");
+      dismissBtn.type = "button";
+      dismissBtn.disabled = !live || !!sending;
+      dismissBtn.onclick = async () => {
+        dismissBtn.disabled = true;
+        await dismissNeedsInput(latest.id, latest.chat_id);
+        renderTaskApproval();
+      };
+      actions.append(dismissBtn);
+    }
+    card.append(actions);
+    host.replaceChildren(card);
+    return;
+  }
+  if (pendingMeta?.requires_approval) {
+    const sending = pendingDecisions.get(latest.id);
+    const sig = `plain|${latest.id}|${sending?.name || ""}|${live ? 1 : 0}`;
+    host.hidden = false;
+    if (host.firstElementChild?.dataset.sig === sig) return;
+    const card = text("div", "", "subagent-approval-card");
+    card.dataset.sig = sig;
+    card.dataset.msgId = String(latest.id);
+    const head = text("div", "", "subagent-approval-head");
+    const tag = text("span", "", "subagent-approval-tag");
+    tag.append(text("span", "", "needs-input-dot"), text("span", "Approval required"));
+    head.append(tag);
+    if (sending) head.append(text("span", "Sending " + sending.name + "…", "genui-status-badge"));
+    card.append(head, text("strong", pendingMeta.title || "Subagent needs approval", "subagent-approval-title"));
+    const actions = text("div", "", "subagent-approval-actions");
+    for (const [label, promptText, primary] of [
+      ["Approve", "Approved. Proceed with the requested action.", true],
+      ["Deny", "Denied. Do not perform that action.", false],
+    ]) {
+      const btn = text("button", label, "genui-btn" + (primary ? " genui-primary" : ""));
+      btn.type = "button";
+      btn.disabled = !live || !!sending;
+      btn.onclick = async (event) => {
+        if (!event.isTrusted || pendingDecisions.has(latest.id) || current?.id !== latest.chat_id) return;
+        await submitMessage(promptText, {
+          taskId: latest.task_id,
+          answerTo: latest.id,
+          decision: { chatId: latest.chat_id, name: label },
+          onAccepted: () => {
+            latest.needs_input = false;
+          },
+        });
+        renderTaskApproval();
+      };
+      actions.append(btn);
+    }
+    const dismissBtn = text("button", "Dismiss", "genui-btn genui-dismiss");
+    dismissBtn.type = "button";
+    dismissBtn.disabled = !live || !!sending;
+    dismissBtn.onclick = async () => {
+      dismissBtn.disabled = true;
+      await dismissNeedsInput(latest.id, latest.chat_id);
+      renderTaskApproval();
+    };
+    actions.append(dismissBtn);
+    card.append(actions);
+    host.replaceChildren(card);
+    return;
+  }
+  host.hidden = true;
+  if (host.childElementCount) host.replaceChildren();
+}
 
 function openPendingInputs(chat = current) {
   const list = Array.isArray(chat?.pending_inputs) ? chat.pending_inputs : [];
@@ -1054,6 +1715,7 @@ function syncLoadedNeedsInput(chat) {
   if (current?.id !== chat.id) return;
   applyAuthoritativeNeedsInput(chat, messages);
   syncAllMessageInputRows();
+  renderTasks();
 }
 
 function syncMessageInputRow(row, m) {
@@ -1078,11 +1740,35 @@ function syncMessageInputRow(row, m) {
   if (!strip) {
     strip = text("div", "", "msg-input-strip");
     const copy = text("div", "", "msg-input-copy");
-    copy.append(text("span", "", "needs-input-dot"), text("strong", "Needs input"));
+    copy.append(
+      text("span", "", "needs-input-dot"),
+      text("strong", meta?.requires_approval ? "Approval needed" : "Needs input"),
+    );
     const stale = text("span", "May be superseded", "genui-stale-pill");
     stale.hidden = !meta?.superseded;
     copy.append(stale);
     const acts = text("div", "", "msg-input-actions");
+    if (meta?.requires_approval) {
+      for (const [label, promptText, primary] of [
+        ["Approve", "Approved. Proceed with the requested action.", true],
+        ["Deny", "Denied. Do not perform that action.", false],
+      ]) {
+        const btn = text("button", label, "genui-btn genui-btn-sm" + (primary ? " genui-primary" : ""));
+        btn.type = "button";
+        btn.onclick = async (event) => {
+          if (!event.isTrusted || pendingDecisions.has(m.id) || current?.id !== m.chat_id) return;
+          await submitMessage(promptText, {
+            taskId: m.task_id,
+            answerTo: m.id,
+            decision: { chatId: m.chat_id, name: label },
+            onAccepted: () => {
+              m.needs_input = false;
+            },
+          });
+        };
+        acts.append(btn);
+      }
+    }
     const replyBtn = text("button", "Reply", "genui-btn genui-btn-sm");
     replyBtn.type = "button";
     replyBtn.onclick = () => {
@@ -1115,6 +1801,11 @@ function syncAllMessageInputRows() {
     if (m.chat_id !== current?.id) continue;
     const row = rowById.get(m.id);
     if (row) syncMessageInputRow(row, m);
+    if (m.task_id && m.status === "running") {
+      const request = taskRequest(m);
+      const link = rowById.get(request?.id)?.querySelector(`.delegation[data-task="${CSS.escape(m.task_id)}"] > summary`);
+      if (link) updateDelegationLabel(link, m);
+    }
   }
 }
 
@@ -1130,6 +1821,11 @@ async function dismissNeedsInput(targetIds = null, chatId = current?.id, { rethr
         ? { message_ids: targetIds }
         : {};
   try {
+    for (const [id, pending] of pendingDecisions) {
+      if (pending.chatId === chatId && (targetIds == null || id === targetIds || payload.message_ids?.includes(id))) {
+        throw Error("Wait for your choice to be confirmed before dismissing this decision.");
+      }
+    }
     const saved = await api("chats/" + chatId + "/needs-input/dismiss", payload, "POST");
     if (saved?.id !== chatId) throw Error("Update the ACE host to dismiss input prompts.");
     if (current?.id === chatId) current = saved;
@@ -1148,8 +1844,14 @@ async function dismissNeedsInput(targetIds = null, chatId = current?.id, { rethr
 }
 
 function renderNeedsInputBanner() {
+  renderSubagentApprovals();
+  renderTaskApproval();
   const banner = $("needsInputBanner");
   if (!banner) return;
+  if (current?.archived) {
+    banner.hidden = true;
+    return;
+  }
   const items = openPendingInputs(current);
   if (items.length) {
     needsInputIndex = ((needsInputIndex % items.length) + items.length) % items.length;
@@ -1166,6 +1868,8 @@ function renderNeedsInputBanner() {
     $("needsInputActions").hidden = false;
     $("needsInputNextBtn").hidden = items.length <= 1;
     $("needsInputDismissAllBtn").hidden = items.length <= 1;
+    $("needsInputDismissBtn").disabled = pendingDecisions.has(item.message_id);
+    $("needsInputDismissAllBtn").disabled = items.some((p) => pendingDecisions.has(p.message_id));
     return;
   }
   if (current && !current.pending_clarification && reviews.pending(current.id) && $("permissionBanner")?.hidden) {
@@ -1186,7 +1890,7 @@ function renderAssumedIntentBanner() {
   if (!banner) return;
   clearInterval(assumedCountdownTimer);
   assumedCountdownTimer = null;
-  const pending = current?.pending_clarification || null;
+  const pending = current?.archived ? null : current?.pending_clarification || null;
   // Cards can stay mounted across setting changes, reconnects and decisions
   // made on another device. Keep their status tied to the server state.
   syncAllMessageInputRows();
@@ -1245,6 +1949,7 @@ function syncLoopControls() {
       iterEl.disabled = !!cfg.infinite;
       if (document.activeElement !== iterEl) iterEl.value = String(cfg.max_iterations || 8);
     }
+    setLoopTimeout($("chatLoopTimeout"), cfg.iteration_timeout_minutes);
     $("chatLoopInfinite")?.setAttribute("aria-checked", String(!!cfg.infinite));
     $("chatLoopClarify")?.setAttribute("aria-checked", String(cfg.clarify_before_run !== false));
     $("chatLoopReview")?.setAttribute("aria-checked", String(cfg.adversarial_review !== false));
@@ -1282,6 +1987,15 @@ function renderContextLoopBanner() {
   $("contextLoopOpen").onclick = () => loopBridge?.openLoopsPanel?.();
 }
 
+function loopMonitorMeta(lp, fallbackCfg) {
+  const cfg = lp?.config || fallbackCfg;
+  const cap = cfg?.infinite ? "∞" : String(cfg?.max_iterations || 8);
+  const stage = String(lp?.stage || "plan").replace(/_/g, " ");
+  const limit = cfg?.iteration_timeout_minutes;
+  return `Iteration ${lp?.iteration ?? 0}/${cap} · ${stage}` +
+    (limit ? ` · Agent limit ${formatTimeoutLabel(limit)}` : "");
+}
+
 function syncInlineLoopCards() {
   document.querySelectorAll(".genui-loop-live[data-loop-id]").forEach((card) => {
     const lp = lookupLoop(card.dataset.loopId);
@@ -1290,10 +2004,7 @@ function syncInlineLoopCards() {
     const badge = card.querySelector(".genui-status-badge");
     if (badge) badge.textContent = lp.status.replace(/_/g, " ");
     const meta = card.querySelector(".genui-live-meta");
-    if (meta) {
-      const iterCap = lp.config?.infinite ? "∞" : String(lp.config?.max_iterations || 8);
-      meta.textContent = `Iteration ${lp.iteration}/${iterCap} · ${String(lp.stage || "plan").replace(/_/g, " ")}`;
-    }
+    if (meta) meta.textContent = loopMonitorMeta(lp);
     const sum = card.querySelector(".genui-live-summary");
     if (sum && lp.last_summary) sum.textContent = lp.last_summary;
     const pauseBtn = card.querySelector(".genui-live-pause");
@@ -1318,14 +2029,7 @@ function renderLiveLoopMonitor(loopId, title, fallbackCfg) {
   const method = LOOP_PRESETS[lp?.config?.methodology || fallbackCfg?.methodology]?.label || "Loop";
   head.append(text("span", method, "genui-tag"), badge);
   card.append(head, text("strong", title || lp?.config?.name || method, "genui-title"));
-  const iterCap = (lp?.config || fallbackCfg)?.infinite
-    ? "∞"
-    : String((lp?.config || fallbackCfg)?.max_iterations || 8);
-  const meta = text(
-    "div",
-    `Iteration ${lp?.iteration ?? 0}/${iterCap} · ${String(lp?.stage || "plan").replace(/_/g, " ")}`,
-    "genui-live-meta",
-  );
+  const meta = text("div", loopMonitorMeta(lp, fallbackCfg), "genui-live-meta");
   const sum = text(
     "p",
     lp?.last_summary || "Loop launched and running in this context.",
@@ -1568,6 +2272,9 @@ function renderClarifyCard(spec, msg) {
           patch.max_iterations = Number(a.raw);
           patch.infinite = false;
           changed = true;
+        } else if (a.id === "iteration_timeout_minutes" && typeof a.raw === "string" && validLoopTimeout(Number(a.raw))) {
+          patch.iteration_timeout_minutes = Number(a.raw);
+          changed = true;
         } else if (a.id === "infinite" && typeof a.raw === "boolean") {
           patch.infinite = a.raw;
           changed = true;
@@ -1652,6 +2359,19 @@ function renderLoopLaunchCard(spec, msg) {
   iterInput.disabled = !!baseCfg.infinite;
   row.append(methodSel, iterInput);
 
+  const timeoutWrap = text("label", "", "genui-q");
+  const timeoutSelect = document.createElement("select");
+  timeoutSelect.className = "genui-select genui-loop-timeout";
+  // An omitted setting inherits the chat choice. An explicit null restores the provider default.
+  const proposedTimeout = baseCfg.iteration_timeout_minutes;
+  setLoopTimeout(
+    timeoutSelect,
+    proposedTimeout === null || validLoopTimeout(proposedTimeout)
+      ? proposedTimeout
+      : activeLoopConfig()?.iteration_timeout_minutes,
+  );
+  timeoutWrap.append(text("span", "Agent time per iteration", "genui-q-label"), timeoutSelect);
+
   let inf = !!baseCfg.infinite;
   let rev = baseCfg.adversarial_review !== false;
   let iso = !!baseCfg.isolate_worktree;
@@ -1698,6 +2418,11 @@ function renderLoopLaunchCard(spec, msg) {
       notice("Enter a loop goal before starting.");
       return;
     }
+    const timeout = Number(timeoutSelect.value) || null;
+    if (!canSetLoopTimeout(timeout)) {
+      notice("Update the ACE host to set a time limit per iteration.");
+      return;
+    }
     startBtn.disabled = true;
     startBtn.textContent = "Starting…";
     try {
@@ -1711,6 +2436,7 @@ function renderLoopLaunchCard(spec, msg) {
           verify_command: verifyInput.value.trim() || null,
           infinite: inf,
           max_iterations: inf ? null : Math.max(1, Math.min(200, Number(iterInput.value) || 8)),
+          iteration_timeout_minutes: timeout,
           breaker_threshold: baseCfg.breaker_threshold || 3,
           cooldown_secs: baseCfg.cooldown_secs || 3,
           adversarial_review: rev,
@@ -1736,7 +2462,7 @@ function renderLoopLaunchCard(spec, msg) {
     }
   };
   actions.append(startBtn, adjustBtn);
-  card.append(goalWrap, verifyWrap, row, chips, actions);
+  card.append(goalWrap, verifyWrap, row, timeoutWrap, chips, actions);
   return card;
 }
 
@@ -1880,12 +2606,31 @@ function renderDecisionCard(spec, msg) {
           ? "Auto-proceeding"
           : "Pick an option";
   const badge = text("span", statusText, "genui-status-badge");
+  badge.setAttribute("role", "status");
   headRight.append(stale, badge);
   head.append(text("span", approval ? "Approval required" : spec.badge || "Decision", "genui-tag"), headRight);
   card.append(head, text("strong", spec.title || "Choose an approach", "genui-title"));
   if (spec.summary) card.append(text("p", spec.summary, "genui-summary"));
 
+  function syncSending() {
+    const pending = pendingDecisions.get(msg.id);
+    if (pending) {
+      if (!card.hasAttribute("aria-busy")) {
+        card.setAttribute("aria-busy", "true");
+        badge.textContent = "Sending " + pending.name + "…";
+        for (const button of card.querySelectorAll("button")) button.disabled = true;
+      }
+      return true;
+    }
+    if (card.hasAttribute("aria-busy")) {
+      card.removeAttribute("aria-busy");
+      for (const button of card.querySelectorAll("button")) button.disabled = false;
+    }
+    return false;
+  }
+
   card._syncInput = (latest) => {
+    if (syncSending()) return;
     const nextCounting = Boolean(current?.pending_clarification?.message_id === latest.id);
     const nextActive = Boolean(latest.needs_input || nextCounting);
     const nextPicked = approval && latest.needs_input ? null : localStorage.getItem(pickKey);
@@ -1947,19 +2692,16 @@ function renderDecisionCard(spec, msg) {
       btn.type = "button";
       btn.setAttribute("aria-label", "Choose " + name);
       btn.onclick = async () => {
-        if (busy) return;
-        btn.disabled = true;
-        const ok = await submitMessage(opt.prompt || `Go with ${name}.`, {
+        if (pendingDecisions.has(msg.id) || current?.id !== msg.chat_id) return;
+        await submitMessage(opt.prompt || `Go with ${name}.`, {
           taskId: msg.task_id,
           answerTo: msg.id,
+          decision: { chatId: msg.chat_id, name },
           onAccepted: () => {
             localStorage.setItem(pickKey, name);
             msg.needs_input = false;
           },
         });
-        if (ok) {
-          if (card.isConnected) card.replaceWith(renderDecisionCard(spec, msg));
-        } else btn.disabled = false;
       };
       const targetActions = sharedActions || text("div", "", "genui-opt-actions");
       targetActions.append(btn);
@@ -2004,6 +2746,7 @@ function renderDecisionCard(spec, msg) {
     foot.append(reopen);
     card.append(foot);
   }
+  syncSending();
   return card;
 }
 
@@ -2197,6 +2940,7 @@ function prepareSpeechText(raw, { maxChars = 1400 } = {}) {
 }
 
 function syncSpeakButtons(info) {
+  syncThinkingTone();
   const activeId = typeof info === "string" || info === null ? info : info?.sourceId || null;
   const paused = typeof info === "object" && info !== null ? !!info.paused : false;
   document.querySelectorAll("button.speak-msg").forEach((btn) => {
@@ -2268,7 +3012,7 @@ function speakButton(m) {
       voiceSpeakingManual = false;
       if (voiceMode && (voicePhase === "speaking" || voicePhase === "paused")) {
         voicePhase = "standby";
-        renderVoiceBar("Tap Speak, Mic, or Prism");
+        renderVoiceBar("Tap Speak or Mic");
       }
     }
   };
@@ -2443,7 +3187,18 @@ function feedStreamingVoice(msg, flush = false) {
   }
 }
 
+function syncThinkingTone() {
+  thinkingTone?.setActive(
+    live && !document.hidden && voicePhase === "thinking" && !!current?.active_message &&
+    !voiceBridge.isListening() && !voiceBridge.getSpeakingId(),
+  );
+}
+document.addEventListener("visibilitychange", syncThinkingTone);
+window.addEventListener("pagehide", () => thinkingTone?.setActive(false));
+window.addEventListener("pageshow", syncThinkingTone);
+
 function renderVoiceBar(detail = "") {
+  syncThinkingTone();
   const btn = $("voiceModeBtn");
   const bar = $("voiceModeBar");
   if (btn) {
@@ -2471,7 +3226,7 @@ function renderVoiceBar(detail = "") {
     thinking: "Speaking live as reply streams…",
     speaking: "Tap Pause or Interrupt",
     paused: "Speech paused · tap Resume",
-    standby: "Tap Speak, Mic, or Prism",
+    standby: "Tap Speak or Mic",
   };
   $("voiceModeLabel").textContent = labels[voicePhase] || "Voice mode";
   $("voiceModeTranscript").textContent = detail || defaults[voicePhase] || "";
@@ -2503,7 +3258,7 @@ function renderVoiceBar(detail = "") {
 function beginVoiceModeListen() {
   if (!voiceMode || busy || current?.active_message || !live) return;
   const space = current ? spaceFor(current) : activeSpace();
-  if (!space || space.archived || !available(target)) {
+  if (!space || space.archived || current?.archived || !available(target)) {
     voicePhase = "standby";
     renderVoiceBar("Choose an active agent & workspace");
     return;
@@ -2528,6 +3283,8 @@ function setVoiceMode(enabled) {
   if (!enabled) {
     voiceMode = false;
     voicePhase = "off";
+    thinkingTone?.close();
+    thinkingTone = null;
     voiceBridge?.stopListening?.();
     voiceBridge?.stopSpeaking?.();
     renderVoiceBar();
@@ -2541,6 +3298,7 @@ function setVoiceMode(enabled) {
   closeComposerSheet({ restoreFocus: false });
   if (dictating) voiceBridge?.stopListening?.();
   voiceMode = true;
+  thinkingTone = voiceBridge?.createThinkingTone?.();
   voiceBridge?.stopSpeaking?.();
   if (current?.active_message) {
     voicePhase = "thinking";
@@ -2574,7 +3332,7 @@ export function handleThreadVoiceResult(transcript, final, opts = {}) {
   const spoken = String(transcript || "").trim();
   if (!spoken) {
     voicePhase = "standby";
-    renderVoiceBar("Tap Speak, Mic, or Prism");
+    renderVoiceBar("Tap Speak or Mic");
     return;
   }
   voicePhase = "sending";
@@ -2633,7 +3391,7 @@ function scheduleVoiceRelisten(chatId) {
     }, 350);
   } else if (voiceMode) {
     voicePhase = "standby";
-    renderVoiceBar("Tap Speak, Mic, or Prism");
+    renderVoiceBar("Tap Speak or Mic");
   }
 }
 
@@ -2976,7 +3734,14 @@ function body(el, msg) {
     const wrap = text("div", "", "user-attachments");
     for (const att of attachments) {
       const mediaKind = localMediaKind(att.href);
-      if (mediaKind) {
+      if (msg.status === "sending") {
+        // File actions need the saved message ID. Don't fetch media on the
+        // same connection ahead of the actual send.
+        const chip = text("span", "", "user-file-chip");
+        chip.innerHTML = icon("file");
+        chip.append(text("span", att.label));
+        wrap.append(chip);
+      } else if (mediaKind) {
         const { card } = createMediaCard(mediaKind, att.href, att.label, wsId, msg);
         wrap.append(card);
       } else {
@@ -3006,7 +3771,7 @@ function body(el, msg) {
     }
     return;
   }
-  el.innerHTML = md.render(reply);
+  el.innerHTML = renderMarkdownCached(reply);
   if (!reply && msg.status === "completed") el.textContent = "Agent returned without a message.";
   const wsId = (current ? spaceFor(current)?.id : activeSpace()?.id) || null;
 
@@ -3106,6 +3871,10 @@ function body(el, msg) {
       if (request) {
         if (dictating) voiceBridge?.stopListening?.();
         addressTask(request.task_id || null, request.text.slice(0, 120));
+        if (input.value && input.value !== request.text) {
+          notice("There’s already a draft here. Save or send it before retrying.");
+          return;
+        }
         input.value = request.text;
         draftChanged(!!request.dictated);
         input.focus();
@@ -3116,59 +3885,29 @@ function body(el, msg) {
   }
 }
 
-// Keep voice commands available in the app bar without taking a row from the chat.
+// Hide the welcome hero in open contexts without placing a logo in the app bar.
 function setThreadMode(isThread, animate = true) {
   const view = $("view-prism");
   const wasThread = view.classList.contains("thread");
   if (wasThread === isThread) return;
 
-  const stage = $("prismStage");
-  const destination = isThread ? $("brand") : $("welcome");
+  clearTimeout(morphTimer);
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if (!animate || reduced || !stage.offsetWidth) {
-    destination.prepend(stage);
-    view.classList.toggle("thread", isThread);
-    prismController?.resize?.();
+  view.classList.toggle("thread", isThread);
+  if (!isThread) prismController?.resize?.();
+  if (!animate || reduced) {
+    view.classList.remove("entering-thread", "entering-hero");
     return;
   }
 
-  clearTimeout(morphTimer);
-  const first = stage.getBoundingClientRect();
-
-  if (isThread) prismController?.setResizingSuspended?.(true);
-  destination.prepend(stage);
-  view.classList.toggle("thread", isThread);
-  if (!isThread) prismController?.resize?.();
-
-  const last = stage.getBoundingClientRect();
-  const dx = first.left + first.width / 2 - (last.left + last.width / 2);
-  const dy = first.top + first.height / 2 - (last.top + last.height / 2);
-  const scale = Math.max(0.12, first.height / Math.max(1, last.height));
-
-  stage.classList.add("is-morphing");
-  stage.style.transition = "none";
-  stage.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${scale})`;
-  stage.getBoundingClientRect();
-
   view.classList.remove("entering-thread", "entering-hero");
   view.classList.add(isThread ? "entering-thread" : "entering-hero");
-  stage.style.transition = "";
-  stage.style.transform = "";
-
-  const done = () => {
-    clearTimeout(morphTimer);
-    stage.classList.remove("is-morphing");
+  morphTimer = setTimeout(() => {
     view.classList.remove("entering-thread", "entering-hero");
-    if (isThread) {
-      prismController?.setResizingSuspended?.(false);
-      prismController?.resize?.();
-    }
-  };
-  stage.addEventListener("transitionend", done, { once: true });
-  morphTimer = setTimeout(done, 430);
+  }, 430);
 }
 
-const atEnd = () => scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 85;
+const atEnd = (box = scroll) => box.scrollHeight - box.scrollTop - box.clientHeight < 8;
 let pinned = true;
 function bottom() {
   scroll.scrollTop = scroll.scrollHeight;
@@ -3195,7 +3934,7 @@ function scheduleRead() {
 }
 async function markVisibleRead() {
   if (!live || !current || document.hidden || !document.hasFocus() || !scroll.clientHeight ||
-      scroll.closest("[inert]") || isComposerSheetOpen() || document.querySelector("dialog[open]")) return;
+      scroll.closest("[inert]") || isComposerSheetOpen() || document.querySelector("dialog:modal")) return;
   // Only acknowledge the reminder seen when the user chose this context.
   // A chat already open here or on another device must not consume a new mark.
   if (openedMarker && openedMarker === current.unread_marker && messagesByChat.has(current.id)) {
@@ -3213,8 +3952,12 @@ async function markVisibleRead() {
   });
   if (!visible.length) return;
   try {
-    await api("chats/" + current.id + "/read", visible.map((m) => m.id));
+    const readChatId = current.id;
+    await api("chats/" + readChatId + "/read", visible.map((m) => m.id));
     for (const m of visible) m.unread = false;
+    if (current?.id === readChatId) {
+      cacheChatMessages(readChatId, messages, hasOlder, undefined);
+    }
   } catch {
     // Reconnect or the next view change will retry. Never clear on failure.
   }
@@ -3244,16 +3987,20 @@ chatResize.observe(composeArea, { box: "border-box" });
 const msgSig = (m) => `${m.status}:${m.text.length}:${m.error || ""}:${m.role}`;
 
 function isGreenCheck(m) {
-  if (m.role !== "check" || m.status !== "completed" || m.error) return false;
+  if (m.role !== "check" || m.status !== "completed" || m.error || m.needs_input) return false;
   const raw = (m.text || "").trim();
-  if (!raw) return true;
+  // A clean process exit alone says nothing about the result. Leave detailed
+  // findings, questions and interactive cards open for the reader.
+  if (!raw || raw.length > 320 || /\?|```|^Orchestrator sent subagent back\b/i.test(raw)) return false;
   const cleaned = raw.replace(
     /\b(?:no|none|zero|0|without)\s+(?:remaining|outstanding|open|blocking|failed|failing|errors?|issues?|blockers?|follow-?ups?)\b/gi,
     "",
   );
   const needsAttention =
     /\b(?:blocked|incomplete|not finished|not complete|failed|failing|error|needs?\s+(?:permission|input|approval|credentials|login|auth)|action required|remaining work|outstanding\s+(?:work|issues?)|could not|unable to)\b/i;
-  return !needsAttention.test(cleaned);
+  return !needsAttention.test(cleaned) &&
+    !/\b(?:not|never|unverified|unable|denied|skipped|pending|cannot|can't|didn't|couldn't)\b/i.test(cleaned) &&
+    /\b(?:verified|passed|completed?|successful(?:ly)?|no (?:further|additional) work)\b/i.test(cleaned);
 }
 
 function checkPreviewText(raw) {
@@ -3261,7 +4008,7 @@ function checkPreviewText(raw) {
     .split(/\r?\n/)
     .map((l) => l.trim())
     .find(Boolean);
-  if (!first) return "No additional work needed";
+  if (!first) return "";
   return first
     .replace(/^#+\s*/, "")
     .replace(/[*_`~]/g, "")
@@ -3292,7 +4039,7 @@ function syncCheckCollapse(row, m, timeLabel) {
     bar.className = "check-bar";
     const badge = document.createElement("span");
     badge.className = "check-badge";
-    badge.innerHTML = icon("check") + "<span>Verified</span>";
+    badge.innerHTML = icon("check") + "<span>Check finished</span>";
     const preview = text("span", "", "check-preview");
     const tm = text("time", timeLabel);
     const chev = document.createElement("span");
@@ -3336,16 +4083,30 @@ function ensureAgentActions(container, m) {
   }
 }
 
-// A follow-up is addressed for one send. It never changes the context's provider.
+// Explicit follow-ups have their own drafts. Choosing a destination for an
+// ambiguous send keeps the text and attachments the user just tried to send.
 let taskRecipient = null;
-function addressTask(task, title) {
-  const key = draftKey() + ".task";
-  if (task) localStorage.setItem(key, JSON.stringify({ task, title }));
-  else localStorage.removeItem(key);
+let separateDraft = false;
+let choosingForDraft = false;
+function showRecipient(task, title, separate) {
   taskRecipient = task;
+  separateDraft = separate;
   $("taskRecipient").hidden = !task;
   $("taskRecipientLabel").textContent = task === "new" ? "Separate task" : task ? "Follow up · " + title : "";
   $("taskRecipient").setAttribute("aria-label", "Clear task selection and return to the main chat");
+}
+function addressTask(task, title) {
+  if (task === taskRecipient) return;
+  const before = draftKey();
+  const key = draftRoot() + ".task";
+  const separate = !!task && !choosingForDraft;
+  if (task) localStorage.setItem(key, JSON.stringify({ task, title, separate }));
+  else localStorage.removeItem(key);
+  showRecipient(task, title, separate);
+  if (before !== draftKey()) {
+    loadDraft();
+    updateTools();
+  }
 }
 $("taskRecipient").onclick = () => {
   addressTask(null);
@@ -3362,13 +4123,24 @@ function taskRequest(reply) {
 }
 
 function taskTitle(request) {
-  const scheduled = request?.text.match(/^\[ACE scheduled run\] (.+)\n/);
-  return scheduled?.[1] || request?.text.replace(/\s+/g, " ").slice(0, 120) || "Earlier request";
+  const raw = request?.text || "";
+  const scheduled = raw.match(/^\[ACE scheduled run\] (.+)\n/);
+  const goal = raw.replace(/^(?:new task\s*[:–-]\s*|go with\s+)/i, "").replace(/\s+/g, " ").trim();
+  return scheduled?.[1] || (goal.length > 120 ? goal.slice(0, 119) + "…" : goal) || "Earlier request";
+}
+
+// A correction can be as short as "make it teal". Keep the original
+// objective visible while still using the latest request for retries.
+function taskObjective(reply) {
+  const first = messages.find((m) => m.task_id === reply.task_id);
+  return (first && taskRequest(first)) || taskRequest(reply);
 }
 
 // A task can change reply IDs during adjustments and completion checks.
 let taskView = null;
 const taskActions = {
+  consult_parent: ["Asking main chat", "Main chat consultation finished"],
+  wait_approval: ["Waiting for approval", "Approval resolved"],
   read_files: ["Reading files", "File read finished"],
   search_files: ["Searching files", "File search finished"],
   command: ["Running a command", "Command finished"],
@@ -3380,8 +4152,27 @@ const taskActions = {
   tool: ["Using a tool", "Tool call finished"],
 };
 
+const adjustmentLabels = { queued: "Update queued", accepted: "Update accepted", restarting: "Restarting with update" };
+
+function needsTaskInput(m) {
+  return Boolean(
+    liveApprovalForTask(m.task_id) ||
+      reviews.pendingTask(m.task_id) ||
+      pendingInputFor(m.id) ||
+      current?.pending_clarification?.message_id === m.id ||
+      (m.needs_input && !current?.pending_inputs && current?.attention === "needs_input"),
+  );
+}
+
 function taskStatus(m) {
-  if (m.status === "running") return m.role === "check" ? "Checking" : "Running";
+  const approval = liveApprovalForTask(m.task_id);
+  if (approval) return approval.browser_handoff ? "Browser handoff" : "Approval needed";
+  if (reviews.pendingTask(m.task_id)) return "Permission needed";
+  if (m.status === "running") {
+    if (!live) return "Reconnecting…";
+    return adjustmentLabels[m.adjustment] || (m.role === "check" ? "Checking" : "Running");
+  }
+  if (needsTaskInput(m)) return pendingInputFor(m.id)?.requires_approval ? "Approval needed" : "Needs input";
   return m.status[0].toUpperCase() + m.status.slice(1);
 }
 
@@ -3416,9 +4207,9 @@ function updateTaskStatus() {
   if (!taskView?.latest) return;
   const m = taskView.latest;
   const running = m.status === "running";
-  const status = running && !live ? "Reconnecting…" : taskStatus(m);
-  $("taskStatus").textContent = status;
-  $("taskStatus").dataset.status = m.status;
+  const status = taskStatus(m);
+  if ($("taskStatus").textContent !== status) $("taskStatus").textContent = status;
+  $("taskStatus").dataset.status = needsTaskInput(m) ? "waiting" : m.status;
   const activity = running && live && m.activity;
   const labels = taskActions[activity?.action];
   // A new activity line takes space from the transcript on short screens.
@@ -3442,6 +4233,7 @@ function taskMessage(m, previous) {
   row.dataset.message = m.id;
   row.dataset.role = m.role;
   const name = m.role === "user" ? (m.dictated ? "You · Dictated" : "You")
+    : m.role === "orchestrator" ? "ACE · Main chat"
     : m.role === "check" ? "Completion check" : agentName(m);
   const label = text("div", "", "msg-meta");
   label.append(text("strong", name), text("time", contextTime.format(new Date(m.created_at))));
@@ -3464,68 +4256,273 @@ function taskMessage(m, previous) {
 
 function updateTaskTranscript(render) {
   const box = $("taskTranscript");
-  const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 35;
+  const follow = atEnd(box);
   render(box);
   if (follow) box.scrollTop = box.scrollHeight;
 }
 
-function renderTaskDetail() {
-  const thread = messages.filter((m) => m.chat_id === current?.id && m.task_id === taskView.id &&
-    !(m.status === "adjusted" && !m.text));
-  const latest = thread.at(-1);
-  if (!latest || taskView.chat !== current?.id) return $("taskDialog").close();
-  const request = taskRequest(latest);
-  const firstPart = thread.find((item) => item.task_scope);
-  const original = firstPart && taskRequest(firstPart);
-  if (original) thread.unshift(original);
-  if (!taskView.latest) $("taskTitle").textContent = taskTitle(request);
-  const changed = taskView.latest?.id !== latest.id || taskView.latest.status !== latest.status;
+// Keep the task index independent of the chat's 30-message scrollback.
+// Only the open context and selected transcript are cached in this panel.
+const taskPanel = $("taskDialog");
+const taskDraft = $("taskDraft");
+const overlayTasks = matchMedia("(max-width: 1079px)");
+const compactTasks = matchMedia("(max-width: 699px)");
+let taskIndex = null;
+
+function showTaskPanel() {
+  if (!taskPanel.open) {
+    closePanel();
+    closeComposerSheet();
+    if ($("view-prism").classList.contains("drawer")) closeDrawer();
+    if (overlayTasks.matches) taskPanel.showModal();
+    else taskPanel.show();
+    $("tasksButton").setAttribute("aria-expanded", "true");
+  }
+  if (!taskIndex || taskIndex.chat !== current?.id) {
+    taskIndex = { chat: current?.id, rows: new Map() };
+    loadTaskIndex();
+  }
+}
+
+overlayTasks.onchange = () => {
+  if (!taskPanel.open) return;
+  const focus = document.activeElement;
+  const box = taskView ? $("taskTranscript") : $("taskList");
+  const top = box.scrollTop;
+  const follow = taskView && atEnd(box);
+  taskPanel.classList.add("task-instant-close");
+  taskPanel.close();
+  void taskPanel.offsetHeight;
+  taskPanel.classList.remove("task-instant-close");
+  showTaskPanel();
+  if (taskPanel.contains(focus)) focus.focus({ preventScroll: true });
+  box.scrollTop = follow ? box.scrollHeight : top;
+};
+
+taskPanel.addEventListener("click", (event) => {
+  if (
+    event.target !== taskPanel ||
+    !taskPanel.matches(":modal") ||
+    event.detail === 0 ||
+    $("view-prism").classList.contains("task-sliding")
+  )
+    return;
+  const rect = taskPanel.getBoundingClientRect();
+  if (
+    event.clientX < rect.left ||
+    event.clientX > rect.right ||
+    event.clientY < rect.top ||
+    event.clientY > rect.bottom
+  ) {
+    taskPanel.close();
+  }
+});
+
+async function loadTaskIndex(before) {
+  const index = taskIndex;
+  if (!index?.chat || index.chat !== current?.id || !taskPanel.open) return;
+  if (index.loading) {
+    if (!before) index.again = true;
+    return;
+  }
+  index.loading = true;
+  index.error = "";
+  try {
+    const page = await api("chats/" + index.chat + "/tasks" + (before ? "?before=" + before : ""));
+    if (index !== taskIndex || index.chat !== current?.id || !taskPanel.open) return;
+    for (const t of page.items) {
+      if (t.chat_id === index.chat && !(index.rows.get(t.task_id)?.id > t.id)) index.rows.set(t.task_id, t);
+    }
+    if (!index.paged || before) index.before = page.before;
+    if (before) index.paged = true;
+  } catch {
+    index.error = "Couldn’t load saved tasks. Retry";
+  } finally {
+    index.loading = false;
+    if (index === taskIndex && index.chat === current?.id && taskPanel.open) {
+      if (index.again) {
+        index.again = false;
+        loadTaskIndex();
+      }
+      renderTasks();
+    }
+  }
+}
+
+function taskGoal(m) {
+  const saved = taskIndex?.rows.get(m.task_id);
+  return saved ? { id: saved.goal_message_id, text: saved.goal } : taskObjective(m);
+}
+
+function taskFeedback(value) {
+  $("taskFeedback").hidden = !value;
+  $("taskFeedback").textContent = value;
+}
+
+function updateTaskSend() {
+  const space = current && spaceFor(current);
+  $("taskSend").disabled = !taskView?.latest || taskView.chat !== current?.id || !taskDraft.value.trim() ||
+    busy || !live || !space || space.archived || !!current?.archived || !available(target);
+}
+taskDraft.oninput = () => {
+  if (!taskView) return;
+  const key = taskView.draftKey;
+  if (taskDraft.value) localStorage.setItem(key, taskDraft.value);
+  else localStorage.removeItem(key);
+  taskFeedback("");
+  updateTaskSend();
+};
+taskDraft.onkeydown = (e) => {
+  if (e.key !== "Enter" || e.shiftKey || e.isComposing || compactTasks.matches) return;
+  e.preventDefault();
+  $("taskSend").click();
+};
+$("taskComposer").onsubmit = async (event) => {
+  event.preventDefault();
+  const view = taskView;
+  if (!view || $("taskSend").disabled || view.chat !== current?.id) return;
+  const draft = taskDraft.value;
+  taskFeedback("Sending…");
+  const ok = await submitMessage(draft, { taskId: view.id });
+  if (ok && localStorage.getItem(view.draftKey) === draft) localStorage.removeItem(view.draftKey);
+  if (taskView?.draftKey !== view.draftKey || taskDraft.value !== draft) return;
+  if (ok) taskDraft.value = "";
+  taskFeedback(ok ? "Sent" : $("notice").textContent || "Couldn’t send. Your draft is saved.");
+  updateTaskSend();
+};
+
+async function loadTaskThread(view, before) {
+  if (view.loading) return;
+  view.loading = true;
+  view.error = "";
+  const path = "chats/" + view.chat;
+  try {
+    const [page, summary] = await Promise.all([
+      api(path + "/messages?task_id=" + view.id + (before ? "&before=" + before : "")),
+      !before && !taskIndex.rows.has(view.id) ? api(path + "/tasks?task_id=" + view.id) : null,
+    ]);
+    if (taskView !== view || view.chat !== current?.id || !taskPanel.open) return;
+    const row = summary?.items.find((t) => t.chat_id === view.chat && t.task_id === view.id);
+    if (row) taskIndex.rows.set(view.id, row);
+    const own = page.filter((m) => m.chat_id === view.chat && m.task_id === view.id);
+    if (!own.length && !before && !view.latest) throw Error("Task unavailable");
+    for (const m of own) view.thread.set(m.id, m);
+    view.before = page.length === 30 ? page[0].id : null;
+  } catch {
+    view.error = "Couldn’t load task history. Retry";
+  } finally {
+    view.loading = false;
+    if (taskView === view && view.chat === current?.id && taskPanel.open) renderTaskDetail(!!before);
+  }
+}
+
+function renderTaskDetail(prepending = false) {
+  if (taskView.chat !== current?.id) return taskPanel.close();
+  // Prefer streamed objects so a delayed history response cannot roll back
+  // accepted steering or replace the object receiving live progress.
+  for (const m of messages) {
+    if (m.chat_id === taskView.chat && m.task_id === taskView.id) taskView.thread.set(m.id, m);
+  }
+  const thread = [...taskView.thread.values()].filter((m) => !(m.status === "adjusted" && !m.text))
+    .sort((a, b) => a.id - b.id);
+  const latest = thread.findLast((m) => m.role !== "user");
+  const box = $("taskTranscript");
+  const oldHeight = box.scrollHeight;
+  const more = text("button", taskView.error || "Earlier activity", "more");
+  more.onclick = () => loadTaskThread(taskView, taskView.before);
+  if (!latest) {
+    box.replaceChildren(taskView.error ? more : text("p", "Loading task…"));
+    return;
+  }
+  const request = taskGoal(latest);
+  const original = thread.find((m) => m.task_scope);
+  if (original && !taskView.before && request?.id && !thread.some((m) => m.id === request.id)) {
+    thread.unshift({ ...original, id: request.id, role: "user", text: original.task_scope, status: "completed", error: null });
+  }
+  const goal = taskTitle(request);
+  $("taskGoal").textContent = goal;
+  const pending = needsTaskInput(latest);
+  const changed = taskView.latest?.id !== latest.id || taskView.latest.status !== latest.status ||
+    taskView.pending !== pending || taskView.goalMessage !== request?.id;
   taskView.latest = latest;
+  taskView.pending = pending;
+  taskView.goalMessage = request?.id;
   if (changed) {
     $("taskAgent").textContent = [agentName(latest), modelName(latest)].filter(Boolean).join(" · ");
-    const jump = text("button", "Show in chat", "task-jump");
+    const jump = text("button", pending && latest.status !== "running" ? "Review in chat" : "Show in chat", "task-jump");
     jump.onclick = () => {
-      $("taskDialog").close();
-      rowById.get(request?.id || latest.id)?.scrollIntoView({ block: "start" });
+      taskPanel.close();
+      jumpToMessage(pending && latest.status !== "running" ? latest.id : request?.id || latest.id);
     };
-    $("taskActions").replaceChildren(jump, ...taskControls(latest, request));
-    if (latest.status === "running" && !taskView.timer) {
+    const [adjust, stop] = taskControls(latest, request);
+    $("taskActions").replaceChildren(jump);
+    if (choosingForDraft) $("taskActions").append(adjust);
+    if (stop) $("taskActions").append(stop);
+    taskDraft.placeholder = pending ? "Reply to this task…" : stop ? "Steer this task…" : "Continue this task…";
+    clearInterval(taskView.timer);
+    if (latest.status === "running") {
+      taskView.started = Date.parse(latest.created_at);
       tickTaskTimer();
       taskView.timer = setInterval(tickTaskTimer, 1000);
-    } else if (latest.status !== "running") {
-      clearInterval(taskView.timer);
-      taskView.timer = null;
+    } else {
       $("taskElapsed").textContent = "";
     }
   }
   updateTaskTranscript((box) => {
     const previous = new Map(Array.from(box.children, (row) => [row.dataset.message, row]));
-    box.replaceChildren(...thread.map((m) => taskMessage(m, previous.get(String(m.id)))));
+    const rows = thread.map((m) => taskMessage(m, previous.get(String(m.id))));
+    if (taskView.before || taskView.error) rows.unshift(more);
+    box.replaceChildren(...rows);
   });
+  renderTaskApproval();
   updateTaskStatus();
+  updateTaskSend();
+  if (prepending) box.scrollTop += box.scrollHeight - oldHeight;
 }
 
 function selectTask(m) {
   clearInterval(taskView?.timer);
-  taskView = m ? { id: m.task_id, chat: m.chat_id, started: Date.parse(m.created_at) } : null;
+  taskView = m ? { id: m.task_id, chat: m.chat_id, thread: new Map(),
+    draftKey: "ace.draft." + m.chat_id + ".steer." + m.task_id } : null;
   for (const id of ["taskHint", "taskList", "newTask"]) $(id).hidden = !!m;
   $("taskDetail").hidden = $("taskBack").hidden = !m;
-  if (!m) {
-    $("taskTitle").textContent = "Active subagents";
-    $("taskTranscript").replaceChildren();
-    $("taskActions").replaceChildren();
-  }
+  $("taskTitle").textContent = m ? "Task" : "Tasks";
+  $("taskGoal").textContent = m?.goal || "";
+  $("taskStatus").textContent = $("taskAgent").textContent = $("taskElapsed").textContent = "";
+  $("taskActivity").hidden = true;
+  $("taskTranscript").replaceChildren();
+  $("taskApproval")?.replaceChildren();
+  if ($("taskApproval")) $("taskApproval").hidden = true;
+  $("taskActions").replaceChildren();
+  taskDraft.value = taskView ? localStorage.getItem(taskView.draftKey) || "" : "";
+  taskFeedback("");
+  updateTaskSend();
 }
 
 function openTask(m) {
+  if (!m.task_id || !current || current.id !== m.chat_id) return;
+  showTaskPanel();
   selectTask(m);
-  if (!$("taskDialog").open) $("taskDialog").showModal();
-  renderTaskDetail();
+  loadTaskThread(taskView);
+  renderTasks();
   $("taskBack").focus();
 }
 
 // Progress is read-only. Never fetch media or mount interactive cards from a preview.
 const progressMd = markdownIt({ html: false, breaks: true }).disable(["image", "link", "autolink"]);
+const progressFence = progressMd.renderer.rules.fence;
+progressMd.renderer.rules.fence = (tokens, i, ...args) => {
+  const token = tokens[i];
+  if (token.info.trim() === "ace-ui") {
+    try {
+      const card = JSON.parse(token.content);
+      const title = typeof card.title === "string" && card.title.trim();
+      // Only the original chat card can act on a decision or grant approval.
+      return "<p><strong>" + progressMd.utils.escapeHtml(title || "See details in chat") + "</strong></p>";
+    } catch {}
+  }
+  return progressFence(tokens, i, ...args);
+};
 
 const stepLabels = {
   read_files: "Read files", search_files: "Search files", command: "Run command",
@@ -3590,9 +4587,9 @@ function progressGroup(cls, glyph) {
 }
 
 function progressMarkdown(body, value) {
-  body.hidden = !value;
   if (body.renderedText === value) return;
   body.renderedText = value;
+  body.hidden = !value;
   body.innerHTML = value ? progressMd.render(value) : "";
 }
 
@@ -3700,7 +4697,7 @@ function renderTimeline(stream, m) {
 }
 
 function renderProgress(panel, passes) {
-  const follow = panel.childElementCount && panel.scrollHeight - panel.clientHeight - panel.scrollTop < 35;
+  const follow = panel.childElementCount && atEnd(panel);
   const previous = new Map(Array.from(panel.children, (el) => [el.dataset.pass, el]));
   for (const m of passes.filter(hasProgress)) {
     const key = String(m.id);
@@ -3713,9 +4710,10 @@ function renderProgress(panel, passes) {
       panel.append(pass);
     }
     previous.delete(key);
-    const status = m.status === "running" && !live ? "Reconnecting…" : taskStatus(m);
-    pass.querySelector(".progress-status").textContent =
-      (m.role === "check" ? "Completion check" : agentName(m)) + " · " + status;
+    const status = taskStatus(m);
+    const label = pass.querySelector(".progress-status");
+    const title = (m.role === "orchestrator" ? "Orchestrator" : m.role === "check" ? "Completion check" : agentName(m)) + " · " + status;
+    if (label.textContent !== title) label.textContent = title;
     const omitted = pass.querySelector(".progress-limit");
     omitted.hidden = !m.progress?.omitted;
     if (!omitted.hidden) omitted.textContent = m.progress.omitted + " earlier activity steps omitted";
@@ -3725,10 +4723,18 @@ function renderProgress(panel, passes) {
   if (follow) panel.scrollTop = panel.scrollHeight;
 }
 
+function updateDelegationLabel(link, reply) {
+  const status = reply.status !== "running" ? (reply.needs_input ? taskStatus(reply) : "Subagent progress")
+    : !live || reply.adjustment || liveApprovalForTask(reply.task_id) ? taskStatus(reply)
+    : reply.role === "check" ? "Subagent checking work" : "Sent to subagent";
+  const label = reply.task_scope ? status + " · " + taskTitle(taskRequest(reply)) : status;
+  const span = link.querySelector("span");
+  if (span.textContent !== label) span.textContent = label;
+}
+
 function syncDelegationLink(row, passes) {
   const reply = passes.at(-1);
   let details = row.querySelector(`.delegation[data-task="${CSS.escape(reply.task_id)}"]`);
-  const running = reply.status === "running";
   // Keep the timeline readable after the final interactive answer appears.
   if (!passes.some(hasProgress)) {
     details?.remove();
@@ -3751,9 +4757,7 @@ function syncDelegationLink(row, passes) {
   }
   const link = details.querySelector("summary");
   link.dataset.task = reply.task_id;
-  const status = !running ? "Subagent progress" :
-    reply.role === "check" ? "Subagent checking work" : "Sent to subagent";
-  link.querySelector("span").textContent = reply.task_scope ? status + " · " + taskTitle(taskRequest(reply)) : status;
+  updateDelegationLabel(link, reply);
   details.querySelector("button").onclick = () => openTask(reply);
   const panel = details.querySelector(".progress-body");
   details.ontoggle = () => details.open ? renderProgress(panel, passes) : panel.replaceChildren();
@@ -3767,9 +4771,58 @@ function updateProgress(msg) {
     if (stream) updateTaskTranscript(() => renderTimeline(stream, msg));
   }
   const request = taskRequest(msg);
-  const panel = rowById.get(request?.id)?.querySelector(`.delegation[open][data-task="${CSS.escape(msg.task_id)}"] .progress-body`);
-  if (panel) renderProgress(panel, messages.filter((m) =>
+  const details = rowById.get(request?.id)?.querySelector(`.delegation[data-task="${CSS.escape(msg.task_id)}"]`);
+  if (details && (msg.adjustment || !live)) updateDelegationLabel(details.firstElementChild, msg);
+  if (details?.open) renderProgress(details.querySelector(".progress-body"), messages.filter((m) =>
     m.request_id === msg.request_id && m.task_id === msg.task_id && m.role !== "user"));
+  if ($("taskDialog").open && !taskView) {
+    const view = $("taskList").querySelector(`.task-link[data-task="${CSS.escape(msg.task_id)}"]`);
+    if (view) updateTaskListStatus(view, msg);
+  }
+}
+
+function updateTaskListStatus(view, m) {
+  const when = new Date(m.created_at);
+  const time = when.toDateString() === new Date().toDateString() ? contextTime.format(when) : contextDate.format(when);
+  const meta = taskStatus(m) + " · " + agentName(m) + " · " + time;
+  const activity = live && m.activity;
+  const label = taskActions[activity?.action]?.[activity.finished ? 1 : 0];
+  const steps = m.progress && m.progress.steps.length + m.progress.omitted;
+  const liveApp = liveApprovalForTask(m.task_id);
+  const progress = liveApp?.title || pendingInputFor(m.id)?.title || [label, steps && (steps + (steps === 1 ? " step" : " steps"))].filter(Boolean).join(" · ");
+  const [status, , detail] = view.children;
+  if (status.textContent !== meta) status.textContent = meta;
+  if (detail.textContent !== progress) detail.textContent = progress;
+  detail.hidden = !progress;
+}
+
+// Keep offsets and speech current synchronously. Markdown, layout reads and
+// scroll writes only need the last state of each visible reply in a frame.
+const dirtyReplies = new Map();
+function queueReply(msg) {
+  if (!dirtyReplies.size) requestAnimationFrame(paintReplies);
+  dirtyReplies.set(msg.id, msg);
+}
+
+function paintReplies() {
+  const batch = [...dirtyReplies.values()];
+  dirtyReplies.clear();
+  let follow;
+  for (const msg of batch) {
+    // A snapshot, context switch or finished pass supersedes queued work.
+    if (msg.chat_id !== current?.id || !messages.includes(msg) || msg.status !== "running") continue;
+    if (msg.task_id) {
+      updateProgress(msg);
+      if (taskView?.latest === msg) updateTaskStatus();
+      continue;
+    }
+    const row = rowById.get(msg.id);
+    if (!row || row.dataset.sig === msgSig(msg)) continue;
+    follow ??= Date.now() >= jumpingUntil && atEnd();
+    body($("msg" + msg.id), msg);
+    row.dataset.sig = msgSig(msg);
+  }
+  if (follow) bottom();
 }
 
 function renderTasks() {
@@ -3788,84 +4841,174 @@ function renderTasks() {
     return button;
   }));
   const button = $("tasksButton");
-  const schedulesOnly = !active.length && !!jobs.length;
-  const label = active.length === 1 ? "subagent" : "subagents";
-  const scheduleLabel = jobs.length === 1 ? "schedule" : "schedules";
-  button.hidden = !active.length && !jobs.length;
-  button.setAttribute("aria-label", "Show " + [
-    active.length && `${active.length} active ${label}`,
-    jobs.length && `${jobs.length} ${scheduleLabel}`,
-  ].filter(Boolean).join(" and "));
-  button.querySelector('[data-icon="agents"]').hidden = $("taskCount").hidden = schedulesOnly;
-  button.querySelector('[data-icon="calendar"]').hidden = $("pendingScheduleCount").hidden = !schedulesOnly;
-  $("taskCount").textContent = String(active.length);
-  $("pendingScheduleCount").textContent = String(jobs.length);
-  $("taskLabel").textContent = schedulesOnly ? scheduleLabel : label;
-  if (!$("taskDialog").open) return;
+  const waiting =
+    liveSubagentApprovals(current).length > 0 ||
+    (current && reviews.pending(current.id)) ||
+    current?.pending_inputs?.some((p) => p.task_id) ||
+    (current?.pending_clarification && messages.some((m) => m.task_id && m.id === current.pending_clarification.message_id));
+  button.dataset.running = String(active.length);
+  button.dataset.schedules = String(jobs.length);
+  button.classList.toggle("attention", !!waiting);
+  button.title = waiting ? "Tasks · Needs your input" : active.length ? "Tasks · Working" : "Tasks";
+  button.setAttribute("aria-description", button.title);
+  if (!taskPanel.open) return;
+  // On wide screens the first chat message can create the context while
+  // its empty task list is already docked alongside the composer.
+  if (!taskIndex?.chat && current && !taskView) showTaskPanel();
+  if (taskIndex?.chat !== current?.id) return;
+  $("taskPermissions").hidden = $("permissionBanner").hidden || !current || !reviews.pending(current.id);
+  $("taskContext").textContent = [activeSpace()?.name, current?.title || "New context"].filter(Boolean).join(" · ");
   if (taskView) return renderTaskDetail();
 
-  $("taskTitle").textContent = jobs.length ? "Tasks in this context" : "Active subagents";
-  const rows = active.map((m) => {
-    const row = text("div", "", "task-item task-turn");
-    row.dataset.status = m.status;
-    const request = taskRequest(m);
-    const view = text("button", "", "task-link");
-    const meta = taskStatus(m) + " · " + agentName(m) + " · " + contextTime.format(new Date(m.created_at));
-    view.append(text("small", meta), text("span", taskTitle(request)));
-    view.insertAdjacentHTML("beforeend", icon("chevronRight"));
-    view.title = "View subagent activity";
-    view.dataset.task = m.task_id;
-    view.onclick = () => openTask(m);
-    row.append(view, ...taskControls(m, request));
-    return row;
-  });
-  if (jobs.length) {
-    rows.push(text("h3", "Schedules"), ...jobs.map(scheduleButton));
+  const latest = new Map(taskIndex.rows);
+  for (const m of messages) {
+    if (!m.task_id || m.chat_id !== current?.id || m.role === "user") continue;
+    if (!(latest.get(m.task_id)?.id > m.id)) latest.set(m.task_id, m);
   }
-  if (!rows.length) rows.push(text("p", "No active subagents in this chat."));
+  const rows = [];
+  const groups = new Map([
+    ["Needs your input", []], ["Working", []], ["Stopped or failed", []], ["Completed", []],
+  ]);
+  for (const m of latest.values()) {
+    const heading = needsTaskInput(m) ? "Needs your input" : m.status === "running" ? "Working"
+      : m.status === "completed" ? "Completed" : "Stopped or failed";
+    groups.get(heading).push(m);
+  }
+  for (const [heading, group] of groups) {
+    if (!group.length) continue;
+    rows.push(text("h3", heading));
+    group.sort((a, b) => heading === "Working" ? a.id - b.id : b.id - a.id);
+    for (const m of group) {
+      const row = text("div", "", "task-item task-turn");
+      row.dataset.status = needsTaskInput(m) ? "waiting" : m.status;
+      const request = taskGoal(m);
+      const view = text("button", "", "task-link");
+      view.append(text("small", ""), text("span", taskTitle(request)), text("small", ""));
+      updateTaskListStatus(view, m);
+      view.insertAdjacentHTML("beforeend", icon("chevronRight"));
+      view.title = "Open task";
+      view.dataset.task = m.task_id;
+      view.onclick = () => openTask(m);
+      row.append(view);
+      if (m.status === "running") row.append(...taskControls(m, request));
+      rows.push(row);
+    }
+  }
+  if (taskIndex.error || taskIndex.before) {
+    const more = text("button", taskIndex.error || "Earlier tasks", "more");
+    more.disabled = taskIndex.loading;
+    more.onclick = () => loadTaskIndex(taskIndex.before);
+    rows.push(more);
+  } else if (!latest.size) {
+    rows.push(text("p", taskIndex.loading ? "Loading tasks…" :
+      "No tasks yet. Ask ACE to take on a goal in this context, or start a separate task.", "task-empty"));
+  }
+  if (jobs.length) rows.push(text("h3", "Schedules"), ...jobs.map(scheduleButton));
+  const focused = document.activeElement?.closest(".task-link")?.dataset.task;
   $("taskList").replaceChildren(...rows);
+  if (focused) $("taskList").querySelector(`[data-task="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
 }
 $("taskBack").onclick = () => {
+  if (!taskView) return;
   const id = taskView.id;
   selectTask(null);
   renderTasks();
   const link = Array.from($("taskList").querySelectorAll(".task-link")).find((el) => el.dataset.task === id);
-  (link || $("taskDialog").querySelector("[data-close]")).focus();
+  (link || taskPanel.querySelector("[data-close]")).focus();
 };
-$("taskDialog").oncancel = (event) => {
+taskPanel.oncancel = (event) => {
   if (!taskView) return;
   event.preventDefault();
   $("taskBack").click();
 };
-$("taskDialog").onclose = () => {
-  if (!$("taskDialog").open) selectTask(null);
+window.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || e.defaultPrevented || !taskPanel.open || document.querySelector("dialog:modal")) return;
+  e.preventDefault();
+  window.__aceTaskBack();
+});
+taskPanel.onclose = () => {
+  if (taskPanel.open) return;
+  $("tasksButton").setAttribute("aria-expanded", "false");
+  choosingForDraft = false;
+  taskIndex = null;
+  selectTask(null);
+};
+window.__aceTaskBack = () => {
+  if (!taskPanel.open || document.querySelector("dialog:modal:not(#taskDialog)")) return false;
+  if (taskView) $("taskBack").click();
+  else taskPanel.close();
+  return true;
 };
 function showTasks(hint) {
+  choosingForDraft = !!hint && !!input.value && !taskRecipient && busy;
   selectTask(null);
-  $("taskHint").textContent = hint || (pendingSchedules(current?.id).length
-    ? "Tap a schedule to change when it runs or pause it."
-    : "Tap a task to see live updates, or adjust it here.");
-  $("taskDialog").showModal();
+  $("taskHint").textContent = hint || "";
+  showTaskPanel();
   renderTasks();
 }
-$("tasksButton").onclick = () => showTasks();
+$("tasksButton").onclick = () => taskPanel.open ? taskPanel.close() : showTasks();
 $("newTask").onclick = () => {
-  $("taskDialog").close();
+  taskPanel.close();
   addressTask("new");
   input.focus();
 };
 
+async function postTurn(path, request) {
+  const pending = outgoing.get(request.request_id);
+  const what = pendingDecisions.has(request.answer_to) ? "choice" : "message";
+
+  // The event stream can deliver the saved turn before the POST returns.
+  // A closed card alone proves nothing: another device may have answered.
+  const receipt = new Promise((resolve) => {
+    pending.check = (rows) => {
+      if (hasReceipt(rows, pending.chatId, request.request_id)) resolve(true);
+    };
+  });
+  // If both the response and live updates are delayed, check by ID.
+  // Never resend an action to find out whether it was accepted.
+  const check = () => api(path + "?request_id=" + encodeURIComponent(request.request_id))
+    .then(pending.check).catch(() => {});
+  const timer = setTimeout(check, 1500);
+  try {
+    const accepted = api(path, request).then((ack) => Number.isSafeInteger(ack?.message_id) && ack.message_id > 0);
+    if (!await Promise.race([accepted, receipt])) throw Error("No confirmation received for this " + what + ".");
+  } catch (e) {
+    if (e.detail || !live) throw e;
+    // An earlier lookup may have preceded the commit. On transport failure
+    // give a fresh lookup or a late event a bounded chance to confirm it.
+    clearTimeout(timer);
+    check();
+    let limit;
+    try {
+      const timeout = new Promise((resolve) => { limit = setTimeout(() => resolve(false), 2000); });
+      if (!(await Promise.race([receipt, timeout]))) {
+        throw Error("Couldn’t confirm your " + what + ". Check the chat before trying again.");
+      }
+    } finally {
+      clearTimeout(limit);
+    }
+  } finally {
+    clearTimeout(timer);
+    delete pending.check;
+  }
+}
+
 async function sendToAgent(path, request, key) {
   try {
-    return await api(path + "/messages", request);
+    return await postTurn(path + "/messages", request);
   } catch (e) {
+    if (path !== "chats/" + current?.id) throw e;
     if (e.detail?.choose_task) {
       localStorage.removeItem(key);
-      showTasks(e.message);
       throw e;
     }
     if (!e.detail?.replace_message_id) throw e;
     const dialog = $("adjustDialog");
+    if (dialog.open) throw Error("Finish the current restart decision before adjusting another task.");
+    // This attempt was rejected. Show the original draft while the user
+    // decides whether to restart, and only show Sending again if they agree.
+    const pending = outgoing.get(request.request_id);
+    setSending(pending, false);
     $("adjustSubject").textContent = e.detail.subject;
     dialog.returnValue = "cancel";
     dialog.showModal();
@@ -3879,15 +5022,16 @@ async function sendToAgent(path, request, key) {
     } else {
       throw Error("Message not sent. The agent is still working.");
     }
+    setSending(pending, true);
     // Keep the original selection for idempotent retries after a lost
     // acknowledgement, even when the restart dialog changed the destination.
-    return api(path + "/messages", request);
+    return postTurn(path + "/messages", request);
   }
 }
 
 function buildMessageRow(m) {
   const row = text("article", "", m.role);
-  row.dataset.id = String(m.id);
+  if (m.id != null) row.dataset.id = String(m.id);
   const timeLabel = new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const meta = text("div", "", "msg-meta");
   if (m.role !== "user") {
@@ -3901,7 +5045,7 @@ function buildMessageRow(m) {
       "strong",
       m.role === "user"
         ? (m.dictated ? "You · Dictated" : "You")
-        : (m.role === "check" ? "Completion check · " : "") + display(m),
+        : (m.role === "orchestrator" ? "Orchestrator · " : m.role === "check" ? "Completion check · " : "") + display(m),
     ),
     text("time", timeLabel),
   );
@@ -3909,7 +5053,7 @@ function buildMessageRow(m) {
     meta.append(copyButton(m.text));
   }
   const content = text("div", "", "message-body");
-  content.id = "msg" + m.id;
+  if (m.id != null) content.id = "msg" + m.id;
   body(content, m);
   if (m.role === "check") {
     const details = text("div", "", "check-details");
@@ -3928,6 +5072,48 @@ function buildMessageRow(m) {
   return row;
 }
 
+function setSending({ row, draft }, sending) {
+  if (row) row.hidden = !sending;
+  if (!draft || sendingDraftKey !== draftKey()) return;
+  input.value = sending ? "" : draft.text;
+  draftDictated = !sending && draft.dictated;
+  sizeInput();
+  if (draft.files.length) {
+    if (sending) pendingAttachments = pendingAttachments.filter((att) => !draft.files.includes(att));
+    else pendingAttachments.unshift(...draft.files);
+    renderAttachmentBar();
+  }
+}
+
+function showOutgoing(request) {
+  const row = buildMessageRow({
+    role: "user", status: "sending", created_at: Date.now(), dictated: request.dictated,
+    text: request.dictated ? request.text : request.text.trim(),
+  });
+  const status = text("span", "Sending…", "delivery-status");
+  status.setAttribute("role", "status");
+  row.querySelector("time").before(status);
+  list.append(row);
+  setThreadMode(true, false);
+  bottom();
+  return row;
+}
+
+// Promote the same bubble in place so a fast receipt never replays the
+// entrance animation. Only the saved user row can supply IDs for file links.
+function confirmOutgoing(row, saved) {
+  row.dataset.status = "completed";
+  row.querySelector(".delivery-status")?.remove();
+  if (!saved) return;
+  outgoing.delete(saved.request_id);
+  row.dataset.id = String(saved.id);
+  row.dataset.sig = msgSig(saved);
+  row.querySelector("time").textContent = new Date(saved.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const content = row.querySelector(".message-body");
+  content.id = "msg" + saved.id;
+  if (content.textContent !== saved.text || content.children.length) body(content, saved);
+}
+
 function renderMessages(reset = false, { prepending = false } = {}) {
   const follow = reset || (!prepending && Date.now() >= jumpingUntil && atEnd());
   const desired = [];
@@ -3940,7 +5126,7 @@ function renderMessages(reset = false, { prepending = false } = {}) {
     if (!tasks.has(m.task_id)) tasks.set(m.task_id, []);
     tasks.get(m.task_id).push(m);
   }
-  let last;
+  let lastUser;
 
   for (const m of messages) {
     // Subagents stream into their own view. Only publish their finished replies
@@ -3948,11 +5134,18 @@ function renderMessages(reset = false, { prepending = false } = {}) {
     if (m.task_id && m.role !== "user" && (m.status === "running" || m.status === "adjusted")) continue;
     if (m.status === "adjusted" && !m.text) continue;
     activeIds.add(m.id);
-    if (last && m.role === "user" && !same(last, m)) {
+    if (lastUser && m.role === "user" && !same(lastUser, m)) {
       desired.push(text("div", "Switched to " + display(m), "handoff"));
     }
     let row = rowById.get(m.id);
     const sig = msgSig(m);
+    const pending = m.role === "user" && outgoing.get(m.request_id);
+    if (pending && pending.chatId === m.chat_id) {
+      pending.check?.([m]);
+      row ||= pending.row;
+      confirmOutgoing(row, m);
+      rowById.set(m.id, row);
+    }
     if (!row) {
       row = buildMessageRow(m);
       rowById.set(m.id, row);
@@ -3995,9 +5188,12 @@ function renderMessages(reset = false, { prepending = false } = {}) {
       }
     }
     desired.push(row);
-    if (m.role === "assistant") last = m;
+    if (m.role === "user") lastUser = m;
   }
 
+  for (const pending of outgoing.values()) {
+    if (pending.chatId === current?.id) desired.push(pending.row);
+  }
   for (const id of Array.from(rowById.keys())) {
     if (!activeIds.has(id)) rowById.delete(id);
   }
@@ -4019,10 +5215,9 @@ function renderMessages(reset = false, { prepending = false } = {}) {
 
   for (const m of messages) seenIds.add(m.id);
   if (messages.length > 0) hydratingThread = false;
-  syncAllMessageInputRows();
   scheduleRead();
 
-  setThreadMode(Boolean(current || messages.length > 0), true);
+  setThreadMode(Boolean(current || desired.length), true);
   $("older").hidden = !hasOlder;
   renderTasks();
   updateTools();
@@ -4033,17 +5228,20 @@ function mainReply() {
   return messages.find((m) => m.chat_id === current?.id && m.status === "running" && !m.task_id);
 }
 
-function updateTools() {
-  scroll.setAttribute("aria-label", current?.title ? "Context messages · " + current.title : "Context messages");
-  const running = !!current?.active_message;
-  const foreground = running && !!mainReply();
-  $("stop").hidden = !foreground && !(voiceMode && running);
-  $("stop").title = !foreground && current?.active_messages?.length > 1 ? "Choose a task to stop" : "Stop reply";
-  $("stop").setAttribute("aria-label", $("stop").title);
-  const space = current ? spaceFor(current) : activeSpace();
+function renderArchivedBanner(space = current ? spaceFor(current) : activeSpace()) {
+  const banner = $("archivedContextBanner");
+  if (!banner) return;
+  const isArchived = Boolean(current?.archived);
+  banner.hidden = !isArchived;
+  const btn = $("restoreContextBtn");
+  if (btn) btn.disabled = !isArchived || busy || !live || !space || space.archived;
+}
+
+// Typing should never walk the transcript or restart approval countdowns.
+function updateSend(space = current ? spaceFor(current) : activeSpace()) {
   const hasReadyAtt = pendingAttachments.some((a) => a.status === "ready");
   const isUploading = pendingAttachments.some((a) => a.status === "uploading");
-  $("send").disabled =
+  const disabled =
     busy ||
     !live ||
     isUploading ||
@@ -4051,15 +5249,37 @@ function updateTools() {
     !available(target) ||
     finishingSend ||
     !space ||
-    space.archived;
-  if ($("attachBtn")) $("attachBtn").disabled = busy || !live || !space || space.archived;
-  $("tune").disabled = busy || !live;
-  $("composerOptionsBtn").disabled = busy || !live;
-  if ($("composerLoopBtn")) $("composerLoopBtn").disabled = busy || !live;
-  if ($("voiceModeBtn")) $("voiceModeBtn").disabled = !live;
-  $("chatAgent").disabled = busy || !target || !live;
-  $("turnOptions").disabled = busy || !available(target) || !live;
+    space.archived ||
+    !!current?.archived;
+  if ($("send").disabled !== !!disabled) $("send").disabled = !!disabled;
+}
+
+function updateTools() {
+  syncThinkingTone();
+  scroll.setAttribute("aria-label", current?.title ? "Context messages · " + current.title : "Context messages");
+  const running = !!current?.active_message;
+  const foreground = running && !!mainReply();
+  $("stop").hidden = !foreground && !(voiceMode && running);
+  $("stop").title = !foreground && current?.active_messages?.length > 1 ? "Choose a task to stop" : "Stop reply";
+  $("stop").setAttribute("aria-label", $("stop").title);
+  const space = current ? spaceFor(current) : activeSpace();
+  const isArchived = !!current?.archived;
+  renderArchivedBanner(space);
+  updateSend(space);
+  if (taskView) updateTaskSend();
+  if ($("attachBtn")) $("attachBtn").disabled = busy || !live || !space || space.archived || isArchived;
+  $("tune").disabled = busy || !live || isArchived;
+  $("composerOptionsBtn").disabled = busy || !live || isArchived;
+  if ($("composerLoopBtn")) $("composerLoopBtn").disabled = busy || !live || isArchived;
+  if ($("voiceModeBtn")) $("voiceModeBtn").disabled = !live || isArchived;
+  $("chatAgent").disabled = busy || !target || !live || isArchived;
+  $("turnOptions").disabled = busy || !available(target) || !live || isArchived;
+  if ($("subagentFieldset")) $("subagentFieldset").disabled = $("turnOptions").disabled;
   $("chatModel").disabled = $("turnOptions").disabled || $("chatModel").dataset.fixed === "true";
+  if ($("subagentModel")) {
+    $("subagentModel").disabled =
+      Boolean($("subagentFieldset")?.disabled) || $("subagentModel").dataset.fixed === "true";
+  }
   if ($("chatModelTrigger")) $("chatModelTrigger").disabled = $("chatAgent").disabled;
   const autoCheckEnabled = current ? current.completion_check !== false : newCheck;
   $("autoCheck").setAttribute("aria-checked", String(autoCheckEnabled));
@@ -4067,8 +5287,8 @@ function updateTools() {
   renderAssumedIntentBanner();
   syncLoopControls();
   renderContextLoopBanner();
-  syncComposerSummary(target, autoCheckEnabled, activeAssumedIntent());
-  $("moveHint").hidden = !isScratchChat(current) || running;
+  syncComposerSummary(target, autoCheckEnabled, activeAssumedIntent(), activeSubagentTarget());
+  $("moveHint").hidden = !isScratchChat(current) || running || isArchived;
   $("moveHint").disabled = $("workspace").disabled = busy || !live || dictating;
   $("folderName").textContent = space
     ? (space.root !== space.path ? "Isolated · " : "") + space.name
@@ -4082,10 +5302,23 @@ function updateTools() {
     header.dataset.hasContext = String(Boolean(current));
     $("contextCrumbSpace").textContent = spaceLabel;
     $("contextCrumbTitle").textContent = titleLabel;
-    header.title = current ? `${spaceLabel} · ${titleLabel} — Context details` : `${spaceLabel} — Switch workspace`;
-    header.setAttribute("aria-label", current ? `Context details for ${titleLabel} in ${spaceLabel}` : `Workspace ${spaceLabel}`);
+    header.title = current
+      ? `${spaceLabel} · ${titleLabel}${isArchived ? " (Archived)" : ""} — Context details`
+      : `${spaceLabel} — Switch workspace`;
+    header.setAttribute(
+      "aria-label",
+      current
+        ? `Context details for ${titleLabel}${isArchived ? " (Archived)" : ""} in ${spaceLabel}`
+        : `Workspace ${spaceLabel}`,
+    );
   }
-  input.placeholder = dictating ? "Listening…" : target ? "Message " + agentName(target) + "…" : "Install a coding agent to chat";
+  input.placeholder = isArchived
+    ? "Restore this context to send messages"
+    : dictating
+      ? "Listening…"
+      : target
+        ? "Message " + agentName(target) + "…"
+        : "Install a coding agent to chat";
 }
 
 const contextTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
@@ -4094,6 +5327,8 @@ const contextDate = new Intl.DateTimeFormat(undefined, { day: "numeric", month: 
 let editingContext;
 const contextRead = $("contextRead");
 const contextDismissInput = $("contextDismissInput");
+const archiveContextBtn = $("archiveContext");
+const contextArchiveHint = $("contextArchiveHint");
 function syncContextRead(chat) {
   contextRead.hidden = typeof chat.unread !== "boolean";
   editingContext.unread = chat.unread;
@@ -4109,6 +5344,26 @@ function syncContextInput(chat) {
   contextDismissInput.innerHTML = icon("check");
   contextDismissInput.append(count === 1 ? "Dismiss needs input" : `Dismiss ${count} input prompts`);
 }
+function syncContextArchive(chat) {
+  if (!archiveContextBtn) return;
+  const isArchived = Boolean(chat.archived);
+  editingContext.archived = isArchived;
+  archiveContextBtn.innerHTML = icon(isArchived ? "restore" : "archive");
+  archiveContextBtn.append(isArchived ? "Restore context" : "Archive context");
+  archiveContextBtn.classList.toggle("primary", isArchived);
+  if (contextArchiveHint) {
+    contextArchiveHint.textContent = isArchived
+      ? "Returns this context to its workspace so you can continue the conversation."
+      : "Hides this context on all devices, pauses attached schedules and keeps its history.";
+  }
+}
+function syncEditingContext(chat) {
+  if (!$("contextDialog").open || editingContext?.id !== chat?.id) return;
+  if (chat.unread !== editingContext.unread) syncContextRead(chat);
+  const count = Array.isArray(chat.pending_inputs) ? chat.pending_inputs.length : 0;
+  if (count !== editingContext.pendingInputCount) syncContextInput(chat);
+  if (Boolean(chat.archived) !== Boolean(editingContext.archived)) syncContextArchive(chat);
+}
 function contextDetails(chat) {
   const { id, title: original } = chat;
   editingContext = { id, original };
@@ -4116,6 +5371,8 @@ function contextDetails(chat) {
   syncContextRead(chat);
   if (contextDismissInput) contextDismissInput.disabled = false;
   syncContextInput(chat);
+  if (archiveContextBtn) archiveContextBtn.disabled = false;
+  syncContextArchive(chat);
   const code = $("contextId");
   code.textContent = id;
   $("copyContextId").replaceChildren(copyButton(id, "Copy context ID", code));
@@ -4126,6 +5383,125 @@ function contextDetails(chat) {
   $("renameContext").disabled = true;
   $("contextDialog").showModal();
 }
+
+function sortByUpdatedDesc(items) {
+  return items.slice().sort((a, b) => {
+    const dt = Date.parse(b.updated_at || "") - Date.parse(a.updated_at || "");
+    return dt !== 0 ? dt : String(a.id).localeCompare(String(b.id));
+  });
+}
+
+function applyArchivedState(chat) {
+  const ws = spaceFor(chat);
+  if (chat.archived) {
+    for (const [spaceId, cached] of chatsBySpace) {
+      if (cached.items.some((c) => c.id === chat.id)) {
+        chatsBySpace.set(spaceId, { ...cached, items: cached.items.filter((c) => c.id !== chat.id) });
+      }
+    }
+    const existing = archivedChatsState.items.find((c) => c.id === chat.id);
+    const items = existing && existing.updated_at === chat.updated_at
+      ? archivedChatsState.items.map((c) => (c.id === chat.id ? chat : c))
+      : sortByUpdatedDesc([chat, ...archivedChatsState.items.filter((c) => c.id !== chat.id)]);
+    archivedChatsState = { ...archivedChatsState, items };
+  } else {
+    if (archivedChatsState.items.some((c) => c.id === chat.id)) {
+      archivedChatsState = {
+        ...archivedChatsState,
+        items: archivedChatsState.items.filter((c) => c.id !== chat.id),
+      };
+    }
+    if (ws) {
+      const cached = chatsBySpace.get(ws.id);
+      if (cached) {
+        if (cached.loading && !cached.items.length) {
+          chatsBySpace.delete(ws.id);
+        } else if (cached.items.some((c) => c.id === chat.id)) {
+          cached.items = cached.items.map((c) => (c.id === chat.id ? chat : c));
+        } else if (cached.hasMore) {
+          chatsBySpace.delete(ws.id);
+        } else {
+          chatsBySpace.set(ws.id, {
+            items: sortByUpdatedDesc([chat, ...cached.items]),
+            hasMore: cached.hasMore,
+          });
+        }
+      }
+    }
+  }
+  syncEditingContext(chat);
+  renderHistory();
+}
+
+async function setContextArchived(id, archived, { fromDialog = false } = {}) {
+  const saved = await api("chats/" + id + "/archive", { archived }, "PATCH");
+  if (saved?.id !== id) throw Error("Update the ACE host to archive contexts.");
+  const wasCurrent = archived && current?.id === id;
+  applyArchivedState(saved);
+  if (wasCurrent) {
+    if (voiceMode) setVoiceMode(false);
+    open(null);
+  } else if (!archived && current?.id === id) {
+    current = saved;
+    updateTools();
+  }
+  if (fromDialog && editingContext?.id === id && $("contextDialog").open) {
+    $("contextDialog").close();
+  }
+  if (archived) {
+    notice("Context archived.");
+    const undo = text("button", "Undo", "copy");
+    undo.type = "button";
+    undo.onclick = () => {
+      undo.disabled = true;
+      setContextArchived(id, false)
+        .then((restored) => {
+          if (wasCurrent && !current && !input.value.trim()) {
+            const ws = spaceFor(restored);
+            if (ws && !ws.archived) openInWorkspace(ws.id, restored);
+          }
+        })
+        .catch((e) => notice(e.message));
+    };
+    $("notice").append(" ", undo);
+  } else {
+    notice("Context restored.");
+  }
+  clearTimeout(catalogTimer);
+  syncCatalog();
+  return saved;
+}
+
+if (archiveContextBtn) {
+  archiveContextBtn.onclick = async () => {
+    const editing = editingContext;
+    if (!editing) return;
+    archiveContextBtn.disabled = true;
+    $("contextError").textContent = "";
+    try {
+      await setContextArchived(editing.id, !editing.archived, { fromDialog: true });
+    } catch (e) {
+      if (editing === editingContext && $("contextDialog").open) $("contextError").textContent = e.message;
+      else notice(e.message);
+    } finally {
+      if (editing === editingContext) archiveContextBtn.disabled = false;
+    }
+  };
+}
+
+$("restoreContextBtn")?.addEventListener("click", async () => {
+  const targetChat = current;
+  if (!targetChat?.archived) return;
+  const btn = $("restoreContextBtn");
+  btn.disabled = true;
+  try {
+    await setContextArchived(targetChat.id, false);
+  } catch (e) {
+    notice(e.message);
+  } finally {
+    updateTools();
+  }
+});
 
 contextRead.onclick = async () => {
   const editing = editingContext;
@@ -4193,27 +5569,200 @@ $("contextForm").onsubmit = async (event) => {
 
 function renderHistory() {
   for (const [space, group] of workspaceGroups()) {
-    if (!chatsBySpace.has(space.id) && live) loadSpaceChats(space.id);
+    const entry = chatsBySpace.get(space.id);
+    if ((!entry || entry.stale) && live && !entry?.loading) {
+      loadSpaceChats(space.id, { background: space.id !== activeSpace()?.id });
+    }
     renderSpaceHistory(space.id, group);
+  }
+  renderArchivedContexts();
+}
+
+async function loadArchivedChats(reset = false) {
+  if (!live) return;
+  if (archivedChatsState.loading && !reset) return;
+  const offset = reset ? 0 : archivedChatsState.items.length;
+  const pending = {
+    items: archivedChatsState.items.slice(),
+    hasMore: reset ? false : archivedChatsState.hasMore,
+    loading: true,
+    loaded: archivedChatsState.loaded,
+    error: false,
+  };
+  archivedChatsState = pending;
+  renderArchivedContexts();
+  try {
+    const page = await api(archivedChatsQuery(offset));
+    if (archivedChatsState !== pending) return;
+    const merged = reset ? page : pending.items.concat(page.filter((c) => !pending.items.some((p) => p.id === c.id)));
+    archivedChatsState = {
+      items: merged,
+      hasMore: page.length === 50,
+      loading: false,
+      loaded: true,
+      error: false,
+    };
+  } catch (e) {
+    if (archivedChatsState !== pending) return;
+    archivedChatsState = { ...pending, loading: false, error: true };
+    if (!isAbortError(e)) notice(e.message);
+  }
+  renderArchivedContexts();
+}
+
+function renderArchivedContexts() {
+  const details = $("archivedContexts");
+  const host = $("archivedContextList");
+  const more = $("moreArchivedChats");
+  if (!details || !host || !more) return;
+  const serverTotal = totalArchivedChats();
+  const count = archivedChatsState.loaded
+    ? Math.max(serverTotal, archivedChatsState.items.length)
+    : serverTotal || archivedChatsState.items.length;
+  details.hidden = count === 0;
+  if (count === 0) details.open = false;
+  const countEl = $("archivedContextCount");
+  if (countEl) countEl.textContent = count ? `(${count})` : "";
+  if (details.open && !archivedChatsState.loaded && !archivedChatsState.loading && !archivedChatsState.error && live) {
+    loadArchivedChats(true);
+  }
+  const { items: chats, hasMore, loading, error } = archivedChatsState;
+  if ($("contextDialog").open) {
+    const editing = chats.find((c) => c.id === editingContext?.id);
+    if (editing) syncEditingContext(editing);
+  }
+  host.setAttribute("aria-busy", String(!!loading));
+  host.toggleAttribute("data-error", !!error);
+  more.hidden = !hasMore && !error;
+  more.disabled = !!loading;
+  more.textContent = error ? "Retry" : "Load more";
+  more.onclick = () => loadArchivedChats(error && !archivedChatsState.loaded);
+  const today = new Date().toDateString();
+  const listSig =
+    today +
+    "|" +
+    chats
+      .map((c) => `${c.id}\t${c.title || ""}\t${c.updated_at || ""}\t${spaceFor(c)?.name || ""}\t${display(c)}`)
+      .join("\n");
+  if (listSig === historySignatures.get(host) && host.children.length === chats.length) {
+    const activeId = current?.id || "";
+    for (const el of host.querySelectorAll(".history-row")) {
+      el.classList.toggle("selected", el.dataset.chatId === activeId);
+    }
+    return;
+  }
+  historySignatures.set(host, listSig);
+  host.replaceChildren(
+    ...chats.map((c) => {
+      const el = text("button", "", "history-row" + (current?.id === c.id ? " selected" : ""));
+      el.type = "button";
+      el.dataset.chatId = c.id;
+      const updated = new Date(c.updated_at);
+      const label =
+        updated.toDateString() === today ? contextTime.format(updated) : contextDate.format(updated);
+      const space = spaceFor(c);
+      el.title = [c.title || "New context", space?.name, display(c), "Archived"].filter(Boolean).join(" · ");
+      const mark = text("i", "", "archived-row-icon");
+      mark.setAttribute("aria-hidden", "true");
+      mark.innerHTML = icon("archive");
+      const meta = text("small", [space?.name, agentName(c), label].filter(Boolean).join(" · "));
+      el.append(mark, text("span", c.title || "New context"), meta);
+      const latest = () => archivedChatsState.items.find((item) => item.id === c.id);
+      el.onclick = () => {
+        const chat = latest();
+        if (!chat) return;
+        const targetSpace = spaceFor(chat);
+        if (!targetSpace || targetSpace.archived) {
+          notice("Restore this workspace to open its context.");
+          return;
+        }
+        openInWorkspace(targetSpace.id, chat);
+      };
+      return sidebarRow(el, "Manage archived context " + (c.title || "New context"), "Manage context", () => {
+        const chat = latest();
+        if (chat) contextDetails(chat);
+      });
+    }),
+  );
+}
+
+$("archivedContexts")?.addEventListener("toggle", () => {
+  if ($("archivedContexts").open && !archivedChatsState.loaded && !archivedChatsState.loading && live) {
+    loadArchivedChats(true);
+  }
+});
+
+const spaceLoadQueue = [];
+let activeSpaceLoads = 0;
+
+function persistSpaceChats(id, items, hasMore) {
+  if (!id || !Array.isArray(items)) return;
+  cacheSet(
+    "space:" + id,
+    { items: items.slice(0, 50), hasMore: Boolean(hasMore) || items.length > 50 },
+    { group: "space", maxGroupItems: 24 },
+  );
+}
+
+function pumpSpaceQueue() {
+  if (!live) {
+    spaceLoadQueue.length = 0;
+    return;
+  }
+  while (activeSpaceLoads < 1 && spaceLoadQueue.length) {
+    const next = spaceLoadQueue.shift();
+    const cached = chatsBySpace.get(next.id);
+    if (cached && !cached.stale && !next.more && !cached.error) continue;
+    runLoadSpaceChats(next.id, next);
   }
 }
 
-async function loadSpaceChats(id) {
+function loadSpaceChats(id, { more = false, background = false } = {}) {
   const previous = chatsBySpace.get(id);
   if (previous?.loading) return;
-  const pending = { items: previous?.items || [], hasMore: previous?.hasMore, loading: true };
+  if (background && activeSpaceLoads >= 1) {
+    if (!spaceLoadQueue.some((j) => j.id === id && j.more === more)) {
+      spaceLoadQueue.push({ id, more });
+    }
+    return;
+  }
+  runLoadSpaceChats(id, { more });
+}
+
+async function runLoadSpaceChats(id, { more = false } = {}) {
+  const previous = chatsBySpace.get(id);
+  if (previous?.loading) return;
+  const offset = more ? (previous?.items.length || 0) : 0;
+  const pending = {
+    items: previous?.items || [],
+    hasMore: previous?.hasMore,
+    loading: true,
+    dirty: false,
+  };
   chatsBySpace.set(id, pending);
+  activeSpaceLoads++;
   try {
-    const page = await api(chatsQuery(pending.items.length, id));
+    const page = await api(chatsQuery(offset, id));
     // A newer chat event, move or reconnect may have replaced this list.
     if (chatsBySpace.get(id) !== pending) return;
-    chatsBySpace.set(id, { items: pending.items.concat(page), hasMore: page.length === 50 });
+    const merged = more
+      ? pending.items.concat(page.filter((c) => !pending.items.some((p) => p.id === c.id)))
+      : page;
+    const hasMore = page.length === 50;
+    chatsBySpace.set(id, { items: merged, hasMore });
+    if (!more) persistSpaceChats(id, merged, hasMore);
+    if (pending.dirty && live) {
+      chatsBySpace.set(id, { items: merged, hasMore, stale: true });
+    }
   } catch (e) {
     if (chatsBySpace.get(id) !== pending) return;
     chatsBySpace.set(id, { ...pending, loading: false, error: true });
-    notice(e.message);
+    if (!isAbortError(e)) notice(e.message);
+  } finally {
+    activeSpaceLoads = Math.max(0, activeSpaceLoads - 1);
+    renderHistory();
+    pumpSpaceQueue();
   }
-  renderHistory();
 }
 
 const statusLabels = {
@@ -4223,7 +5772,14 @@ const statusLabels = {
   working: "Working",
 };
 function sidebarStatus(c) {
-  if (reviews.pending(c.id) || c.pending_clarification || c.attention === "needs_input") return "needs_input";
+  if (
+    liveSubagentApprovals(c).length > 0 ||
+    reviews.pending(c.id) ||
+    c.pending_clarification ||
+    c.attention === "needs_input"
+  ) {
+    return "needs_input";
+  }
   if (c.attention === "error") return "error";
   if (c.active_message || c.active_subagents) return "working";
   return c.attention === "unread" ? "unread" : "";
@@ -4233,11 +5789,7 @@ function renderSpaceHistory(id, group) {
   const { items: chats = [], hasMore, loading, error } = chatsBySpace.get(id) || {};
   if ($("contextDialog").open) {
     const editing = chats.find((c) => c.id === editingContext?.id);
-    if (editing) {
-      if (editing.unread !== editingContext.unread) syncContextRead(editing);
-      const count = Array.isArray(editing.pending_inputs) ? editing.pending_inputs.length : 0;
-      if (count !== editingContext.pendingInputCount) syncContextInput(editing);
-    }
+    if (editing) syncEditingContext(editing);
   }
   const today = new Date().toDateString();
   const host = group.querySelector(".history-list");
@@ -4248,7 +5800,7 @@ function renderSpaceHistory(id, group) {
   more.disabled = !!loading;
   more.textContent = error ? "Retry" : "Load more";
   more.onclick = () => {
-    loadSpaceChats(id);
+    loadSpaceChats(id, { more: !error || chats.length > 0 });
     renderSpaceHistory(id, group);
   };
   const listSig =
@@ -4257,7 +5809,7 @@ function renderSpaceHistory(id, group) {
     chats
       .map(
         (c) =>
-          `${c.id}\t${c.title || ""}\t${c.updated_at || ""}\t${c.active_message || ""}\t${c.active_subagents || 0}\t${pendingSchedules(c.id).length}\t${display(c)}\t${sidebarStatus(c)}\t${!!c.unread_marker}\t${(c.pending_inputs || []).map((p) => p.message_id).join(",")}`,
+          `${c.id}\t${c.title || ""}\t${c.updated_at || ""}\t${c.active_message || ""}\t${c.active_subagents || 0}\t${pendingSchedules(c.id).length}\t${display(c)}\t${sidebarStatus(c)}\t${!!c.unread_marker}\t${(c.pending_inputs || []).map((p) => p.message_id).join(",")}\t${(c.subagent_approvals || []).map((a) => a.id).join(",")}`,
       )
       .join("\n");
   if (listSig === historySignatures.get(host) && host.children.length === chats.length) {
@@ -4281,20 +5833,20 @@ function renderSpaceHistory(id, group) {
       const meta = text("small", "");
       if (status) {
         el.dataset.status = status;
+        const firstLive = status === "needs_input" ? liveSubagentApprovals(c)[0] : null;
         const firstInput = status === "needs_input" ? (c.pending_inputs || [])[0] : null;
         el.title +=
           " · " +
           statusLabels[status] +
-          (firstInput?.title ? ": " + firstInput.title : "") +
-          (firstInput?.superseded ? " (may be superseded)" : "") +
+          (firstLive?.title ? ": " + firstLive.title : firstInput?.title ? ": " + firstInput.title : "") +
+          (!firstLive && firstInput?.superseded ? " (may be superseded)" : "") +
           " · " +
           label;
         const mark = text("i", "", "chat-status");
         mark.setAttribute("aria-hidden", "true");
         if (status !== "unread") mark.innerHTML = icon(status);
         el.append(mark);
-        if (status !== "working" || !c.active_subagents)
-          meta.append(text("strong", statusLabels[status], "chat-status-label"), " · ");
+        meta.append(text("strong", statusLabels[status], "chat-status-label"), " · ");
         if (c.unread_marker && status !== "unread") {
           el.dataset.unread = "";
           el.title += " · Unread";
@@ -4311,7 +5863,6 @@ function renderSpaceHistory(id, group) {
         badge.append(String(scheduled));
         meta.prepend(badge);
       }
-      showSubagents(meta, c.active_subagents);
       el.append(text("span", c.title || "New context"), meta);
       const latest = () => chatsBySpace.get(id)?.items.find((item) => item.id === c.id);
       el.onclick = () => {
@@ -4324,6 +5875,12 @@ function renderSpaceHistory(id, group) {
       });
     }),
   );
+}
+function activeSubagentTarget() {
+  return current ? (current.subagent_target ? targetOf(current.subagent_target) : null) : newSubagentTarget;
+}
+function sameSubagent(a, b) {
+  return (!a && !b) || same(a, b);
 }
 async function switchTo(next) {
   if (!target || same(next, target) || busy) return;
@@ -4343,10 +5900,38 @@ async function switchTo(next) {
   } finally {
     busy = false;
     showTarget(target);
+    showSubagentTarget(activeSubagentTarget(), target);
     updateTools();
   }
 }
-initProfiles(api, switchTo, () => target);
+async function switchSubagentTo(next) {
+  const prior = activeSubagentTarget();
+  if (sameSubagent(next, prior) || busy) return;
+  busy = true;
+  updateTools();
+  try {
+    if (current) {
+      current = await api("chats/" + current.id + "/subagent-target", { target: next || null }, "PATCH");
+      subagentTarget = current.subagent_target ? targetOf(current.subagent_target) : null;
+      notice(
+        subagentTarget
+          ? "Subagents will use " + display(subagentTarget) + "."
+          : "Subagents will use the orchestrator model.",
+      );
+    } else {
+      newSubagentTarget = next ? targetOf(next) : null;
+      subagentTarget = newSubagentTarget;
+    }
+  } catch (e) {
+    subagentTarget = prior;
+    notice(e.message);
+  } finally {
+    busy = false;
+    showSubagentTarget(activeSubagentTarget(), target);
+    updateTools();
+  }
+}
+initProfiles(api, switchTo, () => target, switchSubagentTo, () => activeSubagentTarget());
 
 function showMovedChat(chat, items) {
   const dest = items.find((w) => w.path === chatPath(chat));
@@ -4406,6 +5991,9 @@ function sizeInput() {
   input.style.height = Math.min(input.scrollHeight, 132) + "px";
 }
 let draftDictated = false;
+// Keep the original saved draft recoverable if the WebView closes mid-send.
+// Typing a new draft takes ownership of its storage immediately.
+let sendingDraftKey = null;
 let interimStart = null;
 let replacingDraft = false;
 // Keep existing plain-text draft keys readable across client versions.
@@ -4418,17 +6006,17 @@ function saveDraft(key, value, dictated) {
 // Another tab may have selected a different chat or edited the same draft.
 // Never overwrite its localStorage or navigate away from unsaved work.
 export function canRefreshChat() {
-  if (!live || restoring || busy || dictating || finishingSend || voiceMode || pendingAttachments.length ||
+  if (!live || restoring || busy || pendingDecisions.size || dictating || finishingSend || voiceMode || pendingAttachments.length || parkedAttachments.size ||
       current?.active_message || messages.some((m) => m.status === "running") ||
       !$("loopQuickMenu").hidden || !atEnd() || list.querySelector("[data-edited]")) return false;
-  if (!current && (!newCheck || newLoopConfig || newAssumedTouched ||
+  if (!current && (!newCheck || newLoopConfig || newAssumedTouched || newSubagentTarget ||
       (target && !same(target, initialTarget())))) return false;
   const key = draftKey();
   return String(activeSpace()?.id) === localStorage.getItem("ace.workspace") &&
     (current?.id || "") === localStorage.getItem("ace.active") &&
     (localStorage.getItem(key) || "") === input.value &&
     (localStorage.getItem(key + ".dictated") === "1") === draftDictated &&
-    (JSON.parse(localStorage.getItem(key + ".task"))?.task || null) === taskRecipient;
+    (JSON.parse(localStorage.getItem(draftRoot() + ".task"))?.task || null) === taskRecipient;
 }
 
 // In-chat forms keep unsubmitted choices in the DOM until the card is replaced.
@@ -4441,23 +6029,35 @@ for (const event of ["input", "click"]) {
 }
 
 function restoreDraft() {
-  const key = draftKey();
-  input.value = localStorage.getItem(key) || "";
-  draftDictated = !!input.value && localStorage.getItem(key + ".dictated") === "1";
-  replacingDraft = false;
   let recipient;
   try {
-    recipient = JSON.parse(localStorage.getItem(key + ".task"));
+    recipient = JSON.parse(localStorage.getItem(draftRoot() + ".task"));
   } catch {}
-  addressTask(recipient?.task || null, recipient?.title);
+  showRecipient(recipient?.task || null, recipient?.title, !!recipient?.separate);
+  loadDraft();
+}
+function loadDraft() {
+  const key = draftKey();
+  if (attachmentDraft !== key) {
+    if (pendingAttachments.length) parkedAttachments.set(attachmentDraft, pendingAttachments);
+    pendingAttachments = parkedAttachments.get(key) || [];
+    parkedAttachments.delete(key);
+    attachmentDraft = key;
+    renderAttachmentBar();
+  }
+  input.value = key === sendingDraftKey ? "" : localStorage.getItem(key) || "";
+  draftDictated = !!input.value && localStorage.getItem(key + ".dictated") === "1";
+  replacingDraft = false;
+  interimStart = null;
   sizeInput();
 }
 function draftChanged(dictated) {
+  if (draftKey() === sendingDraftKey) sendingDraftKey = null;
   draftDictated = dictated;
   replacingDraft = false;
   saveDraft(draftKey(), input.value, draftDictated);
   sizeInput();
-  updateTools();
+  updateSend();
 }
 restoreDraft();
 input.addEventListener("beforeinput", () => {
@@ -4475,6 +6075,7 @@ input.addEventListener("keydown", (e) => {
 });
 export function dictate(value, { commit = false, finished = false, focus = false } = {}) {
   if (!dictating) notice("");
+  const wasDictating = dictating;
   dictating = !finished;
   if (value) {
     // Only the current phrase can be revised. Keep typed text, spacing and
@@ -4485,38 +6086,159 @@ export function dictate(value, { commit = false, finished = false, focus = false
     interimStart = start + space.length;
     draftChanged(true);
     input.scrollTop = input.scrollHeight;
-  } else updateTools();
+  }
+  if (wasDictating !== dictating) updateTools();
   if (commit || finished) interimStart = null;
   if (focus && input.value && !document.hidden) input.focus();
 }
 
-async function refresh(reset = false) {
-  if (!current) return;
-  const id = current.id,
-    seq = ++revision;
+// Deltas can outrun a reconnect snapshot. Repeated gaps must never invalidate a
+// slow read. Retain only the furthest missing position for each live reply.
+const streamGaps = new Map();
+function recoverStream(evt) {
+  // An unseen activity or summary needs a fresh snapshot even if its reply
+  // appeared in a concurrent read that started before the event.
+  const end = evt.type === "chat_delta" ? evt.offset + evt.text.length : Infinity;
+  streamGaps.set(evt.message_id, Math.max(end, streamGaps.get(evt.message_id) || 0));
+  if (pendingRefresh) return;
+  const nonce = epoch;
+  pendingRefresh = setTimeout(async () => {
+    if (historyLoad?.epoch === nonce) await historyLoad.promise.catch(() => {});
+    if (epoch !== nonce) return;
+    const missing = [...streamGaps].some(([id, end]) => {
+      const m = messages.find((item) => item.id === id);
+      return !m || (m.status === "running" && m.text.length < end);
+    });
+    clearStreamGaps();
+    if (missing) refresh().catch((e) => { if (!isAbortError(e)) notice(e.message); });
+  }, 200);
+}
+function clearStreamGaps() {
+  clearTimeout(pendingRefresh);
+  pendingRefresh = null;
+  streamGaps.clear();
+}
+
+function incrementalAnchor(items, chat) {
+  if (!chat || !items.length || !Object.prototype.hasOwnProperty.call(chat, "last_message_id")) {
+    return null;
+  }
+  const through = Math.min(chat.active_from || Infinity, chat.active_message || Infinity);
+  let cut = -1;
+  for (let i = 0; i < items.length; i++) {
+    const m = items[i];
+    if (
+      m.status === "running" ||
+      (m.unread && chat.unread) ||
+      (m.needs_input && !m.timed_approval && m.text?.includes("requires_approval")) ||
+      m.id >= through
+    ) {
+      cut = i;
+      break;
+    }
+  }
+  if (cut === 0) return null;
+  return cut === -1 ? items[items.length - 1].id : items[cut - 1].id;
+}
+
+// Sending, handoffs, completion and resync can all request the same history.
+// Allow just one read at a time, with a trailing read for changes in flight.
+function refresh(reset = false, { forceFull = false } = {}) {
+  if (!current) return Promise.resolve();
+  if (historyLoad?.epoch === epoch && historyLoad.id === current.id) {
+    historyLoad.again = true;
+    historyLoad.reset ||= reset;
+    historyLoad.forceFull ||= forceFull;
+    return historyLoad.promise;
+  }
+  historyLoad?.controller?.abort();
+  const controller = new AbortController();
+  const load = (historyLoad = { epoch, id: current.id, reset, forceFull, controller });
+  load.promise = (async () => {
+    try {
+      do {
+        load.again = false;
+        await loadMessages(load);
+        load.forceFull = false;
+      } while (load.again && load.epoch === epoch && load.id === current?.id);
+    } finally {
+      if (load === historyLoad) historyLoad = null;
+    }
+  })();
+  return load.promise;
+}
+
+async function loadMessages(load) {
+  const { id, controller } = load;
+  const signal = controller?.signal;
+  const stale = () => current?.id !== id || load.epoch !== epoch || load.again || Boolean(signal?.aborted);
   const count = messages.length;
   const path = "chats/" + id + "/messages";
-  const newest = await api(path);
-  if (current?.id !== id || seq !== revision) return;
+  const anchor = load.forceFull ? null : incrementalAnchor(messages, current);
+  let newest;
+  try {
+    newest = await api(anchor != null ? path + "?after=" + anchor : path, undefined, "GET", { signal });
+  } catch (e) {
+    if (isAbortError(e) || current?.id !== id || load.epoch !== epoch) return;
+    if (!messages.length) {
+      setThreadState("error", "Couldn’t load conversation.", () => {
+        setThreadState("loading", "Loading conversation…");
+        refresh(true, { forceFull: true }).catch((err) => {
+          if (!isAbortError(err)) notice(err.message);
+        });
+      });
+    }
+    throw e;
+  }
+  for (const pending of outgoing.values()) {
+    if (pending.chatId === id) pending.check?.(newest);
+  }
+  if (stale()) return;
+
+  if (anchor != null && newest.length === 0) {
+    applyAuthoritativeNeedsInput(current, messages);
+    if (!current.unread) {
+      for (const m of messages) m.unread = false;
+    }
+    current.active_messages = messages.filter((m) => m.status === "running").map((m) => m.id);
+    current.active_message = current.active_messages[0] ?? null;
+    setThreadState(null);
+    cacheChatMessages(id, messages, hasOlder, chatSyncMeta(current, messages));
+    renderMessages(load.reset);
+    if (taskPanel.open) loadTaskIndex();
+    load.reset = false;
+    return;
+  }
+
+  const incrementalMerge = anchor != null && newest.length < 30;
   // A long-running task can be many pages behind more recent work.
   const earliest = messages.find((m) => m.status === "running");
   const through = Math.min(earliest?.id || Infinity, current.active_from || current.active_message || Infinity);
   let fullPage = newest.length === 30;
-  while (fullPage && newest[0].id >= through) {
-    const page = await api(path + "?before=" + newest[0].id);
-    if (current?.id !== id || seq !== revision) return;
-    newest.unshift(...page);
-    fullPage = page.length === 30;
+  if (!incrementalMerge) {
+    while (fullPage && newest[0].id >= through) {
+      const page = await api(path + "?before=" + newest[0].id, undefined, "GET", { signal });
+      if (stale()) return;
+      newest.unshift(...page);
+      fullPage = page.length === 30;
+    }
   }
-  const prior = count && newest.length ? messages.filter((m) => m.id < newest[0].id) : [];
-  if (!prior.length) hasOlder = fullPage;
+  const prior = incrementalMerge
+    ? messages.filter((m) => m.id <= anchor)
+    : count && newest.length
+      ? messages.filter((m) => m.id < newest[0].id)
+      : [];
+  if (!incrementalMerge && !prior.length) hasOlder = fullPage;
   applyAuthoritativeNeedsInput(current, prior);
+  if (!current.unread) {
+    for (const m of prior) m.unread = false;
+  }
   // An open approval can be older than the page refreshed by an answer.
   // Recheck just its request so another device can't keep a stale button.
   for (const m of prior) {
     if (!m.needs_input || m.timed_approval || !m.text.includes("requires_approval")) continue;
-    const pass = await api(path + "?request_id=" + encodeURIComponent(m.request_id));
-    if (current?.id !== id || seq !== revision) return;
+    const pass = await api(path + "?request_id=" + encodeURIComponent(m.request_id), undefined, "GET", { signal });
+    if (stale()) return;
     const saved = pass.find((item) => item.id === m.id);
     if (saved) {
       m.needs_input = saved.needs_input;
@@ -4527,6 +6249,7 @@ async function refresh(reset = false) {
   for (const m of newest) {
     if (m.status !== "running") continue;
     const local = messages.find((item) => item.id === m.id);
+    if (local?.adjustment && (!m.adjustment || m.adjustment === "queued")) m.adjustment = local.adjustment;
     if (local?.activity && (!m.activity || Date.parse(local.activity.at) > Date.parse(m.activity.at))) {
       m.activity = local.activity;
     }
@@ -4536,10 +6259,17 @@ async function refresh(reset = false) {
       m.reasoning_summary = local.reasoning_summary;
   }
   messages = prior.concat(newest);
+  if (Object.prototype.hasOwnProperty.call(current, "last_message_id") && messages.length) {
+    const newestId = messages[messages.length - 1].id;
+    if (!current.last_message_id || newestId > current.last_message_id) current.last_message_id = newestId;
+  }
   current.active_messages = messages.filter((m) => m.status === "running").map((m) => m.id);
   current.active_message = current.active_messages[0] ?? null;
-  cacheChatMessages(id, messages, hasOlder);
-  renderMessages(reset);
+  setThreadState(null);
+  cacheChatMessages(id, messages, hasOlder, chatSyncMeta(current, messages));
+  renderMessages(load.reset);
+  if (taskPanel.open) loadTaskIndex();
+  load.reset = false;
   if (voiceMode && current?.active_message) {
     const activeMsg = messages.find((m) => m.id === current.active_message);
     if (activeMsg && activeMsg.role === "assistant" && activeMsg.status === "running") {
@@ -4556,11 +6286,11 @@ $("older").onclick = async () => {
     const height = scroll.scrollHeight;
     hasOlder = prev.length === 30;
     messages.unshift(...prev);
-    cacheChatMessages(id, messages, hasOlder);
+    cacheChatMessages(id, messages, hasOlder, undefined);
     renderMessages(false, { prepending: true });
     scroll.scrollTop += scroll.scrollHeight - height;
   } catch (e) {
-    notice(e.message);
+    if (!isAbortError(e)) notice(e.message);
   }
 };
 function open(c, explicit = true) {
@@ -4569,16 +6299,24 @@ function open(c, explicit = true) {
   const wasRestoring = restoring;
   restoring = false;
   epoch++;
-  revision++;
+  const openEpoch = epoch;
+  historyLoad?.controller?.abort();
+  clearStreamGaps();
   jumpSeq++;
   jumpingUntil = 0;
-  closeComposerSheet({ restoreFocus: false });
-  onChatFocus?.();
-  closeDrawer();
+  if (explicit) {
+    closeComposerSheet({ restoreFocus: false });
+    onChatFocus?.();
+    closeDrawer();
+  }
   const prevId = current?.id || null;
   const nextId = c?.id || null;
   const sameContext = Boolean(c && prevId === nextId && !wasRestoring && messages.length > 0);
   if (prevId !== nextId) {
+    cancelPendingMedia();
+    for (const [id, pending] of outgoing) {
+      if (pending.row.dataset.status !== "sending") outgoing.delete(id);
+    }
     needsInputIndex = 0;
     $("taskDialog").close();
     clearTimeout(voiceAutoTimer);
@@ -4592,39 +6330,98 @@ function open(c, explicit = true) {
     }
   }
   const prevTarget = target;
+  const prevSubagent = subagentTarget;
   current = c;
+  setChatFocus(nextId);
   if (!current) {
     newCheck = true;
     newLoopConfig = null;
     newAssumedTouched = false;
     newAssumedIntent = { ...defaultAssumedIntent };
+    newSubagentTarget = null;
   }
   closeLoopQuickMenu();
   target = c ? targetOf(c) : initialTarget();
+  subagentTarget = activeSubagentTarget();
   localStorage.setItem("ace.active", c?.id || "");
   if (!c && activeSpace()) localStorage.setItem("ace.draftSpace", activeSpace().id);
   const needTargetRender = !same(prevTarget, target) || !$("chatAgent").options.length;
+  const needSubagentRender = needTargetRender || !sameSubagent(prevSubagent, subagentTarget);
   if (sameContext) {
+    setThreadState(null);
     renderHistory();
     if (needTargetRender) showTarget(target);
+    if (needSubagentRender) showSubagentTarget(subagentTarget, target);
     updateTools();
-    refresh(false).catch((e) => notice(e.message));
+    if (explicit || !isCacheFreshForChat(messagesByChat.get(c.id), c)) {
+      refresh(false).catch((e) => {
+        if (!isAbortError(e)) notice(e.message);
+      });
+    }
     return;
   }
   const cached = c ? messagesByChat.get(c.id) : null;
   messages = cached ? cached.items.slice() : [];
-  if (c && messages.length) applyAuthoritativeNeedsInput(c, messages);
+  if (c && messages.length) {
+    applyAuthoritativeNeedsInput(c, messages);
+    if (!c.unread) {
+      for (const m of messages) m.unread = false;
+    }
+  }
   hasOlder = cached ? cached.hasOlder : false;
-  revokeMediaBlobs();
   rowById.clear();
   seenIds.clear();
   hydratingThread = true;
+  setThreadState(null);
   restoreDraft();
   notice("");
   renderMessages(true);
   renderHistory();
   if (needTargetRender) showTarget(target);
-  if (c) refresh(!cached).catch((e) => notice(e.message));
+  if (needSubagentRender) showSubagentTarget(subagentTarget, target);
+  if (!c) return;
+  if (cached) {
+    if (!isCacheFreshForChat(cached, c)) {
+      refresh(false).catch((e) => {
+        if (!isAbortError(e)) notice(e.message);
+      });
+    } else if (cached.meta?.unread && !c.unread) {
+      cacheChatMessages(c.id, messages, hasOlder, chatSyncMeta(c, messages));
+    }
+    return;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(c, "last_message_id") &&
+    c.last_message_id === null &&
+    !c.active_message &&
+    !c.active_messages?.length
+  ) {
+    cacheChatMessages(c.id, [], false, chatSyncMeta(c, []));
+    return;
+  }
+  scheduleThreadLoadingState(openEpoch, c.id);
+  cacheGet("chat:" + c.id).then((stored) => {
+    if (epoch !== openEpoch || current?.id !== c.id) return;
+    if (Array.isArray(stored?.items) && stored.items.length) {
+      messages = stored.items.slice();
+      hasOlder = Boolean(stored.hasOlder);
+      applyAuthoritativeNeedsInput(c, messages);
+      if (!c.unread) {
+        for (const m of messages) m.unread = false;
+      }
+      cacheChatMessages(c.id, messages, hasOlder, stored.meta || null, { persist: false });
+      setThreadState(null);
+      renderMessages(true);
+      if (isCacheFreshForChat(stored, c)) return;
+      refresh(false).catch((e) => {
+        if (!isAbortError(e)) notice(e.message);
+      });
+      return;
+    }
+    refresh(true).catch((e) => {
+      if (!isAbortError(e)) notice(e.message);
+    });
+  });
 }
 $("newButton").onclick = () => open(null);
 $("contextHeader")?.addEventListener("click", () => {
@@ -4753,20 +6550,24 @@ $("chatLoopPreset")?.addEventListener("change", (e) => {
   const existing = activeLoopConfig();
   persistLoopConfig(existing ? { ...existing, methodology: preset } : defaultLoopConfig(preset));
 });
+const saveLoopInputs = () => {
+  clearTimeout(loopSaveTimer);
+  const cfg = activeLoopConfig();
+  if (!cfg) return;
+  persistLoopConfig({
+    ...cfg,
+    verify_command: $("chatLoopVerify")?.value || null,
+    max_iterations: cfg.infinite ? null : Number($("chatLoopMaxIter")?.value) || 8,
+    iteration_timeout_minutes: Number($("chatLoopTimeout").value) || null,
+  });
+};
 const scheduleLoopInputSave = () => {
   clearTimeout(loopSaveTimer);
-  loopSaveTimer = setTimeout(() => {
-    const cfg = activeLoopConfig();
-    if (!cfg) return;
-    persistLoopConfig({
-      ...cfg,
-      verify_command: $("chatLoopVerify")?.value || null,
-      max_iterations: cfg.infinite ? null : Number($("chatLoopMaxIter")?.value) || 8,
-    });
-  }, 260);
+  loopSaveTimer = setTimeout(saveLoopInputs, 260);
 };
 $("chatLoopVerify")?.addEventListener("input", scheduleLoopInputSave);
 $("chatLoopMaxIter")?.addEventListener("input", scheduleLoopInputSave);
+$("chatLoopTimeout")?.addEventListener("change", saveLoopInputs);
 $("chatLoopInfinite")?.addEventListener("click", () => {
   const cfg = activeLoopConfig();
   if (!cfg) return;
@@ -4802,7 +6603,7 @@ bindIntentTimeout("default", () => defaultAssumedIntent, persistDefaultAssumedIn
 async function controlCountdown(action) {
   const chat = current;
   const pending = chat?.pending_clarification;
-  if (!pending || (busy && action !== "cancel")) return;
+  if (!pending || ((busy || pendingDecisions.has(pending.message_id)) && action !== "cancel")) return;
   const path = "chats/" + chat.id;
   const buttons = $("assumedIntentBanner").querySelectorAll("button");
   buttons.forEach((btn) => btn.disabled = true);
@@ -4879,7 +6680,8 @@ $("needsInputDismissAllBtn")?.addEventListener("click", async () => {
     renderNeedsInputBanner();
   }
 });
-async function submitMessage(rawText, { fromVoice = false, fromComposer = false, taskId, answerTo, onAccepted } = {}) {
+async function submitMessage(rawText, { fromVoice = false, fromComposer = false, taskId, answerTo, decision, onAccepted } = {}) {
+  if (pendingDecisions.has(answerTo)) return false;
   const recipient = fromComposer ? taskRecipient : null;
   const newTask = recipient === "new";
   if (fromComposer) taskId = newTask ? undefined : recipient || undefined;
@@ -4893,48 +6695,85 @@ async function submitMessage(rawText, { fromVoice = false, fromComposer = false,
     draft = draft.trim() ? `${draft.trimEnd()}\n\n${attLines}` : attLines;
   }
   const space = current ? spaceFor(current) : activeSpace();
-  if (busy || !live || !draft.trim() || !available(target) || !space || space.archived) {
+  if (busy || !live || !draft.trim() || !available(target) || !space || space.archived || current?.archived) {
+    if (decision) notice(live ? "Can’t send this choice right now." : "Reconnect to ACE to send your choice.");
     if (fromVoice && voiceMode) {
       voicePhase = current?.active_message ? "thinking" : "standby";
       renderVoiceBar("Unable to send right now");
     }
     return false;
   }
-  if (!window.AceNative && "Notification" in window && Notification.permission === "default") {
+  if (!decision && !window.AceNative && "Notification" in window && Notification.permission === "default") {
     Notification.requestPermission().catch(() => {});
   }
   closeComposerSheet({ restoreFocus: false });
   closeLoopQuickMenu();
-  busy = true;
-  updateTools();
+  if (decision) {
+    pendingDecisions.set(answerTo, decision);
+    syncMessageInputRow(rowById.get(answerTo), messages.find((m) => m.id === answerTo));
+    renderNeedsInputBanner();
+  } else {
+    busy = true;
+    updateTools();
+  }
   notice("");
+  let pending, request;
   try {
-    if (!current) {
-      const key = draftKey();
-      current = await api("chats", {
-        ...target,
-        workspace_id: activeSpace().id,
-        completion_check: newCheck,
-        loop_config: newLoopConfig,
-        assumed_intent: newAssumedIntent,
-      });
-      localStorage.setItem("ace.active", current.id);
-      saveDraft(draftKey(), input.value, draftDictated);
-      saveDraft(key, "", false);
-    }
-    const key = "ace.retry." + current.id;
-    const prior = JSON.parse(localStorage.getItem(key) || "null");
-    const request =
+    const retryKey = () => "ace.retry." + current.id +
+      (decision ? ".decision." + answerTo : taskId ? "." + taskId : newTask ? ".new" : "");
+    const prior = current && JSON.parse(localStorage.getItem(retryKey()) || "null");
+    request =
       prior?.text === draft && prior.task_id === taskId && prior.answer_to === answerTo &&
         !!prior.new_task === newTask && !!prior.dictated === dictated && same(prior, target)
         ? prior
         : { ...target, text: draft, request_id: uuid(), task_id: taskId, answer_to: answerTo,
             ...(newTask ? { new_task: true } : {}), ...(dictated ? { dictated: true } : {}) };
     request.workspace_id = space.id;
-    localStorage.setItem(key, JSON.stringify(request));
+    // A retry after a disconnect may already be in the reloaded history.
+    // Acknowledge it locally without a second bubble or another POST.
+    const saved = prior === request && hasReceipt(messages, current.id, request.request_id);
+    pending = { chatId: current?.id, draft: fromComposer && { text: rawText, dictated, files: readyAtts } };
+    if (fromComposer) sendingDraftKey = draftKey();
+    setSending(pending, true);
+    if (!saved) {
+      pending.row = showOutgoing(request);
+      outgoing.set(request.request_id, pending);
+    }
+    if (!current) {
+      const key = draftKey();
+      current = await api("chats", {
+        ...target,
+        ...(newSubagentTarget ? { subagent_target: newSubagentTarget } : {}),
+        workspace_id: activeSpace().id,
+        completion_check: newCheck,
+        loop_config: newLoopConfig,
+        assumed_intent: newAssumedIntent,
+      });
+      pending.chatId = current.id;
+      setChatFocus(current.id);
+      subagentTarget = current.subagent_target ? targetOf(current.subagent_target) : null;
+      localStorage.setItem("ace.active", current.id);
+      attachmentDraft = draftKey();
+      if (sendingDraftKey === key) {
+        sendingDraftKey = draftKey();
+        saveDraft(sendingDraftKey, rawText, dictated);
+      } else saveDraft(draftKey(), input.value, draftDictated);
+      saveDraft(key, "", false);
+    }
+    const key = retryKey();
     const path = "chats/" + current.id;
-    await sendToAgent(path, request, key);
-    localStorage.removeItem(key);
+    if (!saved) {
+      localStorage.setItem(key, JSON.stringify(request));
+      await sendToAgent(path, request, key);
+      confirmOutgoing(pending.row);
+    }
+    if (JSON.parse(localStorage.getItem(key))?.request_id === request.request_id) localStorage.removeItem(key);
+    onAccepted?.();
+    // Decisions don't lock the composer. The user may already be elsewhere.
+    if (decision && current?.id !== decision.chatId) {
+      outgoing.delete(request.request_id);
+      return true;
+    }
     if (answerTo != null) {
       const answered = messages.find((m) => m.id === answerTo);
       if (answered) answered.needs_input = false;
@@ -4945,14 +6784,15 @@ async function submitMessage(rawText, { fromVoice = false, fromComposer = false,
         current.pending_clarification = null;
       }
     }
-    onAccepted?.();
-    if (fromComposer && recipient === taskRecipient) addressTask(null);
-    if (fromComposer && input.value === rawText && draftDictated === dictated) {
-      input.value = "";
-      draftChanged(false);
-      if (window.AceNative) input.blur();
-    }
     if (readyAtts.length) clearPendingAttachments(readyAtts);
+    if (fromComposer && sendingDraftKey) {
+      if (localStorage.getItem(sendingDraftKey) === rawText) saveDraft(sendingDraftKey, "", false);
+      sendingDraftKey = null;
+      if (recipient === taskRecipient) {
+        addressTask(null);
+        if (window.AceNative) input.blur();
+      }
+    }
     hydratingThread = false;
     // The host has accepted the request. Don't keep Send disabled for two
     // more round trips or report an accepted message as failed on disconnect.
@@ -4964,28 +6804,52 @@ async function submitMessage(rawText, { fromVoice = false, fromComposer = false,
       renderHistory();
       updateTools();
     }).catch(() => {});
-    // A simultaneous chat event can supersede this history request. Follow
-    // the sent message even if the event's refresh is the one that renders.
-    bottom();
     refresh().catch((e) => {
-      if (current?.id === submitted.id) notice("Message accepted. " + e.message);
+      if (!isAbortError(e) && current?.id === submitted.id) notice("Message accepted. " + e.message);
     });
-    if (voiceMode && !streamVoice) {
-      resetStreamVoice({ abort: false });
+    // History can create a feeder before the send is acknowledged, even
+    // when the agent hasn't produced a single speakable sentence yet.
+    if (voiceMode && !streamVoice?.stream && !voiceSpeakingManual) {
       lastVoiceBarDetail = "";
       voicePhase = "thinking";
       renderVoiceBar("Speaking live as reply streams…");
     }
     return true;
   } catch (e) {
+    if (pending?.row?.dataset.status === "completed") {
+      if (fromComposer) sendingDraftKey = null;
+      if (pending.chatId === current?.id) notice("Message accepted. " + e.message);
+      return true;
+    }
+    if (pending?.row) {
+      outgoing.delete(request.request_id);
+      pending.row.remove();
+      if (!current) setThreadMode(false);
+    }
+    if (decision && current?.id !== decision.chatId) return false;
     notice(e.message, true);
+    if (fromComposer && pending) {
+      const key = sendingDraftKey;
+      if (key === draftKey()) {
+        if (!pending.row?.hidden) setSending(pending, false);
+        if (e.detail?.choose_task) showTasks(e.message);
+      } else if (key) {
+        if (readyAtts.length) parkedAttachments.set(key, [...readyAtts, ...(parkedAttachments.get(key) || [])]);
+      } else {
+        // Never mix the unsent text or its files into a newer draft.
+        if (readyAtts.length) clearPendingAttachments(readyAtts);
+        $("notice").append(" ", copyButton(draft, "Copy original message"));
+      }
+      sendingDraftKey = null;
+    }
     if (voiceMode) {
       voicePhase = "standby";
       renderVoiceBar("Send failed · tap Speak to retry");
     }
     return false;
   } finally {
-    busy = false;
+    if (decision) pendingDecisions.delete(answerTo);
+    else busy = false;
     updateTools();
   }
 }
@@ -5012,7 +6876,10 @@ $("composer").onsubmit = async (e) => {
   await submitMessage(input.value, { fromComposer: true });
 };
 let catalogTimer,
-  loadId = 0;
+  loadId = 0,
+  connectSeq = 0,
+  connectRetryTimer = null,
+  connectRetryDelay = 2000;
 async function loadCatalog() {
   const seq = ++loadId;
   const [providers, folders, defAssumed] = await Promise.all([
@@ -5033,15 +6900,33 @@ async function loadCatalog() {
     restoring && !Number(localStorage.getItem("ace.workspace")) && localStorage.getItem("ace.active");
   const restored = previous ? await api("chats/" + previous).catch(() => null) : null;
   if (seq !== loadId) return false;
+  cacheSet("meta:workspaces", folders, { group: "meta" });
+  supportsLoopTimeout = !!providers.loop_iteration_timeout;
   setProviders(providers);
   loopBridge?.setLoopProviders?.(providers);
   for (const w of folders.items) {
     const cached = chatsBySpace.get(w.id);
     if (!cached || cached.loading) continue;
-    if (w.archived || cached.items.length > w.chats || (!cached.hasMore && cached.items.length !== w.chats))
+    if (w.archived) {
       chatsBySpace.delete(w.id);
+    } else if (cached.items.length > w.chats || (!cached.hasMore && cached.items.length !== w.chats)) {
+      chatsBySpace.set(w.id, { ...cached, stale: true });
+    }
   }
+  const prevArchivedTotal = totalArchivedChats();
   setSpaces(folders, restored);
+  const nextArchivedTotal = totalArchivedChats();
+  if (nextArchivedTotal === 0) {
+    archivedChatsState = { items: [], hasMore: false, loading: false, loaded: false, error: false };
+  } else if (
+    archivedChatsState.loaded &&
+    (prevArchivedTotal !== nextArchivedTotal ||
+      archivedChatsState.items.length > nextArchivedTotal ||
+      (!archivedChatsState.hasMore && archivedChatsState.items.length !== nextArchivedTotal))
+  ) {
+    if ($("archivedContexts")?.open && live) loadArchivedChats(true);
+    else archivedChatsState = { items: [], hasMore: false, loading: false, loaded: false, error: false };
+  }
   return true;
 }
 async function syncCatalog() {
@@ -5049,42 +6934,87 @@ async function syncCatalog() {
   try {
     if (!(await loadCatalog())) return;
     if (!current && !available(target)) target = initialTarget();
-    if (current && !inView(current) && !busy) open(null);
+    if (current && !inView(current) && !busy) open(null, false);
     else {
       renderHistory();
       showTarget(target);
+      showSubagentTarget(activeSubagentTarget(), target);
       updateTools();
     }
   } catch (e) {
-    notice(e.message);
+    if (!isAbortError(e)) notice(e.message);
   }
 }
 const reviews = permissionQueue(api, () => {
   renderHistory();
+  renderTasks();
   renderNeedsInputBanner();
 });
+
+async function hydrateFromLocalCache() {
+  try {
+    const savedActive = localStorage.getItem("ace.active") || "";
+    const savedSpaceId = Number(localStorage.getItem("ace.workspace")) || 0;
+    const [folders, spaceCache, chatCache] = await Promise.all([
+      cacheGet("meta:workspaces"),
+      savedSpaceId ? cacheGet("space:" + savedSpaceId) : Promise.resolve(null),
+      savedActive ? cacheGet("chat:" + savedActive) : Promise.resolve(null),
+    ]);
+    if (live || !restoring) return;
+    if (savedSpaceId && Array.isArray(spaceCache?.items) && !chatsBySpace.has(savedSpaceId)) {
+      chatsBySpace.set(savedSpaceId, {
+        items: spaceCache.items,
+        hasMore: Boolean(spaceCache.hasMore),
+        stale: true,
+      });
+    }
+    if (savedActive && Array.isArray(chatCache?.items) && !messagesByChat.has(savedActive)) {
+      cacheChatMessages(savedActive, chatCache.items, Boolean(chatCache.hasOlder), chatCache.meta || null, {
+        persist: false,
+      });
+    }
+    if (folders?.items?.length) {
+      setSpaces(folders);
+    }
+  } catch {}
+}
+hydrateFromLocalCache();
+
 export async function connected() {
+  const seq = ++connectSeq;
+  clearTimeout(connectRetryTimer);
+  connectRetryTimer = null;
   reviews.refresh();
-  const nonce = epoch;
   const first = restoring;
   try {
-    if (!(await loadCatalog())) return;
+    if (!(await loadCatalog()) || seq !== connectSeq) return;
+    const activeId = activeSpace()?.id;
     const items = await api(chatsQuery());
+    if (seq !== connectSeq) return;
     live = true;
+    connectRetryDelay = 2000;
     loadSchedules();
     updateTaskStatus();
-    if (nonce !== epoch || busy) {
+    if (busy) {
       updateTools();
+      await refresh();
       return;
     }
-    chatsBySpace.clear();
-    chatsBySpace.set(activeSpace().id, { items, hasMore: items.length === 50 });
-    const pendingChat = first ? window.AceNative?.consumePendingChat?.() || "" : "";
+    for (const [spaceId, entry] of chatsBySpace) {
+      if (spaceId !== activeId) {
+        chatsBySpace.set(spaceId, { ...entry, loading: false, stale: true });
+      }
+    }
+    chatsBySpace.set(activeId, { items, hasMore: items.length === 50 });
+    persistSpaceChats(activeId, items, items.length === 50);
+    archivedChatsState = { items: [], hasMore: false, loading: false, loaded: false, error: false };
+    if ($("archivedContexts")?.open && totalArchivedChats() > 0) loadArchivedChats(true);
+    const [pendingChat, pendingTask] = notificationTarget(first ? window.AceNative?.consumePendingChat?.() : "");
     const id = pendingChat || (first ? localStorage.getItem("ace.active") : current?.id);
     const restored = id
       ? items.find((c) => c.id === id) || (await api("chats/" + id).catch(() => null))
       : null;
-    if (nonce !== epoch) return;
+    if (seq !== connectSeq) return;
     const moved = restored && current?.id === restored.id && chatPath(current) !== chatPath(restored);
     if (restored && (pendingChat || moved || first) && !inView(restored)) {
       const ws = spaceFor(restored);
@@ -5104,25 +7034,50 @@ export async function connected() {
         }
       }
       open(restored && inView(restored) ? restored : null, !!pendingChat);
+      if (pendingTask && current?.id === pendingChat) openTask({ chat_id: pendingChat, task_id: pendingTask });
     } else {
       current = restored;
+      setChatFocus(current?.id || null);
       if (current) {
         target = targetOf(current);
+        subagentTarget = activeSubagentTarget();
         syncLoadedNeedsInput(current);
       }
       showTarget(target);
+      showSubagentTarget(activeSubagentTarget(), target);
       renderHistory();
-      await refresh();
+      if (current && !isCacheFreshForChat(messagesByChat.get(current.id), current)) {
+        await refresh();
+      }
     }
     if (!target)
       notice("Sign in to a coding CLI on your computer, then choose Scan for CLIs in Settings → Host.", true);
     else if (!available(target)) notice("This agent is unavailable. Choose an installed provider.", true);
     updateTools();
   } catch (e) {
+    if (seq !== connectSeq || isAbortError(e)) return;
     notice(e.message, true);
+    const retry = text("button", "Retry", "copy");
+    retry.type = "button";
+    retry.onclick = () => {
+      retry.disabled = true;
+      connected();
+    };
+    $("notice").append(" ", retry);
+    connectRetryTimer = setTimeout(() => {
+      if (seq === connectSeq && !live) connected();
+    }, connectRetryDelay);
+    connectRetryDelay = Math.min(10000, connectRetryDelay * 2);
   }
 }
 export function disconnected() {
+  connectSeq++;
+  clearTimeout(connectRetryTimer);
+  connectRetryTimer = null;
+  connectRetryDelay = 2000;
+  historyLoad?.controller?.abort();
+  cancelPendingMedia();
+  spaceLoadQueue.length = 0;
   reviews.clear();
   live = false;
   updateTaskStatus();
@@ -5130,42 +7085,37 @@ export function disconnected() {
     if (m.task_id && m.status === "running") updateProgress(m);
   }
   epoch++;
+  clearStreamGaps();
   loadId++;
   jumpSeq++;
   jumpingUntil = 0;
   updateTools();
   if (!internet) authorize();
 }
+// Native clients carry the same opaque destination for warm and cold starts.
+// Keep accepting older notifications that identify just the context.
+function notificationTarget(value) {
+  const [chat, task] = String(value || "").split("#");
+  const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+  return [uuid.test(chat) ? chat : "", uuid.test(task) ? task : ""];
+}
 function notifyTurnCompleted(evt) {
   if (!evt.turn_done || evt.status === "stopped") return;
   const failed = evt.status === "failed";
-  const prefix = failed ? "ACE · Turn failed" : evt.is_check ? "ACE · Verified" : "ACE · Reply ready";
+  const prefix = failed
+    ? "ACE · Turn failed"
+    : evt.requires_approval
+      ? "ACE · Approval needed"
+      : evt.needs_input
+        ? "ACE · Input needed"
+        : evt.is_check
+          ? "ACE · Check finished"
+          : evt.task_id ? "ACE · Task finished" : "ACE · Reply ready";
   const heading = evt.title ? `${prefix} · ${evt.title}` : prefix;
   const summary =
     evt.summary || (failed ? "Turn failed — inspect the chat for details." : "Completion action finished.");
 
-  // Direct TLS Android posts notifications natively from Java's TLS reader thread (even when locked/backgrounded).
-  if (window.AceNative) {
-    if (!internet) window.AceNative.notifyCompletion?.(heading, summary, evt.chat_id || "", failed);
-    return;
-  }
-  // On localhost, the local ACE daemon already sends a native OS notification (notify-send / osascript).
-  const isLoopback = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
-  if (isLoopback) return;
-  if ("Notification" in window && Notification.permission === "granted") {
-    try {
-      const n = new Notification(heading, {
-        body: summary,
-        icon: "/icon.png",
-        tag: "ace-turn-" + (evt.chat_id || ""),
-      });
-      n.onclick = () => {
-        window.focus();
-        if (evt.chat_id) window.__aceOpenChat?.(evt.chat_id);
-        n.close();
-      };
-    } catch {}
-  }
+  notifyContext(evt, heading, summary, failed);
 }
 
 function notifyAssumedReminder(evt) {
@@ -5175,34 +7125,43 @@ function notifyAssumedReminder(evt) {
   const body = `Recommended: ${evt.summary || "Agent's best option"} — open ACE to reply or cancel.`;
   notice(`${prefix}: ${evt.summary || "Reply or cancel before timeout"}`);
 
+  notifyContext(evt, heading, body, false);
+}
+
+function notifyContext(evt, heading, body, failed) {
+  const destination = (evt.chat_id || "") + (evt.task_id ? "#" + evt.task_id : "");
+  // Direct TLS Android posts notifications natively from Java's TLS reader thread (even when locked/backgrounded).
   if (window.AceNative) {
-    if (!internet) window.AceNative.notifyCompletion?.(heading, body, evt.chat_id || "", false);
+    if (!internet) window.AceNative.notifyCompletion?.(heading, body, destination, failed);
     return;
   }
-  const isLoopback = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
-  if (isLoopback) return;
+  // On localhost, the local ACE daemon already sends a native OS notification (notify-send / osascript).
+  if (localDashboard) return;
   if ("Notification" in window && Notification.permission === "granted") {
     try {
       const n = new Notification(heading, {
         body,
         icon: "/icon.png",
-        tag: "ace-assumed-reminder-" + (evt.chat_id || ""),
+        tag: "ace-turn-" + destination,
       });
       n.onclick = () => {
         window.focus();
-        if (evt.chat_id) window.__aceOpenChat?.(evt.chat_id);
+        if (evt.chat_id) window.__aceOpenChat?.(destination);
         n.close();
       };
     } catch {}
   }
 }
 
-window.__aceOpenChat = async (chatId) => {
+window.__aceOpenChat = async (destination) => {
+  const [chatId, taskId] = notificationTarget(destination);
   if (!chatId || busy || dictating) return;
   try {
+    const nonce = epoch;
     const existing = await api("chats/" + chatId);
+    if (nonce !== epoch) return;
     const space = spaceFor(existing);
-    if (space) openInWorkspace(space.id, existing);
+    if (space && openInWorkspace(space.id, existing) && taskId) openTask({ chat_id: chatId, task_id: taskId });
   } catch {}
 };
 
@@ -5229,27 +7188,70 @@ export function chatEvent(evt) {
     notifyAssumedReminder(evt);
     return;
   }
+  if (evt.type === "chat_subagent_approval_requested") {
+    if (evt.summary === "Browser handoff") {
+      notifyContext(evt, "ACE · Browser handoff", "Open the paired local viewer for a simulated sign-in.", false);
+      return;
+    }
+    const prefix = "ACE · Approval needed";
+    const heading = evt.chat_title ? `${prefix} · ${evt.chat_title}` : prefix;
+    const body = evt.title
+      ? `Subagent waiting: ${evt.title}`
+      : "A running subagent is waiting for your approval.";
+    notifyContext(evt, heading, body, false);
+    return;
+  }
   if (evt.type === "chat_updated") {
     updateScheduledChat(evt);
     const ws = spaceFor(evt);
     // A paired client can move a chat out of an expanded Scratch list.
     for (const [id, list] of chatsBySpace) {
-      if (id !== ws?.id && list.items.some((item) => item.id === evt.id)) {
-        chatsBySpace.delete(id);
+      if ((evt.archived || id !== ws?.id) && list.items.some((item) => item.id === evt.id)) {
+        if (evt.archived) {
+          chatsBySpace.set(id, { ...list, items: list.items.filter((item) => item.id !== evt.id) });
+        } else {
+          chatsBySpace.delete(id);
+        }
       }
     }
-    const cached = ws && chatsBySpace.get(ws.id);
-    if (cached) {
-      if (cached.loading && !cached.items.length) {
-        chatsBySpace.delete(ws.id);
-      } else if (cached.items.some((c) => c.id === evt.id && c.updated_at === evt.updated_at)) {
-        // Metadata-only changes keep the row in place, even during pagination.
-        cached.items = cached.items.map((c) => c.id === evt.id ? evt : c);
-      } else {
-        const items = [evt, ...cached.items.filter((c) => c.id !== evt.id)];
-        chatsBySpace.set(ws.id, { items, hasMore: cached.hasMore });
+    if (evt.archived) {
+      if (archivedChatsState.loaded || archivedChatsState.items.some((c) => c.id === evt.id)) {
+        const existing = archivedChatsState.items.find((c) => c.id === evt.id);
+        const items = existing && existing.updated_at === evt.updated_at
+          ? archivedChatsState.items.map((c) => (c.id === evt.id ? evt : c))
+          : sortByUpdatedDesc([evt, ...archivedChatsState.items.filter((c) => c.id !== evt.id)]);
+        archivedChatsState = { ...archivedChatsState, items };
+      }
+    } else {
+      if (archivedChatsState.items.some((c) => c.id === evt.id)) {
+        archivedChatsState = {
+          ...archivedChatsState,
+          items: archivedChatsState.items.filter((c) => c.id !== evt.id),
+        };
+      }
+      const cached = ws && chatsBySpace.get(ws.id);
+      if (cached) {
+        if (cached.loading && !cached.items.length) {
+          cached.dirty = true;
+        } else if (cached.items.some((c) => c.id === evt.id && c.updated_at === evt.updated_at)) {
+          // Metadata-only changes keep the row in place, even during pagination.
+          cached.items = cached.items.map((c) => c.id === evt.id ? evt : c);
+          persistSpaceChats(ws.id, cached.items, cached.hasMore);
+        } else if (
+          cached.hasMore &&
+          !cached.items.some((c) => c.id === evt.id) &&
+          cached.items.length > 0 &&
+          Date.parse(evt.updated_at || "") < Date.parse(cached.items[cached.items.length - 1].updated_at || "")
+        ) {
+          chatsBySpace.set(ws.id, { ...cached, stale: true });
+        } else {
+          const items = sortByUpdatedDesc([evt, ...cached.items.filter((c) => c.id !== evt.id)]);
+          chatsBySpace.set(ws.id, { ...cached, items, hasMore: cached.hasMore });
+          persistSpaceChats(ws.id, items, cached.hasMore);
+        }
       }
     }
+    syncEditingContext(evt);
     renderHistory();
     if (evt.id !== current?.id) syncLoadedNeedsInput(evt);
     if (!inView(evt)) {
@@ -5263,20 +7265,28 @@ export function chatEvent(evt) {
     }
     if (evt.id === current?.id) {
       const inputSig = (c) =>
-        `${c.attention || ""}|${(c.pending_inputs || []).map((p) => `${p.message_id}:${p.superseded ? 1 : 0}`).join(",")}|${c.pending_clarification?.message_id || ""}:${c.pending_clarification?.approved ? 1 : 0}`;
+        `${c.attention || ""}|${(c.pending_inputs || []).map((p) => `${p.message_id}:${p.superseded ? 1 : 0}`).join(",")}|${(c.subagent_approvals || []).map((a) => a.id).join(",")}|${c.pending_clarification?.message_id || ""}:${c.pending_clarification?.approved ? 1 : 0}`;
       const prevSig = inputSig(current);
       const nextSig = inputSig(evt);
       const changed = evt.active_message !== current.active_message || evt.active_subagents !== current.active_subagents ||
         evt.updated_at !== current.updated_at ||
-        evt.active_messages?.join() !== current.active_messages?.join();
+        evt.active_messages?.join() !== current.active_messages?.join() ||
+        (evt.last_message_id ?? null) !== (current.last_message_id ?? null);
       current = evt;
-      if (!busy && !same(evt, target)) {
+      const nextSub = evt.subagent_target ? targetOf(evt.subagent_target) : null;
+      const mainChanged = !busy && !same(evt, target);
+      const subChanged = !busy && !sameSubagent(nextSub, subagentTarget);
+      if (mainChanged) {
         target = targetOf(evt);
         showTarget(target);
       }
+      if (mainChanged || subChanged) {
+        subagentTarget = nextSub;
+        showSubagentTarget(subagentTarget, target);
+      }
       if (prevSig !== nextSig) syncLoadedNeedsInput(evt);
       updateTools();
-      if (changed) refresh().catch((e) => notice(e.message));
+      if (changed) refresh().catch((e) => { if (!isAbortError(e)) notice(e.message); });
     }
   }
   if (!current || evt.chat_id !== current.id) return;
@@ -5288,39 +7298,29 @@ export function chatEvent(evt) {
     }
     refresh()
       .then(() => handleVoiceFinishedPass(evt))
-      .catch((e) => notice(e.message));
+      .catch((e) => { if (!isAbortError(e)) notice(e.message); });
   }
-  if (evt.type === "chat_delta" || evt.type === "chat_activity" || evt.type === "chat_summary") {
+  if (evt.type === "chat_delta" || evt.type === "chat_activity" || evt.type === "chat_summary" || evt.type === "chat_adjustment") {
     const msg = messages.find((m) => m.id === evt.message_id);
-    if (!msg || (evt.type === "chat_delta" && msg.text.length < evt.offset)) {
-      if (!pendingRefresh) {
-        pendingRefresh = true;
-        setTimeout(() => {
-          pendingRefresh = false;
-          refresh().catch((e) => notice(e.message));
-        }, 200);
-      }
+    if (!msg || (evt.type === "chat_delta" && msg.status === "running" && msg.text.length < evt.offset)) {
+      recoverStream(evt);
+    } else if (evt.type === "chat_adjustment") {
+      if (msg.status !== "running" || msg.adjustment === evt.adjustment) return;
+      msg.adjustment = evt.adjustment;
+      queueReply(msg);
     } else if (msg.status === "running" && evt.type === "chat_summary") {
-      if (evt.summary.length > (msg.reasoning_summary?.length || 0)) msg.reasoning_summary = evt.summary;
-      updateProgress(msg);
+      if (evt.summary.length <= (msg.reasoning_summary?.length || 0)) return;
+      msg.reasoning_summary = evt.summary;
+      queueReply(msg);
     } else if (msg.status === "running" && evt.type === "chat_activity") {
       if (evt.progress && evt.progress.revision <= (msg.progress?.revision || 0)) return;
       if (evt.progress) msg.progress = evt.progress;
       if (!msg.activity || Date.parse(msg.activity.at) <= Date.parse(evt.activity.at)) msg.activity = evt.activity;
-      updateProgress(msg);
-      if (taskView?.latest === msg) updateTaskStatus();
-    } else if (msg.status === "running" && msg.text.length === evt.offset) {
+      queueReply(msg);
+    } else if (msg.status === "running" && msg.text.length < evt.offset + evt.text.length) {
       if (evt.progress?.revision > (msg.progress?.revision || 0)) msg.progress = evt.progress;
-      msg.text += evt.text;
-      updateProgress(msg);
-      const el = $("msg" + msg.id);
-      if (el) {
-        const follow = Date.now() >= jumpingUntil && atEnd();
-        body(el, msg);
-        const row = rowById.get(msg.id);
-        if (row) row.dataset.sig = msgSig(msg);
-        if (follow) bottom();
-      }
+      msg.text += evt.text.slice(msg.text.length - evt.offset);
+      queueReply(msg);
       if (msg.id === current.active_message) feedStreamingVoice(msg, false);
     }
   }

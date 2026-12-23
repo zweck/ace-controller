@@ -1,5 +1,5 @@
 //! JSON tools available to an agent through ACE_CLI and the session's ACE_URL.
-use super::{Host, Method, Read, Result, Uuid, Value, ensure, json};
+use super::{Duration, Host, Method, Read, Result, Uuid, Value, ensure, json};
 use anyhow::Context;
 use clap::{CommandFactory, Subcommand};
 
@@ -20,6 +20,93 @@ pub enum AgentTool {
     /// Inspect or adjust the host's speech output
     #[command(subcommand)]
     Voice(Voice),
+    /// Consult the parent chat orchestrator read-only from a running subagent
+    #[command(subcommand)]
+    Orchestrator(Orchestrator),
+    /// Request human control of an isolated browser demo from a running task
+    #[command(subcommand)]
+    Browser(Browser),
+}
+
+#[derive(Subcommand)]
+pub enum Browser {
+    /// Pause for an explicit handback from the designated local practice viewer
+    Handoff {
+        /// Public label for the request. Do not include secrets.
+        #[arg(long, default_value = "Complete the simulated sign-in")]
+        reason: String,
+        #[arg(long, default_value = "chromium", value_parser = ["brave", "chromium"])]
+        browser: String,
+    },
+    /// Complete the practice task in the returned tab once, then close it
+    FinishDemo,
+}
+
+#[cfg(unix)]
+async fn browser_command(command: Browser) -> Result<Value> {
+    use std::os::{fd::AsFd, unix::net::UnixStream};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    ensure!(
+        std::env::var("ACE_BROWSER_CHANNEL").as_deref() == Ok("stdin"),
+        "Browser Handoff requires a sandboxed practice task"
+    );
+    let socket = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    ensure!(
+        socket.peer_addr()?.is_unnamed(),
+        "Expected a private task channel"
+    );
+    socket.set_nonblocking(true)?;
+    let mut stream = tokio::net::UnixStream::from_std(socket)?;
+    let request = match command {
+        Browser::Handoff { reason, browser } => {
+            json!({"action":"handoff", "reason":reason, "browser":browser})
+        }
+        Browser::FinishDemo => json!({"action":"finish"}),
+    }
+    .to_string();
+    ensure!(request.len() <= 1024, "Handoff request too large");
+    tokio::time::timeout(Duration::from_secs(320), async {
+        stream.write_u16(request.len() as u16).await?;
+        stream.write_all(request.as_bytes()).await?;
+        let size = stream.read_u16().await?;
+        ensure!(size <= 256, "Invalid handoff reply");
+        let mut reply = vec![0; usize::from(size)];
+        stream.read_exact(&mut reply).await?;
+        Ok(serde_json::from_slice(&reply)?)
+    })
+    .await
+    .context("Browser Handoff timed out")?
+}
+
+#[derive(Subcommand)]
+pub enum Orchestrator {
+    /// Ask the parent chat orchestrator a question (escalates to live user approval if needed)
+    Ask {
+        /// Question for the orchestrator (reads stdin when omitted)
+        question: Option<String>,
+        /// Short title displayed if escalated to the user for live approval
+        #[arg(long)]
+        title: Option<String>,
+        /// Extra scope or impact summary displayed if escalated to the user
+        #[arg(long)]
+        detail: Option<String>,
+        /// Explicitly mark this query as requesting user approval mid-run
+        #[arg(long)]
+        approval: bool,
+        /// Return immediately with action=escalate instead of waiting for live user approval
+        #[arg(long)]
+        no_wait_user: bool,
+        /// Seconds to wait for live user approval when escalated (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+        /// Context ID (defaults to ACE_CONTEXT_ID)
+        #[arg(long, env = "ACE_CONTEXT_ID")]
+        context: Option<Uuid>,
+        /// Running subagent task ID (defaults to ACE_TASK_ID)
+        #[arg(long, env = "ACE_TASK_ID")]
+        task: Option<Uuid>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -93,6 +180,7 @@ fn manifest() -> Value {
         "workspace scratch",
         "context list",
         "context show",
+        "context tasks",
         "context messages",
         "schedule list",
         "schedule show",
@@ -103,12 +191,17 @@ fn manifest() -> Value {
         "loops iterations",
         "voice list",
         "voice show",
+        "orchestrator ask",
     ];
     const WRITE: &[&str] = &[
+        "browser handoff",
+        "browser finish-demo",
         "workspace create",
         "workspace edit",
         "context create",
         "context rename",
+        "context archive",
+        "context restore",
         "context set",
         "context auto-check",
         "context send",
@@ -265,6 +358,97 @@ impl Host<'_> {
                 Ok(voice_summary(
                     &self.request(Method::PUT, "voice/config", config).await?,
                 ))
+            }
+            #[cfg(unix)]
+            AgentTool::Browser(command) => browser_command(command).await,
+            #[cfg(not(unix))]
+            AgentTool::Browser(_) => anyhow::bail!("Browser Handoff requires Linux"),
+            AgentTool::Orchestrator(Orchestrator::Ask {
+                question,
+                title,
+                detail,
+                approval,
+                no_wait_user,
+                timeout,
+                context,
+                task,
+            }) => {
+                let q = match question {
+                    Some(text) => text,
+                    None => {
+                        let mut buf = String::new();
+                        std::io::stdin().take(16_385).read_to_string(&mut buf)?;
+                        buf
+                    }
+                };
+                ensure!(!q.trim().is_empty(), "Provide a question for the orchestrator");
+                let chat_id =
+                    context.context("Specify --context or run inside an ACE context (ACE_CONTEXT_ID)")?;
+                let task_id =
+                    task.context("Specify --task or run inside a delegated subagent (ACE_TASK_ID)")?;
+                let mut payload = json!({
+                    "question": q.trim(),
+                    "task_id": task_id,
+                    "escalate_to_user": !no_wait_user,
+                });
+                if approval {
+                    payload["approval"] = json!(true);
+                }
+                if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    payload["title"] = json!(t);
+                }
+                if let Some(d) = detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    payload["detail"] = json!(d);
+                }
+                let initial = self
+                    .request_with_timeout(
+                        Method::POST,
+                        &format!("chats/{chat_id}/orchestrator/query"),
+                        payload,
+                        Duration::from_secs(180),
+                    )
+                    .await?;
+                if initial["action"] != "pending_user" {
+                    return Ok(initial);
+                }
+                let approval_id = initial["approval_id"]
+                    .as_str()
+                    .context("Missing approval_id in pending_user response")?;
+                let deadline = std::time::Instant::now()
+                    + Duration::from_secs(timeout.clamp(1, 3600));
+                loop {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(json!({
+                            "action": "expired",
+                            "approved": false,
+                            "answer": "Timed out waiting for user approval.",
+                            "approval_id": approval_id,
+                            "orchestrator_target": initial["orchestrator_target"],
+                            "queries_remaining": initial["queries_remaining"],
+                        }));
+                    }
+                    let wait_ms = (remaining.as_millis() as u64).clamp(100, 20_000);
+                    let mut res = self
+                        .request_with_timeout(
+                            Method::GET,
+                            &format!(
+                                "chats/{chat_id}/subagent-approvals/{approval_id}?task_id={task_id}&wait_ms={wait_ms}"
+                            ),
+                            Value::Null,
+                            Duration::from_secs(30),
+                        )
+                        .await?;
+                    if !res.is_null() {
+                        if let Some(obj) = res.as_object_mut() {
+                            obj.entry("orchestrator_target".to_string())
+                                .or_insert_with(|| initial["orchestrator_target"].clone());
+                            obj.entry("queries_remaining".to_string())
+                                .or_insert_with(|| initial["queries_remaining"].clone());
+                        }
+                        return Ok(res);
+                    }
+                }
             }
         }
     }

@@ -1,12 +1,14 @@
 {
   "name": "ACE Controller",
   "short_name": "ACE",
-  "description": "Voice-first Rust agent control plane with perpetual loops and cross-platform local speech.",
+  "description": "Manage coding agents, conversations and workspaces on your own computer.",
+  "id": "/",
+  "scope": "/",
   "start_url": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "background_color": "#080a0f",
-  "theme_color": "#080a0f",
+  "background_color": "#000000",
+  "theme_color": "#000000",
   "icons": [
     {
       "src": "/icon.png",

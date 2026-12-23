@@ -62,13 +62,26 @@ pub async fn serve_static(uri: Uri) -> Response {
             .replacen("<head>", &format!("<head>\n    {meta}"), 1)
             .into_bytes()
             .into()
+    } else if path == "sw.js" {
+        // A stale page must still install the current host's shell. Changing
+        // the script bytes at a stable URL also triggers browser update checks.
+        let mut worker = format!("self.ACE_UI_REVISION = \"{}\";\n", *UI_REVISION).into_bytes();
+        worker.extend_from_slice(&asset.data);
+        worker.into()
     } else {
         asset.data
     };
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     (
         [
-            (header::CONTENT_TYPE, mime.as_ref()),
+            (
+                header::CONTENT_TYPE,
+                if path == "manifest.json" {
+                    "application/manifest+json"
+                } else {
+                    mime.as_ref()
+                },
+            ),
             (header::CACHE_CONTROL, "no-cache"),
         ],
         content,

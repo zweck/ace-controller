@@ -1,5 +1,6 @@
 import { closeComposerSheet } from "./panel.js";
 import { icon } from "./icons.js";
+import { cacheClearGroup, cacheGet, cacheSet } from "./cache.js";
 
 const $ = (id) => document.getElementById(id);
 const names = {
@@ -21,6 +22,9 @@ let agents = [],
   api,
   apply,
   selection,
+  applySubagent = null,
+  subagentSelection = () => null,
+  customModelFor = "chat",
   onVisualChange = null,
   onReauth = null,
   currentModelIds = [],
@@ -226,21 +230,18 @@ function modeHint(t) {
 const pref = (a) => "ace.settings." + key(a);
 function preferred(a, fallback) {
   const saved = JSON.parse(localStorage.getItem(pref(a)) || "null");
-  const base = saved || fallback || { mode: a.suggested_mode };
-  const t = targetOf({ ...base, provider: a.provider, launcher: a.launcher });
-  if (!a.modes.includes(t.mode)) t.mode = null;
-  if (broad(t)) {
-    const suggested = a.suggested_mode;
-    t.mode = a.modes.includes(suggested) && !broad({ ...t, mode: suggested }) ? suggested : null;
-  }
+  const base = saved || fallback || {};
+  const t = targetOf({ ...base, mode: a.suggested_mode, provider: a.provider, launcher: a.launcher });
+  if (t.mode && !a.modes.includes(t.mode)) t.mode = null;
   t.swarm = false;
   if (a.model_selection === false) t.model = null;
   if (!a.efforts.includes(t.effort)) t.effort = null;
   return t;
 }
 export function remember(t) {
-  localStorage.setItem(pref(t), JSON.stringify(t));
-  localStorage.setItem("ace.target", JSON.stringify(t));
+  const { mode: _mode, ...rest } = targetOf(t);
+  localStorage.setItem(pref(t), JSON.stringify(rest));
+  localStorage.setItem("ace.target", JSON.stringify(rest));
 }
 function efforts(t) {
   if (t.provider === "open_code" && (!t.model?.includes("/") || t.model.includes("#"))) return [];
@@ -258,10 +259,8 @@ function withModel(t, model) {
   }
   return next;
 }
-function choices(t, profile = false) {
-  const prefix = profile ? "profile" : "chat";
-  permissionPicker($(prefix + "Mode"), t);
-  const select = $(prefix + "Effort");
+function fillEffort(select, t, profile = false) {
+  if (!select) return;
   const ids = efforts(t);
   const empty = !ids.length
     ? t.provider === "open_code" ? "Pick model" : "CLI managed"
@@ -272,6 +271,11 @@ function choices(t, profile = false) {
   select.value = t.effort || "";
   select.disabled = !ids.length;
   select.title = !ids.length ? empty : "Thinking effort for the next message";
+}
+function choices(t, profile = false) {
+  const prefix = profile ? "profile" : "chat";
+  permissionPicker($(prefix + "Mode"), t);
+  fillEffort($(prefix + "Effort"), t, profile);
 }
 
 // All four editors use the same native select and change handler. This keeps
@@ -341,22 +345,38 @@ function shortMinutes(mins) {
   return m + "m";
 }
 
-export function syncComposerSummary(t, autoCheckEnabled = true, assumedIntent = null) {
+let lastAssumedIntent = null;
+export function syncComposerSummary(
+  t,
+  autoCheckEnabled = true,
+  assumedIntent = undefined,
+  subagentTarget = undefined,
+) {
+  if (assumedIntent !== undefined) lastAssumedIntent = assumedIntent;
+  const effectiveAssumed = assumedIntent === undefined ? lastAssumedIntent : assumedIntent;
+  const effectiveSubagent = subagentTarget === undefined ? subagentSelection?.() || null : subagentTarget;
   const btn = $("composerOptionsBtn");
   const host = $("composerSummary");
   if (!btn || !host) return;
   const info = t ? agent(t) : null;
   const isPermissive = !!t && broad(t);
   const isSwarm = !!t?.swarm;
-  const isAssumed = !!assumedIntent?.enabled;
+  const isAssumed = !!effectiveAssumed?.enabled;
   const tokens = [];
 
   if (isPermissive) tokens.push({ text: "⚠ " + modeName(t), cls: "warn" });
   if (isSwarm) tokens.push({ text: "Swarm", cls: "swarm" });
-  if (isAssumed) tokens.push({ text: "Auto " + shortMinutes(assumedIntent.timeout_minutes), cls: "assumed" });
+  if (isAssumed) tokens.push({ text: "Auto " + shortMinutes(effectiveAssumed.timeout_minutes), cls: "assumed" });
   if (t?.model && !match(t)) tokens.push({ text: shortModel(modelName(t)), cls: "model" });
   const effort = pickerTarget(t)?.effort;
   if (effort) tokens.push({ text: titleCase(effort), cls: "effort" });
+  if (effectiveSubagent) {
+    const subProfile = match(effectiveSubagent);
+    const subTag = subProfile
+      ? subProfile.name
+      : shortModel(modelName(effectiveSubagent)) || agentName(effectiveSubagent);
+    tokens.push({ text: "Sub · " + subTag, cls: "subagent" });
+  }
   if (t?.mode && !isPermissive && t.mode !== info?.suggested_mode)
     tokens.push({ text: modeName(t), cls: "mode" });
   if (!autoCheckEnabled) tokens.push({ text: "No check", cls: "muted" });
@@ -367,8 +387,9 @@ export function syncComposerSummary(t, autoCheckEnabled = true, assumedIntent = 
   btn.title = t
     ? "Model settings · " +
       display(t) +
+      (effectiveSubagent ? " · Subagent: " + display(effectiveSubagent) : "") +
       (autoCheckEnabled ? "" : " · Auto-check off") +
-      (isAssumed ? " · Assumed intent (" + shortMinutes(assumedIntent.timeout_minutes) + ")" : "")
+      (isAssumed ? " · Assumed intent (" + shortMinutes(effectiveAssumed.timeout_minutes) + ")" : "")
     : "Model settings";
 
   host.hidden = !tokens.length;
@@ -415,7 +436,7 @@ export function initialTarget() {
     agents.find((a) => a.installed && a.provider === "codex") ||
     agents.find((a) => a.installed);
   return first
-    ? preferred(first, available(saved) ? { ...saved, mode: saved.mode || first.suggested_mode } : null)
+    ? preferred(first, available(saved) ? saved : null)
     : null;
 }
 function option(a, label, value) {
@@ -440,6 +461,10 @@ function renderAgents() {
     options.unshift(group);
   }
   $("chatAgent").replaceChildren(...options);
+  const sub = $("subagentAgent");
+  if (sub) {
+    sub.replaceChildren(new Option("Same as orchestrator", ""), ...options.map((o) => o.cloneNode(true)));
+  }
 }
 export function setProviders(data) {
   for (const path of models.keys()) if (path.startsWith("providers/custom/")) models.delete(path);
@@ -515,6 +540,23 @@ export function setProviders(data) {
   renderAgents();
   if (editing) $("profileAgent").value = editing;
 }
+const MODELS_TTL_MS = 30 * 60 * 1000;
+function applyModelsResult(t, result) {
+  let list = Array.isArray(result) ? result : result?.models || [];
+  if (result && !Array.isArray(result) && result.efforts) levels.set(key(t), result.efforts);
+  if (t.provider === "antigravity") list = groupAntigravity(t, list);
+  resolvedModels.set(key(t), list);
+  return list;
+}
+function fetchModelsRemote(t, path) {
+  return api(path).then((result) => {
+    const list = applyModelsResult(t, result);
+    if (list.length && t.provider !== "custom") {
+      cacheSet("models:" + path, { result, savedAt: Date.now() }, { group: "models", maxGroupItems: 24 });
+    }
+    return list;
+  });
+}
 function getModels(t) {
   if (!available(t)) return Promise.resolve([]);
   const path =
@@ -522,22 +564,25 @@ function getModels(t) {
     t.provider +
     "/models?details=true" +
     (t.launcher ? "&launcher=" + encodeURIComponent(t.launcher) : "");
-  if (!models.has(path))
-    models.set(
-      path,
-      api(path)
-        .then((result) => {
-          let list = Array.isArray(result) ? result : result.models;
-          if (!Array.isArray(result)) levels.set(key(t), result.efforts);
-          if (t.provider === "antigravity") list = groupAntigravity(t, list);
-          resolvedModels.set(key(t), list);
+  if (!models.has(path)) {
+    const job = (async () => {
+      if (t.provider !== "custom") {
+        const cached = await cacheGet("models:" + path);
+        if (cached?.result) {
+          const list = applyModelsResult(t, cached.result);
+          if (Date.now() - (cached.savedAt || 0) >= MODELS_TTL_MS) {
+            fetchModelsRemote(t, path).catch(() => {});
+          }
           return list;
-        })
-        .catch(() => {
-          models.delete(path);
-          return [];
-        }),
-    );
+        }
+      }
+      return fetchModelsRemote(t, path);
+    })().catch(() => {
+      models.delete(path);
+      return [];
+    });
+    models.set(path, job);
+  }
   return models.get(path);
 }
 function setModelPickerOpen(open) {
@@ -781,6 +826,7 @@ function renderModelList(t, ids, fixed, filter = "") {
         icon("chevronRight");
       customBtn.onclick = () => {
         setModelPickerOpen(false);
+        customModelFor = "chat";
         $("modelId").value = active;
         closeComposerSheet({ restoreFocus: false });
         $("modelDialog").showModal();
@@ -833,13 +879,86 @@ export async function showTarget(t) {
     model.title = modelName(t) || "Use the agent’s configured default";
     renderModelList(t, ids, fixed, $("modelSearchInput")?.value || "");
   }
-  render([]);
+  const cachedIds = resolvedModels.get(key(t));
+  render(cachedIds || []);
   syncComposerSummary(t, $("autoCheck").getAttribute("aria-checked") === "true");
+  if (cachedIds) return;
   const ids = await getModels(t);
   if (seq === revision) {
     render(ids);
     choices(pickerTarget(t));
     syncComposerSummary(t, $("autoCheck").getAttribute("aria-checked") === "true");
+  }
+}
+
+let subagentRevision = 0;
+export async function showSubagentTarget(sub, mainTarget = selection?.()) {
+  const seq = ++subagentRevision;
+  const agentEl = $("subagentAgent");
+  const optsEl = $("subagentOptions");
+  const hintEl = $("subagentSameHint");
+  const modelEl = $("subagentModel");
+  const effortEl = $("subagentEffort");
+  const modeEl = $("subagentMode");
+  if (!agentEl || !optsEl || !modelEl || !effortEl || !modeEl) return;
+
+  if (!sub) {
+    agentEl.value = "";
+    agentEl.title = mainTarget ? "Same as orchestrator (" + display(mainTarget) + ")" : "Same as orchestrator";
+    optsEl.hidden = true;
+    if (hintEl) {
+      hintEl.hidden = false;
+      hintEl.textContent = mainTarget
+        ? "Inherits orchestrator (" + display(mainTarget) + ")."
+        : "Uses the same model as the orchestrator.";
+    }
+    modelEl.dataset.fixed = "true";
+    modelEl.disabled = true;
+    effortEl.disabled = true;
+    modeEl.disabled = true;
+    return;
+  }
+
+  optsEl.hidden = false;
+  if (hintEl) hintEl.hidden = true;
+  const profile = match(sub);
+  const selected = profile ? "#" + profile.name : key(sub);
+  if (!agent(sub) && !profile && !Array.from(agentEl.options).some((o) => o.value === selected)) {
+    agentEl.add(option(sub, agentName(sub) + " · unavailable", selected));
+  }
+  agentEl.value = selected;
+  agentEl.title = display(sub);
+
+  const picked = pickerTarget(sub);
+  permissionPicker(modeEl, picked);
+  fillEffort(effortEl, picked);
+
+  const fixed = agent(sub)?.model_selection === false;
+  modelEl.dataset.fixed = String(fixed);
+  modelEl.disabled = fixed || Boolean($("subagentFieldset")?.disabled);
+
+  const renderModels = (ids) => {
+    const active = pickerTarget(sub).model;
+    const opts = new Set([...ids, ...(active ? [active] : [])]);
+    modelEl.replaceChildren(
+      new Option("Default", ""),
+      ...Array.from(opts, (m) => new Option(modelLabel(sub, m), m)),
+      ...(fixed ? [] : [new Option("Custom…", "!custom")]),
+    );
+    modelEl.value = active || "";
+    modelEl.title = modelName(sub) || "Use the subagent provider’s configured default";
+  };
+
+  const cachedIds = resolvedModels.get(key(sub));
+  renderModels(cachedIds || []);
+  if (cachedIds) return;
+  const ids = await getModels(sub);
+  if (seq === subagentRevision) {
+    renderModels(ids);
+    const updatedPicked = pickerTarget(sub);
+    permissionPicker(modeEl, updatedPicked);
+    fillEffort(effortEl, updatedPicked);
+    syncComposerSummary(selection?.(), $("autoCheck").getAttribute("aria-checked") === "true", undefined, sub);
   }
 }
 
@@ -922,12 +1041,8 @@ $("deleteProfile").onclick = async () => {
     $("profileIssue").textContent = e.message;
   }
 };
-export function confirmMode(t, previous) {
-  if (!broad(t) || (previous && key(previous) === key(t) && previous.mode === t.mode)) return true;
-  const full = t.mode === shortcuts(t).full;
-  const title = full ? "Don’t ask · Full access" : modeName(t);
-  const detail = modeHint(t).replace(/^Full access\. /, "");
-  return confirm(agentName(t) + " · " + title + "\n" + detail + "\nOnly enable this for trusted work.");
+export function confirmMode(_t, _previous) {
+  return true;
 }
 $("profileForm").onsubmit = async (e) => {
   e.preventDefault();
@@ -954,7 +1069,7 @@ $("profileForm").onsubmit = async (e) => {
     $("profileIssue").textContent = e.message;
   }
 };
-export function initProfiles(request, select, getTarget) {
+export function initProfiles(request, select, getTarget, selectSubagent = null, getSubagentTarget = () => null) {
   api = request;
   apply = async (t, confirmed = false) => {
     const previous = selection();
@@ -965,11 +1080,28 @@ export function initProfiles(request, select, getTarget) {
     await select(cliTarget(t));
   };
   selection = getTarget;
+  subagentSelection = getSubagentTarget;
+  applySubagent = async (t, confirmed = false) => {
+    if (!selectSubagent) return;
+    if (!t) {
+      await selectSubagent(null);
+      return;
+    }
+    const previous = subagentSelection();
+    if (!confirmed && !confirmMode(t, previous)) {
+      showSubagentTarget(previous, selection());
+      return;
+    }
+    await selectSubagent(cliTarget(t));
+  };
   $("rescan").onclick = async () => {
     $("providerIssue").textContent = "";
     $("rescan").classList.add("spinning");
     $("rescan").disabled = true;
     try {
+      models.clear();
+      resolvedModels.clear();
+      await cacheClearGroup("models");
       await api("catalog", {});
     } catch (e) {
       $("providerIssue").textContent = e.message;
@@ -999,12 +1131,54 @@ export function initProfiles(request, select, getTarget) {
   $("chatModel").onchange = (e) => {
     const t = pickerTarget(selection());
     if (e.target.value === "!custom") {
+      customModelFor = "chat";
       e.target.value = t.model || "";
       $("modelId").value = t.model || "";
       closeComposerSheet({ restoreFocus: false });
       $("modelDialog").showModal();
     } else apply(withModel(t, e.target.value));
   };
+  if ($("subagentAgent")) {
+    $("subagentAgent").onchange = (e) => {
+      const id = e.target.value;
+      if (!id) {
+        applySubagent(null);
+        return;
+      }
+      const t = id.startsWith("#")
+        ? profiles.find((p) => p.name === id.slice(1))
+        : agents.find((a) => key(a) === id);
+      if (t) applySubagent(id.startsWith("#") ? targetOf(t) : preferred(t));
+    };
+  }
+  if ($("subagentModel")) {
+    $("subagentModel").onchange = (e) => {
+      const currentSub = subagentSelection();
+      if (!currentSub) return;
+      const t = pickerTarget(currentSub);
+      if (e.target.value === "!custom") {
+        customModelFor = "subagent";
+        e.target.value = t.model || "";
+        $("modelId").value = t.model || "";
+        closeComposerSheet({ restoreFocus: false });
+        $("modelDialog").showModal();
+      } else applySubagent(withModel(t, e.target.value));
+    };
+  }
+  if ($("subagentEffort")) {
+    $("subagentEffort").onchange = (e) => {
+      const currentSub = subagentSelection();
+      if (!currentSub) return;
+      applySubagent({ ...pickerTarget(currentSub), effort: e.target.value || null });
+    };
+  }
+  if ($("subagentMode")) {
+    $("subagentMode").onchange = (e) => {
+      const currentSub = subagentSelection();
+      if (!currentSub) return;
+      applySubagent({ ...currentSub, mode: e.target.value || null });
+    };
+  }
   $("chatModelTrigger").onclick = () => {
     const isOpen = $("modelPickerPanel").dataset.open === "true";
     setModelPickerOpen(!isOpen);
@@ -1025,6 +1199,13 @@ export function initProfiles(request, select, getTarget) {
   $("customModel").onsubmit = (e) => {
     e.preventDefault();
     $("modelDialog").close();
-    apply(withModel(selection(), $("modelId").value.trim()));
+    const val = $("modelId").value.trim();
+    if (customModelFor === "subagent") {
+      const cur = subagentSelection();
+      if (cur) applySubagent(withModel(cur, val));
+    } else {
+      apply(withModel(selection(), val));
+    }
+    customModelFor = "chat";
   };
 }

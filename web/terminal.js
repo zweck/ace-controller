@@ -1,8 +1,8 @@
 // Interactive Workspace TTY (xterm.js + FitAddon + WebLinksAddon).
 // Terminals live directly inside each workspace (listed in the sidebar just like contexts)
 // and open full-stage with direct PTY keyboard input — no separate command box.
-import { request } from "./internet.js";
-import { direct, peerCall } from "./peer.js";
+import { internet, request, setDirectFocus } from "./internet.js";
+import { direct, peerCall, setPeerFocus } from "./peer.js";
 import { icon } from "./icons.js";
 import { activeSpace, chooseWorkspace, onSpaceChange, workspaceGroups } from "./workspaces.js";
 import { closeDrawer } from "./drawer.js";
@@ -11,21 +11,21 @@ import { closePanel, closeComposerSheet } from "./panel.js";
 const $ = (id) => document.getElementById(id);
 
 const XTERM_THEME = {
-  background: "#0a0d14",
-  foreground: "#e6eaf4",
-  cursor: "#72eff2",
-  cursorAccent: "#0a0d14",
-  selectionBackground: "rgba(108, 238, 240, 0.28)",
+  background: "#141414",
+  foreground: "#eaeaea",
+  cursor: "#f2f2f2",
+  cursorAccent: "#141414",
+  selectionBackground: "rgba(255, 255, 255, 0.28)",
   selectionForeground: "#ffffff",
-  black: "#2a2e3d",
+  black: "#303030",
   red: "#ff6b6b",
   green: "#6ce8a0",
   yellow: "#ffe07d",
   blue: "#7aa8ff",
   magenta: "#d8a8ff",
   cyan: "#6ceef0",
-  white: "#e4e7f2",
-  brightBlack: "#70768d",
+  white: "#e8e8e8",
+  brightBlack: "#888888",
   brightRed: "#ff8787",
   brightGreen: "#8cf5ba",
   brightYellow: "#ffed9f",
@@ -37,7 +37,7 @@ const XTERM_THEME = {
 
 const lightMode = matchMedia("(prefers-color-scheme: light)");
 const lightTerminal = {
-  background: "#ffffff", foreground: "#152239", cursor: "#006a71", cursorAccent: "#fff",
+  background: "#f5f6f8", foreground: "#152239", cursor: "#006a71", cursorAccent: "#f5f6f8",
   selectionBackground: "#bfe6ec", selectionForeground: "#152239",
   black: "#172136", red: "#ac1b34", green: "#136237", yellow: "#795100",
   blue: "#184ba3", magenta: "#853995", cyan: "#006470", white: "#48586e",
@@ -53,7 +53,7 @@ const MAX_RAW_BUF = 64 * 1024;
 const sessions = new Map(); // id -> TerminalSession
 const rawBuffers = new Map(); // id -> recent raw PTY bytes (for OAuth URL/code detection)
 const seqById = new Map(); // id -> latest seq seen over WS/snapshot
-const instances = new Map(); // id -> { term, fit, host, writtenSeq, cols, rows }
+const instances = new Map(); // id -> { term, fit, host, syncScroll, writtenSeq, cols, rows }
 const mounting = new Map(); // id -> Promise
 const inputQueues = new Map(); // id -> input waiting behind a PTY write
 const closedIds = new Set(); // permanently ignore explicitly closed UUIDs
@@ -400,6 +400,11 @@ function handleTermData(id, data) {
   queueInput(id, data);
 }
 
+function setTerminalFocus(id) {
+  if (direct) setPeerFocus({ terminalId: id || null });
+  if (internet) setDirectFocus({ terminalId: id || null });
+}
+
 function setTerminalMode(on) {
   if (on && !terminalMode) onEnterTerminal?.();
   terminalMode = !!on;
@@ -411,10 +416,13 @@ function setTerminalMode(on) {
     pane.inert = !terminalMode;
   }
   if (terminalMode) {
+    $("taskDialog").close();
     closeComposerSheet({ restoreFocus: false });
     closePanel({ restoreFocus: false });
+    setTerminalFocus(activeId);
   } else {
     setCtrlArmed(false);
+    setTerminalFocus(null);
   }
   updateRunningIndicators();
   renderSidebarTerminals();
@@ -438,6 +446,7 @@ async function syncResize(id) {
   } catch {
     return;
   }
+  inst.syncScroll();
   const cols = inst.term.cols;
   const rows = inst.term.rows;
   if (s.status !== "running" || !cols || !rows || (inst.cols === cols && inst.rows === rows)) return;
@@ -453,6 +462,99 @@ function scheduleFit() {
   resizeTimer = setTimeout(() => {
     if (terminalMode && activeId) syncResize(activeId);
   }, 60);
+}
+
+// xterm renders only the visible rows. Give the browser a real scroll range
+// behind that fixed grid so trackpads and touch use native momentum and braking.
+function attachScrollback(term, host) {
+  const screen = host.querySelector(".xterm-screen");
+  const button = $("termBottomBtn");
+  let cellHeight = 0;
+  let scrollRange = 0;
+  let row = 0;
+
+  function sync() {
+    if (!cellHeight || host.hidden || !terminalMode) return;
+    const { baseY, viewportY } = term.buffer.active;
+    const range = Math.round(baseY * cellHeight);
+    if (range !== scrollRange) {
+      scrollRange = range;
+      host.style.setProperty("--scrollback", range + "px");
+      host.classList.toggle("is-scrollable", range > 0);
+    }
+    // Don't snap a native gesture to row boundaries. Only move the browser
+    // when xterm scrolled independently (output, keyboard, scrollbar or resize).
+    if (row !== viewportY) {
+      row = viewportY;
+      host.scrollTop = row * cellHeight;
+    }
+    const atBottom = viewportY >= baseY;
+    if (button.hidden !== atBottom) button.hidden = atBottom;
+  }
+
+  host.addEventListener("scroll", () => {
+    if (!cellHeight || host.hidden || !terminalMode) return;
+    const { baseY, viewportY } = term.buffer.active;
+    const next = Math.max(0, Math.min(baseY, Math.round(host.scrollTop / cellHeight)));
+    // A scroll event from sync() can arrive after the next scrollbar drag.
+    if (next === row) return;
+    row = next;
+    if (row !== viewportY) term.scrollToLine(row);
+  });
+  host.addEventListener("wheel", (event) => {
+    // Leave wheel reporting and alternate-screen navigation to the application.
+    if (term.buffer.active.type === "normal" && term.modes.mouseTrackingMode === "none") {
+      event.stopPropagation();
+    }
+  }, { capture: true, passive: true });
+  // xterm handles the thumb with pointer capture. A second browser fling
+  // on this narrow track can swallow the first tap after a fast drag.
+  host.querySelector(".scrollbar.vertical")?.addEventListener("touchstart", (event) => {
+    event.preventDefault();
+  }, { passive: false });
+  term.onRender(sync);
+  // New output below the viewport can extend history without a repaint.
+  term.onWriteParsed(sync);
+  // Measure once per fit, outside the scroll and output paths.
+  return () => {
+    const height = screen.clientHeight / term.rows;
+    if (height !== cellHeight) row = -1;
+    cellHeight = height;
+    sync();
+  };
+}
+
+function disposeInstance(inst) {
+  try {
+    inst.term.dispose();
+  } catch {}
+  inst.host.remove();
+}
+
+function reconcileTerminalSnapshot(id) {
+  termApi("terminals/" + id)
+    .then((snap) => {
+      const inst = instances.get(id);
+      if (!snap || !inst) return;
+      if (snap.session) {
+        rememberSession(snap.session);
+        updateRunningIndicators();
+        renderSidebarTerminals();
+      }
+      if (snap.seq > inst.writtenSeq) {
+        const buffer = snap.buffer || "";
+        rawBuffers.set(id, buffer.slice(-MAX_RAW_BUF));
+        seqById.set(id, Math.max(seqById.get(id) || 0, snap.seq));
+        inst.term.reset();
+        if (buffer) inst.term.write(buffer);
+        inst.writtenSeq = snap.seq;
+      }
+      if (terminalMode && activeId === id) {
+        updateTopbar(sessions.get(id));
+        updateAuthBanner(sessions.get(id), rawBuffers.get(id) || "");
+      }
+    })
+    .catch(() => {});
 }
 
 async function ensureMounted(id) {
@@ -476,8 +578,9 @@ async function ensureMounted(id) {
       cursorStyle: "bar",
       fontFamily: '"JetBrains Mono", "SF Mono", Menlo, Consolas, ui-monospace, monospace',
       fontSize: compact ? 12.5 : 13.5,
-      lineHeight: 1.28,
-      scrollback: 1200,
+      lineHeight: 1.12,
+      letterSpacing: -1,
+      scrollback: 5000,
       convertEol: false,
       theme: terminalTheme(),
     });
@@ -492,33 +595,12 @@ async function ensureMounted(id) {
 
     const preRaw = rawBuffers.get(id) || "";
     const preSeq = seqById.get(id) || 0;
-    const inst = { term, fit, host, writtenSeq: preSeq, cols: 0, rows: 0 };
+    const inst = { term, fit, host, writtenSeq: preSeq, cols: 0, rows: 0, syncScroll: attachScrollback(term, host) };
     instances.set(id, inst);
     if (preRaw) term.write(preRaw);
 
     // Reconcile snapshot in background for sessions that existed before page load
-    termApi("terminals/" + id)
-      .then((snap) => {
-        if (!snap || !instances.has(id)) return;
-        if (snap.session) {
-          rememberSession(snap.session);
-          updateRunningIndicators();
-          renderSidebarTerminals();
-        }
-        if (snap.seq > inst.writtenSeq) {
-          const buffer = snap.buffer || "";
-          rawBuffers.set(id, buffer.slice(-MAX_RAW_BUF));
-          seqById.set(id, Math.max(seqById.get(id) || 0, snap.seq));
-          inst.term.reset();
-          if (buffer) inst.term.write(buffer);
-          inst.writtenSeq = snap.seq;
-        }
-        if (terminalMode && activeId === id) {
-          updateTopbar(sessions.get(id));
-          updateAuthBanner(sessions.get(id), rawBuffers.get(id) || "");
-        }
-      })
-      .catch(() => {});
+    reconcileTerminalSnapshot(id);
 
     return inst;
   })();
@@ -533,10 +615,12 @@ async function ensureMounted(id) {
 
 export async function openTerminalSession(id, { focus = true } = {}) {
   if (!sessions.has(id)) return;
+  const alreadyMounted = instances.has(id);
   activeId = id;
   if ($("termError")) $("termError").textContent = "";
   closeDrawer();
   setTerminalMode(true);
+  setTerminalFocus(id);
 
   const session = sessions.get(id);
   updateTopbar(session);
@@ -549,6 +633,7 @@ export async function openTerminalSession(id, { focus = true } = {}) {
   const inst = await ensureMounted(id);
   if (!inst || activeId !== id) return;
   inst.host.hidden = false;
+  if (alreadyMounted) reconcileTerminalSnapshot(id);
   updateTopbar(sessions.get(id));
   updateAuthBanner(sessions.get(id), rawBuffers.get(id) || "");
 
@@ -652,10 +737,7 @@ export async function closeTerminal(id) {
   const wasActive = id === activeId;
   const inst = instances.get(id);
   if (inst) {
-    try {
-      inst.term.dispose();
-    } catch {}
-    inst.host.remove();
+    disposeInstance(inst);
     instances.delete(id);
   }
   sessions.delete(id);
@@ -688,10 +770,7 @@ export async function refreshTerminals() {
       if (!nextIds.has(id)) {
         const inst = instances.get(id);
         if (inst) {
-          try {
-            inst.term.dispose();
-          } catch {}
-          inst.host.remove();
+          disposeInstance(inst);
           instances.delete(id);
         }
         sessions.delete(id);
@@ -778,9 +857,10 @@ export function initTerminalUI({ onEnter } = {}) {
     if (activeId) closeTerminal(activeId);
   });
 
-  // Tap anywhere inside the terminal stage to focus xterm's direct TTY keyboard
-  $("termStage")?.addEventListener("click", () => {
-    if (activeId) instances.get(activeId)?.term.focus();
+  $("termBottomBtn").addEventListener("pointerdown", (e) => e.preventDefault());
+  $("termBottomBtn").addEventListener("click", () => instances.get(activeId)?.term.scrollToBottom());
+  $("termStage").addEventListener("click", (event) => {
+    if (!event.target.closest(".scrollbar")) instances.get(activeId)?.term.focus();
   });
 
   // Touch accessory keys (preventDefault on pointerdown keeps Android soft keyboard open)
@@ -836,7 +916,7 @@ export function initTerminalUI({ onEnter } = {}) {
 
   // Shortcuts: Ctrl+` / Cmd+` always toggles workspace TTY; Cmd+J toggles; Ctrl+J toggles outside TTY
   window.addEventListener("keydown", (e) => {
-    if (document.querySelector("dialog[open]")) return;
+    if (document.querySelector("dialog:modal")) return;
     if ((e.metaKey || e.ctrlKey) && e.key === "`") {
       e.preventDefault();
       openOrToggleWorkspaceTerminal();

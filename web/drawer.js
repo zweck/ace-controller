@@ -1,6 +1,6 @@
-// Left Workspaces & Contexts Slide-Out Drawer (mobile touch-swipe sheet + desktop collapsible rail).
+// Left Workspaces & Contexts Slide-Out Drawer (phone/tablet touch-swipe overlay + desktop collapsible rail).
 // Uses normalized --sheet-p progress, rubber-band overscroll, velocity-scaled spring settle,
-// background conversation depth scale-back, and one-shot row entrance stagger.
+// phone conversation depth scale-back, and one-shot row entrance stagger.
 import { closeComposerSheet, closePanel, isComposerSheetOpen, isPanelOpen } from "./panel.js";
 
 const view = document.getElementById("view-prism");
@@ -10,7 +10,7 @@ const sidebarCloseBtn = document.getElementById("sidebarCloseBtn");
 const sidebarSwitcher = document.getElementById("sidebarSwitcher");
 const scrim = document.getElementById("scrim");
 const content = view.querySelector(".conversation");
-const mobile = matchMedia("(max-width: 639px)");
+const overlay = matchMedia("(max-width: 1079px)");
 
 const isOpen = () => view.classList.contains("drawer");
 let drag = null;
@@ -19,7 +19,7 @@ let staggerTimer;
 let desktopCollapsed = localStorage.getItem("ace.railCollapsed") === "true";
 
 function syncDesktopRail() {
-  if (mobile.matches) {
+  if (overlay.matches) {
     view.classList.remove("rail-collapsed");
     return;
   }
@@ -47,7 +47,7 @@ function settle(open, { duration } = {}) {
   if (duration) view.style.setProperty("--sheet-dur", duration + "ms");
   else view.style.removeProperty("--sheet-dur");
 
-  if (!mobile.matches) {
+  if (!overlay.matches) {
     view.classList.remove("drawer");
     syncDesktopRail();
     return;
@@ -57,6 +57,8 @@ function settle(open, { duration } = {}) {
   if (open) {
     closeComposerSheet({ restoreFocus: false });
     closePanel({ restoreFocus: false });
+    const tasks = document.getElementById("taskDialog");
+    if (tasks?.open) tasks.close();
   }
   view.classList.toggle("drawer", open);
   sidebar.inert = !open;
@@ -79,7 +81,7 @@ function settle(open, { duration } = {}) {
 }
 
 export function closeDrawer() {
-  if (mobile.matches) settle(false);
+  if (overlay.matches) settle(false);
 }
 
 export function setSidebarSection(section) {
@@ -102,12 +104,12 @@ sidebarSwitcher?.addEventListener("click", (event) => {
 });
 
 sidebarCloseBtn?.addEventListener("click", () => {
-  if (mobile.matches) settle(false);
+  if (overlay.matches) settle(false);
   else toggle.click();
 });
 
 toggle.onclick = () => {
-  if (mobile.matches) {
+  if (overlay.matches) {
     settle(!isOpen());
   } else {
     desktopCollapsed = !desktopCollapsed;
@@ -117,12 +119,12 @@ toggle.onclick = () => {
 };
 
 scrim.onclick = closeDrawer;
-mobile.onchange = () => {
+overlay.onchange = () => {
   view.classList.remove("drawer", "dragging", "settling", "drawer-stagger");
   view.style.removeProperty("--sheet-p");
   view.style.removeProperty("--sheet-over");
   view.style.removeProperty("--sheet-dur");
-  if (mobile.matches) settle(false);
+  if (overlay.matches) settle(false);
   else syncDesktopRail();
 };
 
@@ -147,14 +149,14 @@ window.addEventListener("keydown", (event) => {
 // Allow a swipe to start inside the screen, clear of Android's back gesture.
 // The browser still owns vertical scrolling, pinch zoom and text selection.
 view.addEventListener("pointerdown", (event) => {
-  if (!mobile.matches || event.pointerType !== "touch") return;
-  if (isPanelOpen() || isComposerSheetOpen()) return;
+  if (!overlay.matches || event.pointerType !== "touch") return;
+  if (isPanelOpen() || isComposerSheetOpen() || document.querySelector("dialog[open]")) return;
   if (!event.isPrimary) {
     settle(isOpen());
     return;
   }
   if (
-    event.target.closest(".compose-area, pre, table, a, .copy, .run-code, input, select, textarea") ||
+    event.target.closest(".workspace-terminal, .compose-area, pre, table, a, .copy, .run-code, input, select, textarea") ||
     !window.getSelection()?.isCollapsed
   )
     return;
@@ -231,5 +233,5 @@ view.addEventListener("lostpointercapture", (event) => {
 window.addEventListener("blur", cancelDrag);
 window.addEventListener("resize", cancelDrag);
 
-if (mobile.matches) settle(false);
+if (overlay.matches) settle(false);
 else syncDesktopRail();

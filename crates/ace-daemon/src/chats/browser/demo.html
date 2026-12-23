@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>ACE sign-in simulation</title>
+<style>
+  * { box-sizing: border-box }
+  html { scrollbar-width: none }
+  body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: #152b36; background: #f4f7f8 }
+  main { padding: 32px 28px; min-height: 520px }
+  header { display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 600 }
+  header b { background: #163e48; color: white; width: 32px; line-height: 32px; text-align: center; border-radius: 10px }
+  h1 { margin: 32px 0 8px; font-size: 26px; letter-spacing: -.6px }
+  p { color: #435862; margin: 0 0 22px }
+  label { font-weight: 600; font-size: 14px }
+  input, button { font: inherit; display: block; width: 100%; border-radius: 12px; height: 52px }
+  input { -webkit-text-security: disc; border: 1px solid #97a9af; margin-top: 6px; padding: 0 16px; font-size: 22px; letter-spacing: 8px }
+  input:focus { outline: 2px solid #0c776f }
+  button { background: #076961; color: white; font-weight: 600; border: none; margin: 20px 0 12px }
+  small { color: #5b7079 }
+  output { display: block; color: #ad3427 }
+</style>
+<main>
+  <header><b>A</b> ACE practice account</header>
+  <form autocomplete="off">
+    <h1>Simulated sign-in</h1>
+    <p>Use the practice code <strong>2468</strong> to sign in.<br>No personal information is needed.</p>
+    <label>Practice code<input maxlength="4" inputmode="numeric" autocomplete="off"></label>
+    <button>Sign in</button>
+    <output></output>
+  </form>
+  <section hidden>
+    <h1>Signed in</h1>
+    <p>You can now return control to your agent.</p>
+  </section>
+  <small>This tab is offline. Nothing is submitted.</small>
+</main>
+<script>
+  const form = document.querySelector("form"), code = document.querySelector("input");
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (code.value !== "2468") {
+      document.querySelector("output").textContent = "Try the practice code 2468.";
+      code.select();
+      return;
+    }
+    code.value = "";
+    form.remove();
+    document.querySelector("section").hidden = false;
+    window.finishPracticeTask = () => {
+      document.querySelector("section h1").textContent = "Practice task completed";
+      return true;
+    };
+  };
+</script>

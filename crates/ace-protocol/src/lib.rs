@@ -233,6 +233,30 @@ pub enum LoopStage {
     DistillMemory,
 }
 
+pub const MAX_ITERATION_TIMEOUT_MINUTES: u16 = 120;
+
+// Validate both chat and standalone configuration at the wire boundary, including
+// direct launches which do not go through the saved configuration editor.
+fn iteration_timeout_minutes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u16>, D::Error> {
+    let value = Option::<u16>::deserialize(deserializer)?;
+    if value.is_some_and(|n| !(1..=MAX_ITERATION_TIMEOUT_MINUTES).contains(&n)) {
+        return Err(serde::de::Error::custom(format!(
+            "Iteration timeout must be between 1 and {MAX_ITERATION_TIMEOUT_MINUTES} minutes"
+        )));
+    }
+    Ok(value)
+}
+
+/// A paused run can change its deadline without replacing its launch settings.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetLoopTimeoutRequest {
+    #[serde(deserialize_with = "iteration_timeout_minutes")]
+    pub iteration_timeout_minutes: Option<u16>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerpetualLoopConfig {
     pub name: String,
@@ -247,6 +271,13 @@ pub struct PerpetualLoopConfig {
     pub infinite: bool,
     /// Optional cap on iterations when `infinite == false`.
     pub max_iterations: Option<u32>,
+    /// Execution time per iteration. Omit to keep the provider default.
+    #[serde(
+        default,
+        deserialize_with = "iteration_timeout_minutes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub iteration_timeout_minutes: Option<u16>,
     /// Consecutive identical failures before tripping circuit breaker.
     pub breaker_threshold: u32,
     /// Context pressure percentage at which fresh-session handoff triggers.
@@ -361,6 +392,7 @@ pub struct LogEntry {
 }
 
 /// Real-time events fanned out over `/ws` to all connected phones, tablets & desktops.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerEvent {
@@ -368,6 +400,8 @@ pub enum ServerEvent {
         version: String,
         hardware: HardwareProfile,
         voice: VoiceConfig,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        transport_controls: bool,
     },
     Prism {
         state: PrismState,
@@ -408,14 +442,25 @@ pub enum ServerEvent {
         message_id: i64,
         summary: String,
     },
+    ChatAdjustment {
+        chat_id: Uuid,
+        message_id: i64,
+        adjustment: AdjustmentStatus,
+    },
     ChatFinished {
         chat_id: Uuid,
         message_id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<Uuid>,
         status: ReplyStatus,
         #[serde(default)]
         is_check: bool,
         #[serde(default)]
         turn_done: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        needs_input: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        requires_approval: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -426,10 +471,24 @@ pub enum ServerEvent {
         chat_id: Uuid,
         message_id: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
         summary: String,
         minutes_left: u16,
         proceed_at: DateTime<Utc>,
+    },
+    /// A running subagent requested approval that the orchestrator escalated to the user.
+    ChatSubagentApprovalRequested {
+        id: Uuid,
+        chat_id: Uuid,
+        task_id: Uuid,
+        message_id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat_title: Option<String>,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
     },
 
     LoopConfigsChanged,
@@ -531,6 +590,9 @@ pub struct Workspace {
     pub pinned: bool,
     pub archived: bool,
     pub chats: u32,
+    /// Manually archived contexts in this workspace (excluding auto-archived schedule runs).
+    #[serde(default)]
+    pub archived_chats: u32,
     /// An unpinned worktree created for an archived run need not occupy a sidebar row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived_runs_only: bool,
@@ -563,6 +625,12 @@ pub struct ChatLoopConfig {
     pub infinite: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_iterations: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "iteration_timeout_minutes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub iteration_timeout_minutes: Option<u16>,
     #[serde(default = "default_breaker_threshold")]
     pub breaker_threshold: u32,
     #[serde(default = "default_cooldown_secs")]
@@ -637,12 +705,37 @@ pub struct PendingInput {
     pub superseded: bool,
 }
 
+/// A live approval request from a currently running subagent that the
+/// orchestrator could not safely answer on its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentApproval {
+    pub id: Uuid,
+    /// Only an authenticated viewer can return this task's isolated demo tab.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser_handoff: bool,
+    pub chat_id: Uuid,
+    pub task_id: Uuid,
+    pub message_id: i64,
+    pub title: String,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_note: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Chat {
     pub id: Uuid,
     pub title: String,
     #[serde(flatten)]
     pub target: ChatTarget,
+    /// Optional model/provider target used for delegated subagents in this chat.
+    /// When `None`, subagents inherit `self.target` (the orchestrator model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_target: Option<ChatTarget>,
     pub workspace_path: String,
     pub worktree_path: Option<String>,
     pub updated_at: DateTime<Utc>,
@@ -665,6 +758,9 @@ pub struct Chat {
     /// Open messages in this chat that still have a `needs_input` attention marker.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_inputs: Vec<PendingInput>,
+    /// Live approval requests from currently running subagents in this chat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagent_approvals: Vec<SubagentApproval>,
     /// Highest priority outstanding reply, shared by clients of this host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<ChatAttention>,
@@ -674,6 +770,19 @@ pub struct Chat {
     /// Only an explicit visit that saw this marker may acknowledge it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread_marker: Option<Uuid>,
+    /// Hidden from the active workspace context list while keeping full transcript and files.
+    #[serde(default)]
+    pub archived: bool,
+    /// Latest message ID in this context for zero-cost local cache validation.
+    #[serde(default)]
+    pub last_message_id: Option<i64>,
+}
+
+impl Chat {
+    /// Effective target for delegated subagents (inherits orchestrator `target` when unset).
+    pub fn effective_subagent_target(&self) -> &ChatTarget {
+        self.subagent_target.as_ref().unwrap_or(&self.target)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -687,10 +796,21 @@ pub enum ReplyStatus {
     Interrupted,
 }
 
+/// Delivery of an adjustment, independent of whether the work succeeded.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdjustmentStatus {
+    Queued,
+    Accepted,
+    Restarting,
+}
+
 /// Live status is category-only. Never include arguments, paths or tool output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskAction {
+    ConsultParent,
+    WaitApproval,
     ReadFiles,
     SearchFiles,
     Command,
@@ -742,6 +862,22 @@ pub struct TaskProgress {
     pub responses: Vec<usize>,
 }
 
+/// One row per delegated goal. The latest pass can be a review or a continuation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextTask {
+    pub chat_id: Uuid,
+    pub task_id: Uuid,
+    pub goal: String,
+    pub goal_message_id: i64,
+    pub id: i64,
+    pub role: String,
+    pub status: ReplyStatus,
+    pub created_at: DateTime<Utc>,
+    #[serde(flatten)]
+    pub target: ChatTarget,
+    pub needs_input: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: i64,
@@ -762,6 +898,9 @@ pub struct ChatMessage {
     /// Last tool event for a live reply, supplied on reconnect and never persisted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<TaskActivity>,
+    /// Live receipt for this reply only. Restored from the run on reconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adjustment: Option<AdjustmentStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<TaskProgress>,
     /// Public provider summary, kept separate from the answer and future prompts.

@@ -69,7 +69,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
     assert(process.env.ACE_TASK_ID);
     update("tool_call", {toolCallId:"t",kind:"execute",name:"run_command",status:"in_progress",rawInput:{CommandLine:"private"}});
     const until = Date.now()+15000;
-    assert.equal(mode.currentValue, prompt.endsWith("Fresh run\nScheduled check") ? "plan" : "accept-edits");
+    assert.equal(mode.currentValue, prompt.endsWith("Fresh run\nScheduled check") ? "plan" : "default");
     const gate = prompt.endsWith("Fresh run\nScheduled check") ? "/fresh-next" : "/schedule-next";
     while(!fs.existsSync(__dirname+gate) && Date.now()<until)
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30);
@@ -142,7 +142,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
     assert.equal(mode.currentValue, "plan");
     assert.equal(model.currentValue, "gemini-4-neon");
     assert.equal(effort.currentValue, "xhigh");
-    if (prompt.includes("ITERATION:")) assert(prompt.includes("[ACE Assumed Intent — loop]"));
+    if (prompt.includes("ITERATION:")) assert(!prompt.includes("[ACE Assumed Intent — loop]"));
     text("Checking access.");
   }
   const tool = bypass ? {name:"run_command", kind:"execute", rawInput:{CommandLine:"private-command",BypassSandbox:true}}

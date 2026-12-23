@@ -128,7 +128,14 @@ if "Hold codex" in prompt:
         time.sleep(.03)
 with open(Path(__file__).parent / "argv", "a") as log:
     print(json.dumps(args), file=log)
-print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"Loop finished"}}))
+answer = "Loop finished"
+events = {
+    "claude": {"type": "result", "result": answer},
+    "gemini": {"type": "message", "role": "assistant", "content": answer},
+    "opencode": {"type": "text", "part": {"text": answer}},
+    "codex": {"type": "item.completed", "item": {"type": "agent_message", "text": answer}},
+}
+print(json.dumps(events.get(Path(sys.argv[0]).name, answer)))
 ''')
     (root / "codex").chmod(0o755)
     for name in ("aider", "claude", "gemini", "opencode"):
@@ -144,8 +151,8 @@ print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":
         agents = api("catalog")["agents"]
         builtin, named = sorted((a for a in agents if a["provider"] == "antigravity"),
                                 key=lambda a: bool(a.get("launcher")))
-        assert builtin["suggested_mode"] == "accept-edits" and "full-access" in builtin["modes"]
-        assert "full-access" not in named["modes"]
+        assert builtin["suggested_mode"] == "full-access" and "full-access" in builtin["modes"]
+        assert "full-access" not in named["modes"] and named["suggested_mode"] == "auto"
         full = dict(provider="antigravity", mode="full-access")
         for target in (dict(full, launcher="agy-alias"), dict(full, provider="codex")):
             api("chats", target, reject=True)
@@ -211,7 +218,8 @@ print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":
         assert api(ask_path, full, "PATCH")["mode"] == "full-access"
         # An adjustment matching the running Ask task must still be rejected under mismatched settings,
         # while a new task runs immediately under Full access without elevating the Ask subagent.
-        api(ask_path + "/messages", dict(full, text="Mode probe read", new_task=False, request_id=str(uuid4())), reject=True)
+        api(ask_path + "/messages", dict(full, text="Mode probe read", task_id=ask_msg["task_id"],
+                                         new_task=False, request_id=str(uuid4())), reject=True)
         fast_full = send(ask_path, full, "Mode probe read", task=True)
         fast_msg = wait(lambda: next(m for m in api(ask_path + "/messages") if m["id"] == fast_full["message_id"]),
                         lambda m: m["status"] != "running")
@@ -261,6 +269,30 @@ print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":
         print("PASS fresh schedules and scheduled subagents keep Full access")
 
         current = dict(provider="codex", mode="read-only", model="fixture", effort="high")
+        attached = chat(full, subagent_target=dict(provider="claude_code", mode="default"))
+        plan = dict(chat_id=attached.split("/")[1], prompt="Inspect files", delay_seconds=3600)
+        api("schedules", dict(plan, run_target=dict(current, mode="not-a-mode")), reject=True)
+        job = api("schedules", dict(plan, run_target=current))
+        schedule = "schedules/" + job["id"]
+        summary = next(item for item in api("schedules") if item["id"] == job["id"])
+        assert summary["chat_subagent_target"]["provider"] == "claude_code"
+        # A timing-only edit from a client unaware of run_target preserves the override.
+        updated = api(schedule + "?revision=1", dict(plan, delay_seconds=1), "PUT")
+        assert updated["run_target"] == current and updated["target"]["provider"] == "antigravity"
+        runs = wait(lambda: api(schedule + "/runs"), lambda rows: rows and rows[0]["status"] != "running")
+        assert runs[0]["status"] == "completed" and not runs[0]["manual"], runs
+        reply = api(attached + "/messages")[-1]
+        assert reply["task_id"] and all(reply[key] == value for key, value in current.items())
+        assert api(attached)["subagent_target"]["provider"] == "claude_code"
+        assert api(attached)["provider"] == "antigravity"
+        api("catalog", dict(provider="codex", enabled=False), "PATCH")
+        revision = str(api(schedule)["revision"])
+        api(schedule + "/runs?revision=" + revision, {}, reject=True)
+        reset = api(schedule + "?revision=" + revision, dict(plan, run_target=None), "PUT")
+        assert "run_target" not in reset
+        api("catalog", dict(provider="codex", enabled=True), "PATCH")
+        print("PASS schedule agent overrides, timing-only edits, disabled provider rejection and reset")
+
         api(path + "/loop/start", dict(target=current, goal="Wrong target"), reject=True)
         loop = api(path + "/loop/start", dict(goal="Mode probe loop"))["loop"]
         loop_result(loop)
@@ -283,12 +315,27 @@ print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":
             (current, ["--sandbox", "read-only", 'model_reasoning_effort="high"', "--model", "fixture"]),
         ]:
             path = chat(target)
-            loop = api(path + "/loop/start", dict(goal="Inspect files"))["loop"]
+            config = dict(methodology="plan_execute_review", iteration_timeout_minutes=30)
+            loop = api(path + "/loop/start", dict(goal="Inspect files", config=config))["loop"]
+            assert loop["config"]["iteration_timeout_minutes"] == 30
             loop_result(loop)
             args = json.loads(argv.read_text().splitlines()[-1])
             assert all(flag in args for flag in flags) and "--yes-always" not in args, args
         print("PASS chat loops pass explicit settings to six providers including a custom launcher")
 
+        # Resume an actual paused run, preserving its original settings across restart.
+        for name in ("asked-codex", "release-codex"):
+            (root / name).unlink(missing_ok=True)
+        loop = api(path + "/loop/start", dict(goal="Hold codex", config=dict(config, iteration_timeout_minutes=None)))["loop"]
+        wait((root / "asked-codex").exists)
+        timeout_path = "loops/" + loop["id"] + "/iteration-timeout"
+        limit = dict(iteration_timeout_minutes=30)
+        api(timeout_path, limit, "PUT", reject=True)
+        assert api("loops/" + loop["id"] + "/pause", {})["status"] == "paused"
+        paused = api(timeout_path, limit, "PUT")
+        assert paused["config"] == dict(loop["config"], **limit)
+        assert paused["status"] == "paused" and paused["iteration"] == 1
+        assert api(path)["loop_config"].get("iteration_timeout_minutes") is None
         updated = subprocess.check_output([binary, "--url", url.removesuffix("/api/"), "context", "set",
                                            path.split("/")[1], "--provider", "codex", "--model", "another"], env=env)
         assert json.loads(updated)["mode"] == "read-only"
@@ -300,13 +347,27 @@ print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":
         host = start()
         resume = "loops/" + loop["id"] + "/resume"
         api(resume, {})
-        loop_result(loop, "paused")
+        paused = loop_result(loop, "paused")
+        assert paused["config"]["iteration_timeout_minutes"] == 30
         assert argv.read_text() == before
+        (root / "release-codex").touch()
         api("catalog", dict(provider="codex", enabled=True), "PATCH")
         api(resume, {})
-        loop_result(loop)
+        resumed = loop_result(loop)
+        assert resumed["config"]["iteration_timeout_minutes"] == 30
         assert json.loads(argv.read_text().splitlines()[-1]) == args
-        print("PASS disabled provider pauses before execution and resume restores original read-only settings after restart")
+        print("PASS disabled provider pauses before execution and resume restores mode and timeout after restart")
+
+        command = [binary, "--url", url.removesuffix("/api/"), "loop", "Check CLI timeout",
+                   "--provider", "conductor", "--iteration-timeout-minutes"]
+        for minutes in ("0", "121", "2.5"):
+            rejected = subprocess.run([*command, minutes], env=env, cwd=root, capture_output=True)
+            assert rejected.returncode == 2 and b"--iteration-timeout-minutes" in rejected.stderr
+        output = subprocess.check_output([*command, "30"], env=env, cwd=root, text=True)
+        started = json.loads(output.removeprefix("Started perpetual loop: "))
+        assert started["config"]["iteration_timeout_minutes"] == 30
+        api("loops/" + started["id"] + "/stop", {})
+        print("PASS CLI iteration timeout validation and launch")
     finally:
         host.terminate()
         host.wait(timeout=5)

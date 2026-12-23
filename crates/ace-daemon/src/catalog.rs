@@ -80,6 +80,7 @@ async fn rescan(State(s): App) -> Result<StatusCode, Error> {
         .map_err(|_| bad("Invalid providers.json on the host. Previous providers kept."))?;
     *s.launchers.lock() = launchers;
     *s.providers.lock() = items;
+    s.model_cache.clear();
     changed(&s);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -115,11 +116,11 @@ async fn catalog(State(s): App) -> Result<Json<Value>, Error> {
             "efforts":if custom {json!(l.efforts)}else{json!(efforts)},
             "model_selection":!custom || l.model_flag.is_some(),
             "swarm_support":cli::swarm(&l.provider,Some(l)),
-            "suggested_mode":cli::suggested_mode(&l.provider)
+            "suggested_mode":cli::suggested_mode_for(&l.provider,true)
         }));
     }
     Ok(Json(
-        json!({"loop_targets":true,"agents":items,"profiles":s.store.profiles().map_err(internal)?}),
+        json!({"loop_targets":true,"loop_iteration_timeout":true,"agents":items,"profiles":s.store.profiles().map_err(internal)?}),
     ))
 }
 async fn save(State(s): App, Json(mut p): Json<AgentProfile>) -> Result<StatusCode, Error> {

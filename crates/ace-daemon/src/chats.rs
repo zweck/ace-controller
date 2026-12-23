@@ -1,15 +1,18 @@
+#[cfg(unix)]
+pub(crate) mod browser;
 mod intent;
 mod permissions;
 mod routing;
 pub(crate) mod schedules;
+pub(crate) mod subagent_approvals;
 use crate::catalog;
 use crate::state::AppState;
 use ace_agents::chat as cli;
-use ace_core::store::Assignment;
+use ace_core::store::{Assignment, ChatArchiveFilter};
 use ace_protocol::{
-    AgentProviderKind, AssumedIntentConfig, Chat, ChatLoopConfig, ChatTarget, LoopStatus,
-    MethodologyPreset, PendingClarification, PerpetualLoopConfig, ReplyStatus, ServerEvent,
-    TaskActivity,
+    AdjustmentStatus, AgentProviderKind, AssumedIntentConfig, Chat, ChatLoopConfig, ChatTarget,
+    LoopStatus, MethodologyPreset, PendingClarification, PerpetualLoopConfig, ReplyStatus,
+    ServerEvent, SubagentApproval, TaskAction, TaskActivity,
 };
 use axum::{
     Json, Router,
@@ -28,6 +31,10 @@ use uuid::Uuid;
 
 const MAX_ACTIVE: usize = 8;
 const MAX_MESSAGE_BYTES: usize = 65536;
+const MAX_ORCHESTRATOR_HOPS: u8 = 3;
+const MAX_ORCHESTRATOR_QUERIES: u8 = 6;
+const MAX_ORCHESTRATOR_QUERY_BYTES: usize = 16_384;
+const ORCHESTRATOR_TIMEOUT_SECS: u64 = 120;
 const CHANGE_SEPARATOR: &str = "\n\nAdditional user adjustment:\n";
 struct Task {
     request_id: Uuid,
@@ -38,9 +45,13 @@ struct Task {
     history_before: i64,
     target: ChatTarget,
     launcher: Option<cli::Launcher>,
+    orchestrator_target: ChatTarget,
+    orchestrator_launcher: Option<cli::Launcher>,
     text: String,
     dictated: bool,
     instructions: String,
+    turn_instructions: String,
+    parallel_context: String,
     assume_intent: bool,
     adjustment: bool,
 }
@@ -53,20 +64,46 @@ impl Task {
         self.dictated |= newer.dictated;
         self.reply = newer.reply;
         self.instructions = newer.instructions;
+        self.turn_instructions = newer.turn_instructions;
+        if !newer.parallel_context.is_empty() {
+            self.parallel_context = newer.parallel_context;
+        }
         self.assume_intent = newer.assume_intent;
     }
 }
+// Keep the original selection through handoffs and adjustments, even if the
+// schedule is edited or deleted while this occurrence is running.
+#[derive(Clone, Copy)]
+struct ScheduledRun {
+    id: Uuid,
+    pinned_agent: bool,
+}
+
 pub struct Run {
     // The original request is shared by split workers and their checks.
     // Adjusting the run or dropping it wakes waiters on the previous request.
     request: watch::Sender<Uuid>,
     message: i64,
-    schedule_id: Option<Uuid>,
+    schedule: Option<ScheduledRun>,
+    // A newer free-text reply can cancel a countdown before the provider
+    // even returns its recommendation. Follow the request across handoffs.
+    countdown_cancelled: bool,
     activity: Option<TaskActivity>,
+    adjustment: Option<(i64, AdjustmentStatus)>,
     checking: bool,
+    consulting: bool,
+    waiting_approval: Option<Uuid>,
+    #[cfg(unix)]
+    browser: Option<browser::Slot>,
     target: ChatTarget,
+    orchestrator_target: ChatTarget,
+    orchestrator_launcher: Option<cli::Launcher>,
+    dir: PathBuf,
+    orchestrator_queries: u8,
     subject: String,
     pub(crate) cancel: Option<oneshot::Sender<()>>,
+    stop_signal: watch::Sender<bool>,
+    idle_paused: watch::Sender<bool>,
     updates: mpsc::Sender<()>,
     // The agent may still be starting or acknowledging a previous change.
     // Keep one editable update per task, without delaying a ready agent.
@@ -74,12 +111,35 @@ pub struct Run {
     in_flight: Option<Task>,
 }
 impl Run {
-    fn adjust(&mut self, task: Task) {
+    fn schedule_id(&self) -> Option<Uuid> {
+        self.schedule.map(|s| s.id)
+    }
+
+    fn pinned_agent(&self) -> bool {
+        self.schedule.is_some_and(|s| s.pinned_agent)
+    }
+
+    fn invalidate_consultations(&mut self) {
+        // The provider may have a live query outstanding even while it's working.
+        // Cancel only readers of this pass. New queries get a fresh signal.
+        let _ = self.stop_signal.send(true);
+        self.stop_signal = watch::channel(false).0;
+        self.waiting_approval = None;
+        #[cfg(unix)]
+        self.browser.take();
+        let _ = self.idle_paused.send(false);
+    }
+
+    fn adjust(&mut self, task: Task, countdown_cancelled: bool) {
         self.request.send_replace(task.request_id);
         self.message = task.reply;
+        self.countdown_cancelled = countdown_cancelled;
+        self.adjustment = Some((task.reply, AdjustmentStatus::Queued));
         self.activity = None;
         self.checking = false;
-        self.subject = truncate_chars(&format!("{} {}", self.subject, task.text), 1024);
+        self.invalidate_consultations();
+        self.orchestrator_queries = 0;
+        self.subject = task_subject(&format!("{}\nAdjustment: {}", self.subject, task.text), 1024);
         if let Some(pending) = &mut self.pending {
             pending.combine(task);
         } else {
@@ -117,6 +177,19 @@ impl Run {
         Some(sent)
     }
 }
+
+// Keep the objective and the latest correction in routing and status snapshots.
+fn task_subject(text: &str, max: usize) -> String {
+    let Some((start, _)) = text.char_indices().nth(max / 2) else {
+        return text.to_owned();
+    };
+    if let Some((end, ch)) = text.char_indices().rev().nth(max / 2)
+        && end >= start
+    {
+        return format!("{}…{}", &text[..start], &text[end + ch.len_utf8()..]);
+    }
+    text.to_owned()
+}
 // Independent main-chat requests each need their own estimate and cancellation
 // handle. A subagent keeps its key across adjustments and completion checks.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,6 +206,15 @@ type Workers = HashMap<(Uuid, RunId), Run>;
 pub type Runs = Mutex<Workers>;
 pub type App = State<Arc<AppState>>;
 pub type Error = (StatusCode, Json<Value>);
+
+fn cancel_future_countdowns(runs: &mut Workers, chat: Uuid) {
+    for ((id, _), run) in runs {
+        if *id == chat {
+            run.countdown_cancelled = true;
+        }
+    }
+}
+
 pub fn err(status: StatusCode, msg: impl ToString) -> Error {
     (status, Json(json!({"error":msg.to_string()})))
 }
@@ -181,9 +263,27 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         .route("/api/chats", get(list).post(create))
         .route("/api/chats/{id}", get(detail).patch(change))
+        .route(
+            "/api/chats/{id}/subagent-target",
+            axum::routing::patch(subagent_target_setting),
+        )
+        .route(
+            "/api/chats/{id}/orchestrator/query",
+            post(orchestrator_query),
+        )
+        .route(
+            "/api/chats/{id}/subagent-approvals",
+            get(list_subagent_approvals),
+        )
+        .route(
+            "/api/chats/{id}/subagent-approvals/{approval_id}",
+            get(poll_subagent_approval).post(decide_subagent_approval),
+        )
         .route("/api/chats/{id}/title", axum::routing::patch(rename))
+        .route("/api/chats/{id}/archive", axum::routing::patch(archive_setting))
         .route("/api/chats/{id}/move", post(move_scratch))
         .route("/api/chats/{id}/messages", get(history).post(send))
+        .route("/api/chats/{id}/tasks", get(context_tasks))
         .route(
             "/api/chats/{id}/read",
             post(mark_read).patch(change_read_state),
@@ -224,12 +324,15 @@ pub fn routes() -> Router<Arc<AppState>> {
 #[derive(Deserialize, Default)]
 struct Page {
     request_id: Option<Uuid>,
+    task_id: Option<Uuid>,
     #[serde(default)]
     wait_ms: u64,
     before: Option<i64>,
+    after: Option<i64>,
     workspace_id: Option<i64>,
     #[serde(default)]
     offset: u32,
+    archived: Option<String>,
 }
 #[derive(Deserialize)]
 struct Create {
@@ -240,6 +343,8 @@ struct Create {
     loop_config: Option<ChatLoopConfig>,
     #[serde(default)]
     assumed_intent: Option<AssumedIntentConfig>,
+    #[serde(default)]
+    subagent_target: Option<ChatTarget>,
     #[serde(flatten)]
     target: ChatTarget,
     workspace_id: Option<i64>,
@@ -267,14 +372,23 @@ impl Send {
     fn proceed(
         s: &AppState,
         id: Uuid,
-        target: ChatTarget,
+        chat: &Chat,
         pending: PendingClarification,
     ) -> Result<Self, Error> {
+        let task_id = s
+            .store
+            .task_for_reply(id, pending.message_id)
+            .map_err(internal)?;
+        let expected_reply_target = if task_id.is_some() {
+            chat.effective_subagent_target()
+        } else {
+            &chat.target
+        };
         // A timer may continue only under the settings that generated the question.
         if s.store
             .reply_target(id, pending.message_id)
             .map_err(internal)?
-            != target
+            != *expected_reply_target
         {
             return Err(bad("Agent settings changed. Answer the question in chat."));
         }
@@ -286,11 +400,8 @@ impl Send {
             request_id: Uuid::new_v4(),
             workspace_id: None,
             dictated: false,
-            task_id: s
-                .store
-                .task_for_reply(id, pending.message_id)
-                .map_err(internal)?,
-            target,
+            task_id,
+            target: chat.target.clone(),
         })
     }
 }
@@ -351,25 +462,49 @@ async fn models(
             model: None,
         },
     )?;
-    let catalog = cli::models(kind, launcher.as_ref()).await;
+    let catalog = if kind == AgentProviderKind::Custom {
+        Arc::new(cli::models(kind, launcher.as_ref()).await)
+    } else {
+        let cache_key = catalog::provider_id(&kind, options.launcher.as_deref());
+        let launcher_ref = launcher.clone();
+        s.model_cache
+            .get_or_load(&cache_key, || async move {
+                cli::models(kind, launcher_ref.as_ref()).await
+            })
+            .await
+    };
     Ok(Json(if options.details {
-        json!(catalog)
+        json!(catalog.as_ref())
     } else {
         json!(catalog.models)
     }))
 }
 async fn list(State(s): App, Query(page): Query<Page>) -> Result<Json<Vec<Chat>>, Error> {
-    Ok(Json(
-        s.store
-            .chats(page.offset, page.workspace_id)
-            .map_err(internal)?,
-    ))
+    let filter = match page.archived.as_deref() {
+        None | Some("false") | Some("0") | Some("active") => ChatArchiveFilter::Active,
+        Some("true") | Some("1") | Some("only") | Some("archived") => ChatArchiveFilter::Archived,
+        Some("all") => ChatArchiveFilter::All,
+        Some(_) => {
+            return Err(bad("Use archived=false, archived=true, or archived=all"));
+        }
+    };
+    let mut items = s
+        .store
+        .chats_filtered(page.offset, page.workspace_id, filter)
+        .map_err(internal)?;
+    for chat in &mut items {
+        chat.subagent_approvals = s.subagent_approvals.for_chat(chat.id);
+    }
+    Ok(Json(items))
 }
 fn find(s: &AppState, id: Uuid) -> Result<Chat, Error> {
-    s.store
+    let mut chat = s
+        .store
         .chat(id)
         .map_err(internal)?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Chat not found"))
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Chat not found"))?;
+    chat.subagent_approvals = s.subagent_approvals.for_chat(chat.id);
+    Ok(chat)
 }
 fn announce(s: &AppState, c: &Chat) {
     let _ = s.events.send(ServerEvent::ChatUpdated(c.clone()));
@@ -517,6 +652,12 @@ async fn move_scratch(
     // Serialize the move with dispatch, loop starts and archiving.
     let runs = s.chat_runs.lock();
     let chat = find(&s, id)?;
+    if chat.archived {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "Restore this context before moving it",
+        ));
+    }
     if chat.workspace_path != scratch || chat.worktree_path.is_some() {
         return Err(err(StatusCode::CONFLICT, "Only Scratch chats can be moved"));
     }
@@ -658,8 +799,74 @@ async fn rename(
     Ok(Json(chat))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveSetting {
+    archived: bool,
+}
+
+async fn archive_setting(
+    State(s): App,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ArchiveSetting>,
+) -> Result<Json<Chat>, Error> {
+    let mut runs = s.chat_runs.lock();
+    let chat = find(&s, id)?;
+    if req.archived {
+        if runs.keys().any(|(cid, _)| *cid == id)
+            || chat.active_message.is_some()
+            || s.subagent_approvals.has_pending_for_chat(id)
+            || s.permissions
+                .list()
+                .iter()
+                .any(|r| r.source.chat_id() == Some(id))
+        {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "Finish or stop running tasks before archiving this context.",
+            ));
+        }
+        if let Some(lid) = chat.loop_config.as_ref().and_then(|lc| lc.active_loop_id)
+            && s.loops.list().iter().any(|l| {
+                l.id == lid
+                    && matches!(
+                        l.status,
+                        LoopStatus::Running | LoopStatus::Paused | LoopStatus::WaitingApproval
+                    )
+            })
+        {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "Stop the chat loop before archiving this context.",
+            ));
+        }
+        cancel_future_countdowns(&mut runs, id);
+    } else {
+        let path = chat.worktree_path.as_deref().unwrap_or(&chat.workspace_path);
+        if !s.store.workspace_active(path).map_err(internal)? {
+            return Err(bad("Restore this workspace before restoring this context."));
+        }
+    }
+    let outcome = s
+        .store
+        .set_chat_archived(id, req.archived)
+        .map_err(internal)?;
+    let updated = find(&s, id)?;
+    if outcome.changed || outcome.schedule_run_restored {
+        announce(&s, &updated);
+        let _ = s.events.send(ServerEvent::ChatCatalogChanged);
+    }
+    if outcome.changed || outcome.schedules_paused || outcome.schedule_run_restored {
+        schedules::changed(&s);
+    }
+    Ok(Json(updated))
+}
+
 async fn create(State(s): App, Json(req): Json<Create>) -> Result<Json<Chat>, Error> {
     installed(&s, &req.target)?;
+    if let Some(ref sub) = req.subagent_target {
+        installed(&s, sub)?;
+    }
     let title = context_title(&req.title)?;
     let w = if let Some(id) = req.workspace_id {
         catalog::lookup(&s, id)?
@@ -687,6 +894,7 @@ async fn create(State(s): App, Json(req): Json<Create>) -> Result<Json<Chat>, Er
         id,
         title: title.into(),
         target: req.target,
+        subagent_target: req.subagent_target,
         workspace_path,
         worktree_path,
         updated_at: Utc::now(),
@@ -699,9 +907,12 @@ async fn create(State(s): App, Json(req): Json<Create>) -> Result<Json<Chat>, Er
         assumed_intent,
         pending_clarification: None,
         pending_inputs: Vec::new(),
+        subagent_approvals: Vec::new(),
         attention: None,
         unread: false,
         unread_marker: None,
+        archived: false,
+        last_message_id: None,
     };
     s.store.create_chat(&c).map_err(internal)?;
     let _ = s.events.send(ServerEvent::ChatCatalogChanged);
@@ -716,11 +927,714 @@ async fn change(
     installed(&s, &target)?;
     // Active turns and subagents own their starting target, permissions and completion checks.
     let _guard = s.chat_runs.lock();
-    let _ = find(&s, id)?;
+    let chat = find(&s, id)?;
+    if chat.archived {
+        return Err(bad("Restore this context before changing its settings"));
+    }
     s.store.set_chat_target(id, &target).map_err(internal)?;
     let chat = find(&s, id)?;
     announce(&s, &chat);
     Ok(Json(chat))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubagentTargetSetting {
+    target: Option<ChatTarget>,
+}
+
+async fn subagent_target_setting(
+    State(s): App,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SubagentTargetSetting>,
+) -> Result<Json<Chat>, Error> {
+    if let Some(ref target) = req.target {
+        installed(&s, target)?;
+    }
+    let _guard = s.chat_runs.lock();
+    let chat = find(&s, id)?;
+    if chat.archived {
+        return Err(bad("Restore this context before changing its settings"));
+    }
+    s.store
+        .set_chat_subagent_target(id, req.target.as_ref())
+        .map_err(internal)?;
+    let chat = find(&s, id)?;
+    announce(&s, &chat);
+    Ok(Json(chat))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct OrchestratorQuery {
+    question: String,
+    task_id: Option<Uuid>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    approval: bool,
+    #[serde(default)]
+    escalate_to_user: bool,
+}
+
+fn clean_approval_text(raw: Option<&str>, max_chars: usize) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty() || text.contains('\0') {
+        return None;
+    }
+    Some(truncate_chars(text, max_chars))
+}
+
+fn derive_approval_title(explicit: Option<&str>, question: &str) -> String {
+    if let Some(t) = clean_approval_text(explicit, 120) {
+        return t;
+    }
+    let first_line = question
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("```"))
+        .map(strip_markdown_inline)
+        .unwrap_or_default();
+    let compact = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        "Subagent approval needed".into()
+    } else {
+        truncate_chars(&compact, 120)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn escalate_live_query(
+    s: &AppState,
+    chat_id: Uuid,
+    task_id: Uuid,
+    message_id: i64,
+    chat_title: &str,
+    req: &OrchestratorQuery,
+    question: &str,
+    orchestrator_note: Option<String>,
+    orch_target: &ChatTarget,
+    queries_remaining: u8,
+) -> Result<Json<Value>, Error> {
+    if !req.escalate_to_user {
+        let answer = orchestrator_note
+            .unwrap_or_else(|| "Escalate this question to the user.".to_string());
+        return Ok(Json(json!({
+            "action": "escalate",
+            "answer": answer,
+            "orchestrator_target": orch_target,
+            "queries_remaining": queries_remaining,
+        })));
+    }
+    let title = derive_approval_title(req.title.as_deref(), question);
+    let clean_question = truncate_chars(question, 2048);
+    let detail = clean_approval_text(req.detail.as_deref(), 2048);
+    let note = orchestrator_note
+        .as_deref()
+        .and_then(|n| clean_approval_text(Some(n), 1024));
+    let approval = {
+        let mut runs = s.chat_runs.lock();
+        let Some(run) = runs.get_mut(&(chat_id, RunId::Task(task_id))) else {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "Subagent task is no longer running.",
+            ));
+        };
+        if run.cancel.is_none() || run.message != message_id || run.checking || run.consulting {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "Subagent task changed before escalation could be created.",
+            ));
+        }
+        let created = s
+            .subagent_approvals
+            .create(subagent_approvals::CreateApproval {
+                chat_id,
+                task_id,
+                message_id,
+                title: title.clone(),
+                question: clean_question,
+                detail,
+                orchestrator_note: note.clone(),
+            })
+            .map_err(|e| match e {
+                subagent_approvals::CreateError::AlreadyPendingForTask => err(
+                    StatusCode::CONFLICT,
+                    "This task already has an approval waiting for the user.",
+                ),
+                subagent_approvals::CreateError::QueueFull => err(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many subagent approvals are waiting. Review pending requests first.",
+                ),
+            })?;
+        run.waiting_approval = Some(created.id);
+        let _ = run.idle_paused.send(true);
+        let activity = TaskActivity {
+            action: TaskAction::WaitApproval,
+            at: Utc::now(),
+            finished: false,
+        };
+        run.activity = Some(activity);
+        let _ = s.events.send(ServerEvent::ChatActivity {
+            chat_id,
+            message_id,
+            activity,
+            progress: None,
+        });
+        if let Ok(updated) = find(s, chat_id) {
+            announce(s, &updated);
+        }
+        created
+    };
+    let clean_chat_title = (!chat_title.trim().is_empty()).then(|| chat_title.trim().to_string());
+    let summary = Some(format!("Approval needed: {}", approval.title));
+    let _ = s.events.send(ServerEvent::ChatSubagentApprovalRequested {
+        id: approval.id,
+        chat_id,
+        task_id,
+        message_id,
+        chat_title: clean_chat_title.clone(),
+        title: approval.title.clone(),
+        summary,
+    });
+    notify_desktop_subagent_approval(
+        task_id,
+        clean_chat_title.as_deref(),
+        &approval.title,
+    );
+    s.push_log(
+        "orchestrator",
+        "info",
+        format!(
+            "Subagent approval {} waiting for user on task {}",
+            &approval.id.to_string()[..6],
+            &task_id.to_string()[..6]
+        ),
+    );
+    Ok(Json(json!({
+        "action": "pending_user",
+        "approval_id": approval.id,
+        "title": approval.title,
+        "orchestrator_note": approval.orchestrator_note,
+        "expires_at": approval.expires_at,
+        "orchestrator_target": orch_target,
+        "queries_remaining": queries_remaining,
+    })))
+}
+
+async fn list_subagent_approvals(
+    State(s): App,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<SubagentApproval>>, Error> {
+    find(&s, id)?;
+    Ok(Json(s.subagent_approvals.for_chat(id)))
+}
+
+#[derive(Deserialize, Default)]
+struct PollSubagentApprovalQuery {
+    task_id: Option<Uuid>,
+    #[serde(default)]
+    wait_ms: u64,
+}
+
+fn resolution_json(
+    approval_id: Uuid,
+    res: &subagent_approvals::Resolution,
+) -> Option<Value> {
+    match res {
+        subagent_approvals::Resolution::Pending => None,
+        subagent_approvals::Resolution::Returned => Some(json!({
+            "action": "returned", "approval_id": approval_id,
+        })),
+        subagent_approvals::Resolution::Approved { note } => {
+            let answer = note
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .map(|n| format!("Approved by user: {n}"))
+                .unwrap_or_else(|| "Approved by user.".to_string());
+            Some(json!({
+                "action": "approved",
+                "approved": true,
+                "answer": answer,
+                "note": note,
+                "decided_by": "user",
+                "approval_id": approval_id,
+            }))
+        }
+        subagent_approvals::Resolution::Denied { note } => {
+            let answer = note
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .map(|n| format!("Denied by user: {n}"))
+                .unwrap_or_else(|| "Denied by user. Do not perform that action.".to_string());
+            Some(json!({
+                "action": "denied",
+                "approved": false,
+                "answer": answer,
+                "note": note,
+                "decided_by": "user",
+                "approval_id": approval_id,
+            }))
+        }
+        subagent_approvals::Resolution::Cancelled { reason } => Some(json!({
+            "action": "cancelled",
+            "approved": false,
+            "answer": reason,
+            "approval_id": approval_id,
+        })),
+        subagent_approvals::Resolution::Expired => Some(json!({
+            "action": "expired",
+            "approved": false,
+            "answer": "Approval request expired without a user response.",
+            "approval_id": approval_id,
+        })),
+    }
+}
+
+async fn poll_subagent_approval(
+    State(s): App,
+    Path((id, approval_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<PollSubagentApprovalQuery>,
+) -> Result<Response, Error> {
+    find(&s, id)?;
+    let Some((_, mut rx)) = s.subagent_approvals.subscribe(id, approval_id, query.task_id) else {
+        return Err(err(
+            StatusCode::NOT_FOUND,
+            "Subagent approval request not found.",
+        ));
+    };
+    if let Some(body) = resolution_json(approval_id, &rx.borrow()) {
+        return Ok(Json(body).into_response());
+    }
+    if query.wait_ms > 0 {
+        let limit = std::time::Duration::from_millis(query.wait_ms.min(20_000));
+        let _ = tokio::time::timeout(limit, rx.wait_for(|r| !r.is_pending())).await;
+    }
+    expire_subagent_approvals(&s);
+    if let Some(body) = resolution_json(approval_id, &rx.borrow()) {
+        return Ok(Json(body).into_response());
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SubagentDecision {
+    Approve,
+    Deny,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecideSubagentApproval {
+    decision: SubagentDecision,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn decide_subagent_approval(
+    State(s): App,
+    Path((id, approval_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<DecideSubagentApproval>,
+) -> Result<Json<Chat>, Error> {
+    let note = match req.note.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(text) if text.len() > 4096 || text.contains('\0') => {
+            return Err(bad("Approval note must be 4 KiB or less"));
+        }
+        Some(text) => Some(text.to_string()),
+    };
+    let approve = matches!(req.decision, SubagentDecision::Approve);
+    let mut runs = s.chat_runs.lock();
+    let chat = find(&s, id)?;
+    if chat.archived {
+        return Err(bad("Restore this context before deciding on subagent approvals."));
+    }
+    let Some(pending) = s.subagent_approvals.peek_pending(id, approval_id) else {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "This approval request is no longer pending.",
+        ));
+    };
+    if pending.browser_handoff && approve {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "Return control from the browser viewer.",
+        ));
+    }
+    let active_match = runs
+        .get_mut(&(id, RunId::Task(pending.task_id)))
+        .filter(|run| run.cancel.is_some() && run.message == pending.message_id);
+    let Some(run) = active_match else {
+        if s.subagent_approvals
+            .cancel_for_task(id, pending.task_id, "Subagent task is no longer running.")
+            && let Ok(updated) = find(&s, id)
+        {
+            announce(&s, &updated);
+        }
+        return Err(err(
+            StatusCode::CONFLICT,
+            "This subagent task is no longer running.",
+        ));
+    };
+    let Some(resolved) = s
+        .subagent_approvals
+        .decide(id, approval_id, approve, note)
+    else {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "This approval request is no longer pending.",
+        ));
+    };
+    #[cfg(unix)]
+    if pending.browser_handoff {
+        run.browser = None;
+    }
+    run.waiting_approval = None;
+    let _ = run.idle_paused.send(false);
+    let activity = TaskActivity {
+        action: TaskAction::WaitApproval,
+        at: Utc::now(),
+        finished: true,
+    };
+    run.activity = Some(activity);
+    let _ = s.events.send(ServerEvent::ChatActivity {
+        chat_id: id,
+        message_id: resolved.message_id,
+        activity,
+        progress: None,
+    });
+    let updated = find(&s, id)?;
+    announce(&s, &updated);
+    s.push_log(
+        "orchestrator",
+        "info",
+        format!(
+            "User {} subagent approval {} on task {}",
+            if approve { "approved" } else { "denied" },
+            &approval_id.to_string()[..6],
+            &resolved.task_id.to_string()[..6]
+        ),
+    );
+    Ok(Json(updated))
+}
+
+pub fn expire_subagent_approvals(s: &AppState) {
+    let mut runs = s.chat_runs.lock();
+    let expired = s.subagent_approvals.expire_due();
+    if expired.is_empty() {
+        return;
+    }
+    let mut affected = std::collections::HashSet::new();
+    for (chat_id, task_id, message_id) in expired {
+        affected.insert(chat_id);
+        if let Some(run) = runs.get_mut(&(chat_id, RunId::Task(task_id)))
+            && run.message == message_id
+        {
+            run.waiting_approval = None;
+            let _ = run.idle_paused.send(false);
+            let activity = TaskActivity {
+                action: TaskAction::WaitApproval,
+                at: Utc::now(),
+                finished: true,
+            };
+            run.activity = Some(activity);
+            let _ = s.events.send(ServerEvent::ChatActivity {
+                chat_id,
+                message_id,
+                activity,
+                progress: None,
+            });
+        }
+    }
+    for chat_id in affected {
+        if let Ok(updated) = find(s, chat_id) {
+            announce(s, &updated);
+        }
+    }
+}
+
+struct OrchestratorContext<'a> {
+    chat_id: Uuid,
+    task_id: Option<Uuid>,
+    message_id: i64,
+    chat_title: &'a str,
+    dir: &'a std::path::Path,
+    target: &'a ChatTarget,
+    launcher: Option<&'a cli::Launcher>,
+}
+
+async fn run_orchestrator_consultation(
+    s: &AppState,
+    ctx: OrchestratorContext<'_>,
+    prompt: &str,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> anyhow::Result<Option<String>> {
+    if *stop_rx.borrow() {
+        return Ok(None);
+    }
+    let ro_target = cli::read_only_target(ctx.target, ctx.launcher);
+    // Orchestrator consultations are read-only and non-interactive: never pop up
+    // user permission banners or block on ACP tool approval.
+    let review = cli::Review {
+        permissions: cli::permissions::Permissions::deny_all(),
+        source: cli::permissions::Source::Chat {
+            chat_id: ctx.chat_id,
+            task_id: ctx.task_id,
+            message_id: ctx.message_id,
+            title: ctx.chat_title.to_owned(),
+        },
+    };
+    let watchdog = cli::Watchdog {
+        limit: std::time::Duration::from_secs(ORCHESTRATOR_TIMEOUT_SECS),
+        on_stall: None,
+    };
+    let stop = async {
+        let _ = stop_rx.wait_for(|&stopped| stopped).await;
+        Ok(())
+    };
+    // Expose the handoff without broadcasting the private query or its answer.
+    let signal = |finished: bool| {
+        let mut runs = s.chat_runs.lock();
+        let key = RunId::for_reply(ctx.task_id, ctx.message_id);
+        if let Some(run) = runs.get_mut(&(ctx.chat_id, key))
+            && run.message == ctx.message_id
+            && run.cancel.is_some()
+            && (!finished || run.activity.is_some_and(|a| a.action == ace_protocol::TaskAction::ConsultParent))
+        {
+            let activity = TaskActivity {
+                action: ace_protocol::TaskAction::ConsultParent,
+                at: Utc::now(),
+                finished,
+            };
+            run.activity = Some(activity);
+            let _ = s.events.send(ServerEvent::ChatActivity {
+                chat_id: ctx.chat_id,
+                message_id: ctx.message_id,
+                activity,
+                progress: None,
+            });
+        }
+    };
+    signal(false);
+    let result = cli::run_iteration(
+        ctx.dir,
+        prompt,
+        &ro_target,
+        ctx.launcher,
+        review,
+        watchdog,
+        stop,
+    )
+    .await;
+    signal(true);
+    result
+}
+
+async fn orchestrator_query(
+    State(s): App,
+    Path(id): Path<Uuid>,
+    Json(req): Json<OrchestratorQuery>,
+) -> Result<Json<Value>, Error> {
+    let question = req.question.trim();
+    if question.is_empty()
+        || question.len() > MAX_ORCHESTRATOR_QUERY_BYTES
+        || question.contains('\0')
+    {
+        return Err(bad("Enter a question of up to 16 KiB"));
+    }
+    let task_id = req.task_id.ok_or_else(|| {
+        bad("Only an active subagent can query the orchestrator. Pass task_id or run with ACE_TASK_ID.")
+    })?;
+    let (
+        chat_title,
+        orch_target,
+        orch_launcher,
+        dir,
+        subject,
+        message_id,
+        mut stop_rx,
+        active_tasks,
+        queries_remaining,
+    ) = {
+        let mut runs = s.chat_runs.lock();
+        let chat = find(&s, id)?;
+        let active_tasks: Vec<String> = runs
+            .iter()
+            .filter(|((cid, key), r)| *cid == id && *key != RunId::Task(task_id) && r.cancel.is_some())
+            .map(|(_, r)| task_subject(&r.subject, 240))
+            .collect();
+        let run = runs
+            .get_mut(&(id, RunId::Task(task_id)))
+            .filter(|r| r.cancel.is_some())
+            .ok_or_else(|| {
+                err(
+                    StatusCode::CONFLICT,
+                    "That subagent task is not currently running.",
+                )
+            })?;
+        if run.checking
+            || run.consulting
+            || run.waiting_approval.is_some()
+            || run.pending.is_some()
+            || run.in_flight.is_some()
+        {
+            return Err(err(
+                StatusCode::CONFLICT,
+                if run.waiting_approval.is_some() {
+                    "This task already has an approval waiting for the user."
+                } else {
+                    "This task is being reviewed or adjusted."
+                },
+            ));
+        }
+        if run.orchestrator_queries >= MAX_ORCHESTRATOR_QUERIES {
+            return Err(err(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Orchestrator query limit reached for this task. Escalate remaining questions to the user.",
+            ));
+        }
+        run.orchestrator_queries += 1;
+        let remaining = MAX_ORCHESTRATOR_QUERIES - run.orchestrator_queries;
+        (
+            chat.title,
+            run.orchestrator_target.clone(),
+            run.orchestrator_launcher.clone(),
+            run.dir.clone(),
+            run.subject.clone(),
+            run.message,
+            run.stop_signal.subscribe(),
+            active_tasks,
+            remaining,
+        )
+    };
+    if req.approval
+        || requires_user_escalation("", question, &extract_ace_ui_blocks(question), None)
+    {
+        let reason = if req.escalate_to_user {
+            "Requires explicit user approval before continuing."
+        } else {
+            "This requires explicit user approval, credentials, or confirmation. Stop and ask the user directly."
+        };
+        return escalate_live_query(
+            &s,
+            id,
+            task_id,
+            message_id,
+            &chat_title,
+            &req,
+            question,
+            Some(reason.to_string()),
+            &orch_target,
+            queries_remaining,
+        );
+    }
+    if !installed(&s, &orch_target).is_ok_and(|now| now == orch_launcher) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "The orchestrator agent is no longer available on this host.",
+        ));
+    }
+    let history = s.store.context(id).map_err(internal)?;
+    let escalate_marker = format!("[[ACE_ORCH_ESCALATE_{}]]", Uuid::new_v4().simple());
+    let prompt = cli::orchestrator_query_prompt(
+        &history,
+        &active_tasks,
+        &subject,
+        question,
+        &escalate_marker,
+    );
+    let reply = run_orchestrator_consultation(
+        &s,
+        OrchestratorContext {
+            chat_id: id,
+            task_id: Some(task_id),
+            message_id,
+            chat_title: &chat_title,
+            dir: &dir,
+            target: &orch_target,
+            launcher: orch_launcher.as_ref(),
+        },
+        &prompt,
+        &mut stop_rx,
+    )
+    .await
+    .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("Orchestrator query failed: {e}")))?;
+    let Some(raw) = reply.filter(|_| {
+        s.chat_runs.lock().get(&(id, RunId::Task(task_id))).is_some_and(|run| {
+            run.cancel.is_some() && run.message == message_id && !run.checking && !run.consulting
+        })
+    }) else {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "Subagent task changed before the orchestrator replied.",
+        ));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return escalate_live_query(
+            &s,
+            id,
+            task_id,
+            message_id,
+            &chat_title,
+            &req,
+            question,
+            Some("Main agent returned no answer and escalated this to you.".to_string()),
+            &orch_target,
+            queries_remaining,
+        );
+    }
+    if let Some(rest) = trimmed.strip_prefix(&escalate_marker) {
+        let note = rest.trim();
+        let reason = if note.is_empty() {
+            "Main agent escalated this decision to you.".to_string()
+        } else {
+            note.to_string()
+        };
+        return escalate_live_query(
+            &s,
+            id,
+            task_id,
+            message_id,
+            &chat_title,
+            &req,
+            question,
+            Some(reason),
+            &orch_target,
+            queries_remaining,
+        );
+    }
+    if !safe_directive(trimmed) {
+        return escalate_live_query(
+            &s,
+            id,
+            task_id,
+            message_id,
+            &chat_title,
+            &req,
+            question,
+            Some("Main agent escalated this decision to you for confirmation.".to_string()),
+            &orch_target,
+            queries_remaining,
+        );
+    }
+    s.push_log(
+        "orchestrator",
+        "info",
+        format!(
+            "Subagent query on task {} -> answer",
+            &task_id.to_string()[..6]
+        ),
+    );
+    Ok(Json(json!({
+        "action": "answer",
+        "answer": trimmed,
+        "orchestrator_target": orch_target,
+        "queries_remaining": queries_remaining,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -735,6 +1649,9 @@ async fn check_setting(
 ) -> Result<Json<Chat>, Error> {
     let mut runs = s.chat_runs.lock();
     let mut chat = find(&s, id)?;
+    if chat.archived {
+        return Err(bad("Restore this context before changing its settings"));
+    }
     s.store
         .set_completion_check(id, req.enabled)
         .map_err(internal)?;
@@ -745,6 +1662,7 @@ async fn check_setting(
                 && run.checking
                 && let Some(cancel) = run.cancel.take()
             {
+                let _ = run.stop_signal.send(true);
                 let _ = cancel.send(());
             }
         }
@@ -773,12 +1691,10 @@ fn assumed_intent_duration(timeout_minutes: u16) -> chrono::Duration {
 fn format_assumed_intent_prompt(ai: &AssumedIntentConfig) -> String {
     let mins = ai.timeout_minutes.clamp(1, 120);
     format!(
-        "\n\n[ACE Assumed Intent — ON ({mins} min auto-proceed timeout)]\n\
-         Infer the user's practical goal from this request and previous behaviour in this chat. Look for repeated requests, choices, corrections and follow-ups in similar situations, including free-text replies. Newer instructions take priority. Ignore suggestions, scheduled runs, automatic replies and silence as evidence. \
-         Do the work explicitly requested now. When the user reports a failure or asks why something just failed, include repair and verification in estimates. Diagnose it, apply a clear safe reversible fix within the selected permissions and verify the result. Respect diagnosis only, status only, read-only and planning requests.\n\
-         For an unstated choice or next step within that goal, proactively recommend what this user would most likely want. Briefly explain the assumption. Show the concrete action in a single fenced ```ace-ui JSON block with \"kind\":\"decision\", a title and named options. Mark exactly one option with \"recommended\":true and give it a short \"recommended_summary\" describing the action and its limits. Provide an alternative. For multiple questions use a clarify card with one recommendation per question. \
-         Stop before taking the inferred action. ACE automatically starts a {mins}-minute countdown and proceeds with the recommended option unless the user chooses an option immediately, replies, snoozes or cancels. Do not start a separate timer or schedule. If evidence is missing or conflicting and a choice matters, ask without a recommendation.\n\
-         Apply Assumed Intent to approval requests too. If the user already explicitly authorized this exact action, carry it out within the selected permissions without asking twice. A request to build and install a specific update on a named device covers installation and verification on that device. On follow-ups check for a queued or completed installation first and respect any later corrections. A build request or a status question alone does not authorize installation. When permission is still needed, use a decision card with requires_approval=true and put the complete action, target and limits in the visible recommended_summary. When you have enough context to recommend one option, mark it \"recommended\":true so ACE starts the {mins}-minute auto-approval countdown (the user can click the option to run immediately, snooze or cancel). If evidence is missing or conflicting, omit \"recommended\" so ACE waits for an explicit reply. Never expand scope, bypass safeguards or recommend persistent or automatic-update grants."
+        "[ACE Assumed Intent — ON ({mins} min auto-proceed timeout)]\n\
+         Infer the user's practical goal from this request and previous behaviour in this chat (repeated explicit choices, corrections, follow-ups; newer instructions win; ignore suggestions, schedules, auto-replies, and silence). Do explicitly requested work now. On failure reports, include repair and verification in estimates, apply a safe reversible fix within permissions, and verify—while respecting diagnosis only, status only, read-only, and planning requests.\n\
+         For an unstated next step or choice, briefly state the assumption and emit one ```ace-ui decision card (or clarify card for multiple questions) with an alternative, marking one option \"recommended\":true with a short \"recommended_summary\" (action, target, limits). Stop before taking the inferred action: ACE runs a {mins}-minute countdown (auto-proceed or auto-approval countdown; user can proceed, reply, snooze, or cancel; never start a separate timer). If evidence is missing or conflicting, omit \"recommended\".\n\
+         Apply Assumed Intent to approval requests too: execute exact actions already authorized (e.g. an explicit request to build and install a specific update on a named device covers verify; check queued/completed installs on follow-ups; build or status alone never authorizes install). Otherwise set requires_approval:true on the decision card. Never expand scope, bypass safeguards, or recommend persistent or automatic-update grants."
     )
 }
 
@@ -801,19 +1717,24 @@ async fn assumed_intent_setting(
     Json(req): Json<AssumedIntentConfig>,
 ) -> Result<Json<Chat>, Error> {
     let cfg = sanitize_assumed_intent(req);
-    let _guard = s.chat_runs.lock();
+    let mut runs = s.chat_runs.lock();
     let prev = find(&s, id)?;
+    if prev.archived {
+        return Err(bad("Restore this context before changing its settings"));
+    }
     s.store.set_assumed_intent(id, &cfg).map_err(internal)?;
-    if !cfg.enabled
-        && let Some(pending) = prev.pending_clarification
-        && !s
-            .store
-            .timed_approval(id, pending.message_id)
-            .map_err(internal)?
-    {
-        s.store
-            .mark_needs_input(id, pending.message_id)
-            .map_err(internal)?;
+    if !cfg.enabled {
+        cancel_future_countdowns(&mut runs, id);
+        if let Some(pending) = prev.pending_clarification
+            && !s
+                .store
+                .timed_approval(id, pending.message_id)
+                .map_err(internal)?
+        {
+            s.store
+                .mark_needs_input(id, pending.message_id)
+                .map_err(internal)?;
+        }
     }
     let chat = find(&s, id)?;
     announce(&s, &chat);
@@ -893,7 +1814,7 @@ async fn assumed_intent_proceed(
     let origin = Origin::Clarification {
         approved: pending.approved,
     };
-    let req = Send::proceed(&s, id, chat.target, pending)?;
+    let req = Send::proceed(&s, id, &chat, pending)?;
     let result = dispatch_locked(s.clone(), id, req, origin, &mut runs)?;
     Ok(Json(result))
 }
@@ -907,22 +1828,24 @@ pub async fn process_due_clarifications(s: &Arc<AppState>) {
             let Ok(chat) = find(s, chat_id) else {
                 continue;
             };
-            if !chat.assumed_intent.as_ref().is_some_and(|ai| ai.enabled) {
+            if chat.archived || !chat.assumed_intent.as_ref().is_some_and(|ai| ai.enabled) {
                 continue;
             }
             let unit = assumed_intent_unit_secs().max(1);
             let rem_secs = (pending.proceed_at - now).num_seconds().max(1);
             let minutes_left = ((rem_secs + unit - 1) / unit).clamp(1, 5) as u16;
             let title = Some(chat.title.trim().to_string()).filter(|t| !t.is_empty());
+            let task_id = s.store.task_for_reply(chat_id, pending.message_id).ok().flatten();
             let _ = s.events.send(ServerEvent::ChatAssumedIntentReminder {
                 chat_id,
                 message_id: pending.message_id,
+                task_id,
                 title: title.clone(),
                 summary: pending.summary.clone(),
                 minutes_left,
                 proceed_at: pending.proceed_at,
             });
-            notify_desktop_reminder(chat_id, title.as_deref(), &pending.summary, minutes_left);
+            notify_desktop_reminder(task_id.unwrap_or(chat_id), title.as_deref(), &pending.summary, minutes_left);
         }
     }
 
@@ -935,6 +1858,9 @@ pub async fn process_due_clarifications(s: &Arc<AppState>) {
         let Ok(chat) = find(s, chat_id) else {
             continue;
         };
+        if chat.archived {
+            continue;
+        }
         let pending_msg_id = pending.message_id;
         if !chat.assumed_intent.as_ref().is_some_and(|ai| ai.enabled) {
             if !s.store.timed_approval(chat_id, pending_msg_id).unwrap_or(false) {
@@ -951,7 +1877,7 @@ pub async fn process_due_clarifications(s: &Arc<AppState>) {
         let origin = Origin::Clarification {
             approved: pending.approved,
         };
-        if let Err((_, err_json)) = Send::proceed(s, chat_id, chat.target.clone(), pending)
+        if let Err((_, err_json)) = Send::proceed(s, chat_id, &chat, pending)
             .and_then(|req| dispatch_locked(Arc::clone(s), chat_id, req, origin, &mut runs))
         {
             tracing::warn!(
@@ -1115,6 +2041,7 @@ fn needs_approval(raw: &str, blocks: &[Value]) -> bool {
                     | "uninstall"
                     | "installation"
                     | "deploy"
+                    | "deployment"
                     | "publish"
                     | "approval"
                     | "approve"
@@ -1209,6 +2136,112 @@ fn install_offer(request: &str, choices: &intent::Choices) -> String {
     format!("\n\n```ace-ui\n{card}\n```")
 }
 
+fn needs_credentials_or_secret(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    [
+        "password",
+        "passphrase",
+        "api key",
+        "api_key",
+        "secret key",
+        "access token",
+        "auth token",
+        "credential",
+        "two-factor",
+        "2fa",
+        "one-time code",
+        "otp",
+        "sign in",
+        "log in",
+        "login required",
+        "authenticate",
+        "ssh key",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn mentions_destructive_action(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if lower.split(|c: char| !c.is_alphanumeric())
+        .any(|word| matches!(word, "delete" | "push" | "commit" | "erase" | "overwrite"))
+    {
+        return true;
+    }
+    [
+        "drop table",
+        "drop database",
+        "rm -rf",
+        "wipe",
+        "format disk",
+        "destructive",
+        "irreversible",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn looks_like_subagent_blocker(raw: &str) -> bool {
+    if asks_for_input(raw) {
+        return true;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.match_indices("blocked:").any(|(pos, _)| {
+        !lower[..pos].ends_with(char::is_alphanumeric)
+    }) {
+        return true;
+    }
+    [
+        "cannot proceed without",
+        "can't proceed without",
+        "need clarification",
+        "needs clarification",
+        "need your input",
+        "waiting for clarification",
+        "permission denied",
+        "approval denied",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn needs_user_response(reply: &str) -> bool {
+    looks_like_subagent_blocker(reply)
+        || (reply.contains('?') && requires_user_escalation("", reply, &[], None))
+}
+
+fn safe_directive(text: &str) -> bool {
+    !text.is_empty()
+        && !text.contains("[[ACE_")
+        && !text.contains("```ace-")
+        && !looks_like_subagent_blocker(text)
+        && !requires_user_escalation("", text, &[], None)
+}
+
+fn requires_user_escalation(
+    request: &str,
+    reply: &str,
+    blocks: &[Value],
+    chat: Option<&Chat>,
+) -> bool {
+    if needs_approval(reply, blocks)
+        || needs_credentials_or_secret(reply)
+        || mentions_destructive_action(reply)
+    {
+        return true;
+    }
+    if blocks.iter().any(|b| b["kind"] == "loop_launch") {
+        return true;
+    }
+    if chat.is_some_and(|c| c.loop_config.is_some()) {
+        return true;
+    }
+    if missing_install_offer(request, reply) {
+        return true;
+    }
+    false
+}
+
 // Sidebar only. A question can need the user even without a recommendation
 // or when Assumed Intent is off. This classification never arms a timer.
 fn asks_for_input(text: &str) -> bool {
@@ -1247,12 +2280,14 @@ fn extract_pending_clarification(
     timeout_minutes: u16,
     now: chrono::DateTime<Utc>,
 ) -> Option<PendingClarification> {
-    if grants_persistent_permission(reply_text) {
+    if grants_persistent_permission(reply_text) || needs_credentials_or_secret(reply_text) {
         return None;
     }
     let proceed_at = now + assumed_intent_duration(timeout_minutes);
     let blocks = extract_ace_ui_blocks(reply_text);
-    if blocks.iter().any(has_invalid_requires_approval) {
+    if blocks.iter().any(has_invalid_requires_approval)
+        || (mentions_destructive_action(reply_text) && !blocks.iter().any(card_requires_approval))
+    {
         return None;
     }
     match blocks.as_slice() {
@@ -1426,33 +2461,29 @@ fn format_loop_prompt_instructions(lc: &ChatLoopConfig) -> String {
     let verify = lc
         .verify_command
         .as_deref()
-        .unwrap_or("(not set yet — recommend one if appropriate)");
+        .unwrap_or("(unset — recommend one if appropriate)");
     let budget = if lc.infinite {
-        "infinite (until circuit breaker or user stops)".to_string()
+        "infinite (until breaker or stop)".to_string()
     } else {
         format!("max {} iterations", lc.max_iterations.unwrap_or(8))
     };
     format!(
-        "\n\n[ACE Context Loop Setup]\n\
-The user selected an autonomous `{method}` loop for this context.\n\
-Current loop settings: methodology=`{method_key}`, verify_command=`{verify}`, budget={budget}, adversarial_review={rev}, isolate_worktree={iso}.\n\
-Before running or editing files:\n\
-1. If any essential detail for the loop is unclear or missing (such as the verification command, acceptance criteria, scope/constraints, or iteration cap), ask concise clarifying questions using a fenced ```ace-ui JSON block:\n\
-```ace-ui\n\
-{{\"kind\":\"clarify\",\"title\":\"Clarify loop setup\",\"subtitle\":\"Quick checks before launching\",\"questions\":[{{\"id\":\"verify_command\",\"label\":\"Verification command\",\"type\":\"choice\",\"options\":[{{\"value\":\"cargo test\",\"label\":\"cargo test\",\"detail\":\"Run test suite\"}}],\"allow_custom\":true}},{{\"id\":\"scope\",\"label\":\"Constraints\",\"type\":\"text\",\"placeholder\":\"Any files to avoid?\"}}],\"submit_label\":\"Answer & Prepare Loop\"}}\n\
-```\n\
-Question types supported: `choice` (single select, optional `allow_custom:true`), `multi` (multi-select), `text`, `toggle`.\n\
-2. Once the goal and setup are clear (immediately if the prompt is already specific, or right after the user answers), emit a ready-to-launch ```ace-ui JSON block so the user can review and click Start Loop:\n\
-```ace-ui\n\
-{{\"kind\":\"loop_launch\",\"title\":\"Ready to start {method} Loop\",\"summary\":\"Short explanation of what the loop will do and verify.\",\"config\":{{\"name\":\"Short loop name\",\"goal\":\"Concrete goal for the loop\",\"methodology\":\"{method_key}\",\"verify_command\":\"<command or null>\",\"infinite\":{inf},\"max_iterations\":{max_i},\"adversarial_review\":{rev},\"isolate_worktree\":{iso}}}}}\n\
-```\n\
-Do not begin long implementation work in this setup turn—let the user answer questions or launch the loop from the card.",
+        "[ACE Context Loop Setup]\n\
+         Autonomous `{method}` loop selected (methodology=`{method_key}`, verify_command=`{verify}`, budget={budget}, iteration_timeout_minutes={timeout}, adversarial_review={rev}, isolate_worktree={iso}).\n\
+         Keep iteration_timeout_minutes unless asked to change it (1–{max_timeout} whole minutes or null for default; independent of inactivity/verify limits). Do not start long implementation work in this setup turn:\n\
+         1. If essential details (verify command, acceptance criteria, scope, cap) are missing, emit a concise ```ace-ui `clarify` card (question types: `choice` with optional `allow_custom:true`, `multi`, `text`, `toggle`).\n\
+         2. Once clear, emit a ready-to-launch card:\n\
+         ```ace-ui\n\
+         {{\"kind\":\"loop_launch\",\"title\":\"Ready to start {method} Loop\",\"summary\":\"What the loop will do and verify.\",\"config\":{{\"name\":\"Short loop name\",\"goal\":\"Concrete goal\",\"methodology\":\"{method_key}\",\"verify_command\":\"<command or null>\",\"infinite\":{inf},\"max_iterations\":{max_i},\"iteration_timeout_minutes\":{timeout},\"adversarial_review\":{rev},\"isolate_worktree\":{iso}}}}}\n\
+         ```",
         method = methodology_label(lc.methodology),
         method_key = serde_json::to_string(&lc.methodology)
             .unwrap_or_else(|_| "\"ralph_perpetual\"".into())
             .trim_matches('"'),
         verify = verify,
         budget = budget,
+        timeout = json!(lc.iteration_timeout_minutes),
+        max_timeout = ace_protocol::MAX_ITERATION_TIMEOUT_MINUTES,
         rev = lc.adversarial_review,
         iso = lc.isolate_worktree,
         inf = lc.infinite,
@@ -1475,6 +2506,9 @@ async fn loop_setting(
 ) -> Result<Json<Chat>, Error> {
     let _guard = s.chat_runs.lock();
     let mut chat = find(&s, id)?;
+    if chat.archived {
+        return Err(bad("Restore this context before changing its settings"));
+    }
     let next = req.config.map(|mut lc| {
         if lc.active_loop_id.is_none() {
             lc.active_loop_id = chat.loop_config.as_ref().and_then(|c| c.active_loop_id);
@@ -1507,9 +2541,38 @@ pub(crate) fn loop_intent(store: &ace_core::store::AceStore, id: Uuid) -> String
         .intent_history(id, None, i64::MAX)
         .map(|turns| intent::patterns(&turns).summary())
         .unwrap_or_default();
+    let hints = hints.trim();
+    if hints.is_empty() {
+        return String::new();
+    }
     format!(
-        "\n\n[ACE Assumed Intent — loop] Use repeated choices from the originating chat to resolve routine details within the current goal. Newer instructions override older choices. Verify progress and continue independent work if blocked. Respect denials. Never infer permission or expand scope.\n{hints}"
+        "\n\n[ACE Assumed Intent — loop] Use these repeated originating-chat choices for routine details (newer overrides older; verify progress and continue independent work if blocked; respect denials; never infer permission or expand scope):\n{hints}"
     )
+}
+
+fn context_loop_config(
+    lc: &ChatLoopConfig,
+    name: String,
+    goal: String,
+    workspace_path: String,
+    target: ChatTarget,
+) -> PerpetualLoopConfig {
+    PerpetualLoopConfig {
+        name,
+        goal,
+        workspace_path,
+        target,
+        methodology: lc.methodology,
+        verify_command: lc.verify_command.clone(),
+        infinite: lc.infinite,
+        max_iterations: lc.max_iterations,
+        iteration_timeout_minutes: lc.iteration_timeout_minutes,
+        breaker_threshold: lc.breaker_threshold,
+        context_hygiene_pct: 68,
+        adversarial_review: lc.adversarial_review,
+        cooldown_secs: lc.cooldown_secs,
+        isolate_worktree: lc.isolate_worktree,
+    }
 }
 
 fn start_context_loop(
@@ -1533,6 +2596,9 @@ async fn start_chat_loop(
 ) -> Result<Json<Value>, Error> {
     let _guard = s.chat_runs.lock();
     let mut chat = find(&s, id)?;
+    if chat.archived {
+        return Err(bad("Restore this context before starting a loop"));
+    }
     check_workspace(&s, &chat, req.workspace_id)?;
     if req.target.as_ref().is_some_and(|t| t != &chat.target) {
         return Err(bad(
@@ -1567,6 +2633,7 @@ async fn start_chat_loop(
             verify_command: None,
             infinite: false,
             max_iterations: Some(8),
+            iteration_timeout_minutes: None,
             breaker_threshold: 3,
             cooldown_secs: 3,
             adversarial_review: true,
@@ -1594,21 +2661,7 @@ async fn start_chat_loop(
             format!("{label}: {short}")
         });
 
-    let cfg = PerpetualLoopConfig {
-        name,
-        goal,
-        workspace_path: workspace,
-        target: chat.target.clone(),
-        methodology: lc.methodology,
-        verify_command: lc.verify_command.clone(),
-        infinite: lc.infinite,
-        max_iterations: lc.max_iterations,
-        breaker_threshold: lc.breaker_threshold,
-        context_hygiene_pct: 68,
-        adversarial_review: lc.adversarial_review,
-        cooldown_secs: lc.cooldown_secs,
-        isolate_worktree: lc.isolate_worktree,
-    };
+    let cfg = context_loop_config(&lc, name, goal, workspace, chat.target.clone());
     let lp = start_context_loop(&s, id, cfg)?;
     lc.active_loop_id = Some(lp.id);
     s.store.set_chat_loop(id, Some(&lc)).map_err(internal)?;
@@ -1648,6 +2701,22 @@ async fn wait_for_request(s: &AppState, chat: Uuid, request: Uuid) {
     }
 }
 
+async fn context_tasks(
+    State(s): App,
+    Path(id): Path<Uuid>,
+    Query(page): Query<Page>,
+) -> Result<Json<Value>, Error> {
+    find(&s, id)?;
+    const LIMIT: usize = 40;
+    let tasks = s.store.context_tasks(id, page.before, page.task_id, LIMIT + 1).map_err(internal)?;
+    let next = (tasks.len() > LIMIT).then(|| tasks[LIMIT - 1].id);
+    let items: Vec<_> = tasks.into_iter().enumerate()
+        .filter(|(i, t)| *i < LIMIT || t.status == ReplyStatus::Running || t.needs_input)
+        .map(|(_, t)| t)
+        .collect();
+    Ok(Json(json!({ "items": items, "before": next })))
+}
+
 async fn history(
     State(s): App,
     Path(id): Path<Uuid>,
@@ -1670,7 +2739,7 @@ async fn history(
     }
     let mut messages = s
         .store
-        .message_page(id, page.before, page.request_id)
+        .filtered_messages_window(id, page.before, page.after, page.request_id, page.task_id)
         .map_err(internal)?;
     let runs = s.chat_runs.lock();
     for msg in &mut messages {
@@ -1679,6 +2748,11 @@ async fn history(
             && run.message == msg.id
         {
             msg.activity = run.activity;
+            if let Some((reply, status)) = run.adjustment
+                && reply == msg.id
+            {
+                msg.adjustment = Some(status);
+            }
         }
     }
     drop(runs);
@@ -1693,10 +2767,10 @@ async fn send(
     Ok(Json(result))
 }
 
-enum Origin {
+enum Origin<'a> {
     User,
     Clarification { approved: bool },
-    Schedule(Uuid),
+    Schedule(&'a ace_core::store::Schedule),
 }
 
 #[cfg(test)]
@@ -1708,7 +2782,7 @@ fn dispatch_locked(
     s: Arc<AppState>,
     id: Uuid,
     req: Send,
-    origin: Origin,
+    origin: Origin<'_>,
     runs: &mut Workers,
 ) -> Result<Value, Error> {
     let user_send = matches!(origin, Origin::User);
@@ -1737,10 +2811,12 @@ fn dispatch_locked(
             .store
             .message_page(id, None, Some(request_id))
             .map_err(internal)?;
+        let mut seen = std::collections::HashSet::new();
         let tasks: Vec<_> = passes
             .iter()
             .filter(|m| m.role == "assistant")
             .filter_map(|m| m.task_id)
+            .filter(|task| seen.insert(*task))
             .collect();
         match tasks.as_slice() {
             [] => {}
@@ -1749,8 +2825,11 @@ fn dispatch_locked(
         }
         return Ok(result);
     }
-    let launcher = installed(&s, &target)?;
+    let orch_launcher = installed(&s, &target)?;
     let c = find(&s, id)?;
+    if c.archived {
+        return Err(bad("Restore this context before sending messages"));
+    }
     check_workspace(&s, &c, workspace_id)?;
     let approved = matches!(origin, Origin::Clarification { approved: true });
     let clarification = matches!(origin, Origin::Clarification { .. });
@@ -1794,6 +2873,7 @@ fn dispatch_locked(
     let active = runs
         .iter()
         .filter(|((chat, _), run)| *chat == id && run.cancel.is_some());
+    let explicit_task = task_id.is_some();
     let (task_id, new_task) = if user_send && task_id.is_none() && !new_task && answer_to.is_none()
     {
         let candidates = active.clone().filter_map(|((_, key), run)| match key {
@@ -1817,6 +2897,20 @@ fn dispatch_locked(
         (task_id, new_task)
     };
     let running = task_id.and_then(|task| runs.get(&(id, RunId::Task(task))));
+    // Only the scheduler may override a chat's agent. Explicit adjustments
+    // stay with that running worker and its original permission settings.
+    let scheduled_agent = match origin {
+        Origin::Schedule(job) => job.run_target.as_ref(),
+        _ => None,
+    };
+    let subagent_target = scheduled_agent
+        .or_else(|| {
+            running
+                .filter(|r| explicit_task && r.pinned_agent() && r.orchestrator_target == target)
+                .map(|r| &r.target)
+        })
+        .unwrap_or_else(|| c.effective_subagent_target())
+        .clone();
     if let Some(message) = replace_message_id
         && running.is_none_or(|r| r.message != message)
     {
@@ -1826,13 +2920,13 @@ fn dispatch_locked(
         ));
     }
     if let Some(run) = running {
-        if !user_send || run.cancel.is_none() || run.updates.is_closed() {
+        if !user_send || run.cancel.is_none() || (run.updates.is_closed() && !run.consulting) {
             return Err(err(
                 StatusCode::CONFLICT,
                 "This task is changing. Try again in a moment.",
             ));
         }
-        if run.target != target {
+        if run.target != subagent_target {
             return Err((
                 StatusCode::CONFLICT,
                 Json(json!({
@@ -1851,7 +2945,7 @@ fn dispatch_locked(
                 "Combined changes exceed 64 KiB. Shorten this message or try again in a moment.",
             ));
         }
-        if !cli::supports_steering(&target) && replace_message_id.is_none() {
+        if !cli::supports_steering(&subagent_target) && replace_message_id.is_none() {
             return Err((
                 StatusCode::CONFLICT,
                 Json(json!({
@@ -1878,6 +2972,7 @@ fn dispatch_locked(
         ));
     }
     // A specifically addressed adjustment must not cancel a sibling's question.
+    let main_reply = user_send && !new_task && task_id.is_none() && answer_to.is_none();
     let mut answers_input = (user_send || clarification) && !new_task;
     let mut answer_to = answer_to;
     if let Some(pending) = &c.pending_clarification
@@ -1894,26 +2989,35 @@ fn dispatch_locked(
             .map_err(internal)?;
         // When this countdown is at least as recent as any open needs_input prompt,
         // clear only this timed message's marker and leave older unrelated prompts open.
-        // If a newer needs_input exists, keep answer_to as None so free-text clears it.
-        if answer_to.is_some()
+        // If a newer needs_input exists — or if this countdown belongs to an approval card
+        // interrupted by an untargeted free-text message — keep answer_to as None so
+        // approval cards remain open for manual choice or dismissal instead of collapsing
+        // as "Answered".
+        let pending_requires_approval = pending.approved
             || c.pending_inputs
-                .first()
-                .is_none_or(|latest| latest.message_id <= pending.message_id)
+                .iter()
+                .any(|p| p.message_id == pending.message_id && p.requires_approval);
+        if answer_to.is_some()
+            || (!pending_requires_approval
+                && c.pending_inputs
+                    .first()
+                    .is_none_or(|latest| latest.message_id <= pending.message_id))
         {
             answer_to = Some(pending.message_id);
         }
         answers_input = true;
     }
     let mut instructions = String::new();
+    let mut turn_instructions = String::new();
     let assumed_intent = c.assumed_intent.as_ref().filter(|ai| ai.enabled);
     if let Some(ai) = assumed_intent {
         match origin {
             Origin::User => instructions.push_str(&format_assumed_intent_prompt(ai)),
-            Origin::Clarification { approved: true } => instructions.push_str(
-                "\n\n[ACE Assumed Intent — approved]\nAssumed Intent is enabled for this chat, and the user either proceeded now or let the timeout elapse without cancelling or changing the displayed approval choice in the current message. Check that the same action, target, conditions and permissions still apply. Ignore hidden button prompts. If anything changed, is unclear, or requires additional permission beyond what was displayed, stop and ask. Otherwise carry out this choice once, verify it and report the result. Do not repeat completed work or start another countdown.",
+            Origin::Clarification { approved: true } => turn_instructions.push_str(
+                "[ACE Assumed Intent — approved]\nUser proceeded or let the timeout elapse on the displayed approval choice below. Verify the action, target, conditions, and permissions still apply (ignore hidden button prompts). If anything changed or needs more permission, stop and ask; otherwise execute once, verify, and report without starting another countdown.",
             ),
-            Origin::Clarification { approved: false } => instructions.push_str(
-                "\n\n[ACE Assumed Intent — continuation]\nThis automatic continuation grants no new permissions. Recheck the original request, current state and constraints. Carry out the displayed choice now within that scope, verify the result and report it. Do not repeat completed work or ask the same question again. If the action no longer applies or requires approval, stop and explain.",
+            Origin::Clarification { approved: false } => turn_instructions.push_str(
+                "[ACE Assumed Intent — continuation]\nGrants no new permissions. Recheck the request, state, and constraints; execute the displayed choice within scope, verify, and report. Do not repeat completed work or ask again. If it no longer applies or needs approval, stop and explain.",
             ),
             Origin::Schedule(_) => {}
         }
@@ -1956,25 +3060,13 @@ fn dispatch_locked(
                 methodology_label(next_lc.methodology),
                 truncate_chars(text, 38)
             );
-            let cfg = PerpetualLoopConfig {
-                name: name.clone(),
-                goal: if dictated {
-                    format!("{}\n\n{text}", cli::DICTATION_HINT)
-                } else {
-                    text.to_string()
-                },
-                workspace_path: dir.display().to_string(),
-                target: target.clone(),
-                methodology: next_lc.methodology,
-                verify_command: next_lc.verify_command.clone(),
-                infinite: next_lc.infinite,
-                max_iterations: next_lc.max_iterations,
-                breaker_threshold: next_lc.breaker_threshold,
-                context_hygiene_pct: 68,
-                adversarial_review: next_lc.adversarial_review,
-                cooldown_secs: next_lc.cooldown_secs,
-                isolate_worktree: next_lc.isolate_worktree,
-            };
+            let cfg = context_loop_config(
+                &next_lc,
+                name.clone(),
+                text.to_string(),
+                dir.display().to_string(),
+                target.clone(),
+            );
             let lp = match start_context_loop(&s, id, cfg) {
                 Ok(lp) => lp,
                 Err(e) => {
@@ -2000,6 +3092,7 @@ fn dispatch_locked(
                     "verify_command": next_lc.verify_command,
                     "infinite": next_lc.infinite,
                     "max_iterations": next_lc.max_iterations,
+                    "iteration_timeout_minutes": next_lc.iteration_timeout_minutes,
                     "adversarial_review": next_lc.adversarial_review,
                     "isolate_worktree": next_lc.isolate_worktree,
                     "cooldown_secs": next_lc.cooldown_secs,
@@ -2021,9 +3114,12 @@ fn dispatch_locked(
             let _ = s.events.send(ServerEvent::ChatFinished {
                 chat_id: id,
                 message_id: reply,
+                task_id: None,
                 status: ReplyStatus::Completed,
                 is_check: false,
                 turn_done: true,
+                needs_input: false,
+                requires_approval: false,
                 title,
                 summary: Some(format!(
                     "Started {} loop.",
@@ -2036,6 +3132,9 @@ fn dispatch_locked(
             return Ok(json!({"message_id": reply, "loop_id": lp.id}));
         }
         if lc.clarify_before_run {
+            if !instructions.is_empty() {
+                instructions.push_str("\n\n");
+            }
             instructions.push_str(&format_loop_prompt_instructions(lc));
         }
     }
@@ -2051,9 +3150,23 @@ fn dispatch_locked(
         && !runs.keys().any(|(chat, _)| *chat == id)
         && routing::single_workflow(text);
     let existing_task = task_id;
-    let delegate =
-        new_task || fast_task || target.options.swarm || (c.loop_config.is_some() && !approved);
+    let delegate = new_task
+        || fast_task
+        || scheduled_agent.unwrap_or(&target).options.swarm
+        || (c.loop_config.is_some() && !approved);
     let task_id = task_id.or_else(|| delegate.then(Uuid::new_v4));
+    // A heartbeat runs in the main thread. It can use a different agent for
+    // this turn without changing the parent target guarded by save_turn.
+    let (run_target, run_launcher) = if task_id.is_some() || scheduled_agent.is_some() {
+        let l = if subagent_target == target {
+            orch_launcher.clone()
+        } else {
+            installed(&s, &subagent_target)?
+        };
+        (subagent_target.clone(), l)
+    } else {
+        (target.clone(), orch_launcher.clone())
+    };
     let reply = s
         .store
         .save_turn(
@@ -2068,35 +3181,53 @@ fn dispatch_locked(
                 dictated,
                 answers_input,
                 answer_to,
+                worker_target: (run_target != target).then(|| run_target.clone()),
             },
         )
         .map_err(internal)?;
+    if main_reply && assumed_intent.is_some() {
+        cancel_future_countdowns(runs, id);
+    }
     let task = Task {
         request_id,
         routes: if user_send && task_id.is_none() && answer_to.is_none() {
-            routing::options(runs, id, &target, text)
+            routing::options(runs, id, &subagent_target, text)
         } else {
-            routing::Options::default()
+            routing::Options {
+                worker_target: Some(subagent_target),
+                ..Default::default()
+            }
         },
         id: task_id,
         reply,
         history_before: reply,
-        target,
-        launcher,
+        target: run_target,
+        launcher: run_launcher,
+        orchestrator_target: target,
+        orchestrator_launcher: orch_launcher,
         text: text.into(),
         dictated,
         instructions,
+        turn_instructions,
+        parallel_context: String::new(),
         assume_intent: user_send && assumed_intent.is_some(),
         adjustment: adjusts.is_some(),
     };
     if let Some(run) = runs.get_mut(&(id, RunId::for_reply(task_id, reply))) {
-        run.adjust(task);
+        if let Some(tid) = task_id {
+            s.subagent_approvals
+                .cancel_for_task(id, tid, "Task was adjusted by the user.");
+        }
+        run.adjust(task, false);
     } else {
-        let schedule_id = match origin {
-            Origin::Schedule(id) => Some(id),
+        let schedule = match origin {
+            Origin::Schedule(job) => Some(ScheduledRun {
+                id: job.id,
+                pinned_agent: job.run_target.is_some(),
+            }),
             _ => None,
         };
-        start_task(&s, id, dir, task, runs, schedule_id);
+        start_task(&s, id, dir, task, runs, schedule, false);
     }
     if let Ok(chat) = find(&s, id) {
         announce(&s, &chat)
@@ -2115,21 +3246,52 @@ fn start_task(
     dir: PathBuf,
     task: Task,
     runs: &mut Workers,
-    schedule_id: Option<Uuid>,
+    schedule: Option<ScheduledRun>,
+    countdown_cancelled: bool,
 ) {
     let (tx, rx) = oneshot::channel();
     let (updates, input) = mpsc::channel(1);
+    let (stop_signal, _) = watch::channel(false);
+    let (idle_paused, _) = watch::channel(false);
+    let key = (id, RunId::for_reply(task.id, task.reply));
+    // A replacement is a fresh process. Preserve the original objective and
+    // report the restart without implying the old process accepted the change.
+    let previous = runs.get(&key).filter(|_| task.adjustment);
+    let subject = previous
+        .map(|run| run.subject.clone())
+        .unwrap_or_else(|| task_subject(&task.text, 1024));
+    let adjustment = task.adjustment.then(|| {
+        let adjustment = AdjustmentStatus::Restarting;
+        let _ = s.events.send(ServerEvent::ChatAdjustment {
+            chat_id: id,
+            message_id: task.reply,
+            adjustment,
+        });
+        (task.reply, adjustment)
+    });
     runs.insert(
-        (id, RunId::for_reply(task.id, task.reply)),
+        key,
         Run {
             request: watch::channel(task.request_id).0,
             message: task.reply,
-            schedule_id,
+            schedule,
+            countdown_cancelled,
             activity: None,
             checking: false,
+            consulting: false,
+            waiting_approval: None,
+            #[cfg(unix)]
+            browser: None,
             target: task.target.clone(),
-            subject: truncate_chars(&task.text, 1024),
+            orchestrator_target: task.orchestrator_target.clone(),
+            orchestrator_launcher: task.orchestrator_launcher.clone(),
+            dir: dir.clone(),
+            orchestrator_queries: 0,
+            subject,
+            adjustment,
             cancel: Some(tx),
+            stop_signal,
+            idle_paused,
             updates,
             pending: None,
             in_flight: None,
@@ -2149,6 +3311,37 @@ fn route_reply(
     runs: &mut Workers,
 ) -> anyhow::Result<()> {
     let main = (id, RunId::Main(task.reply));
+    let main_run = runs
+        .get(&main)
+        .ok_or_else(|| anyhow::anyhow!("Task stopped"))?;
+    let (schedule, countdown_cancelled) = (main_run.schedule, main_run.countdown_cancelled);
+    let chat = find(s, id).map_err(|(_, err)| {
+        anyhow::anyhow!("{}", err.0["error"].as_str().unwrap_or("Chat not found"))
+    })?;
+    let worker_target = task.routes.worker_target.take()
+        .ok_or_else(|| anyhow::anyhow!("Missing subagent settings."))?;
+    // A pinned heartbeat must delegate to the same reviewed agent.
+    let valid_worker = if main_run.pinned_agent() {
+        chat.target == task.orchestrator_target && main_run.target == worker_target
+    } else {
+        chat.effective_subagent_target() == &worker_target
+    };
+    anyhow::ensure!(
+        valid_worker,
+        "Subagent settings changed during routing. Review the destination before resending."
+    );
+    let worker_launcher = if worker_target == task.orchestrator_target {
+        task.orchestrator_launcher.clone()
+    } else {
+        installed(s, &worker_target).map_err(|(_, err)| {
+            anyhow::anyhow!(
+                "{}",
+                err.0["error"]
+                    .as_str()
+                    .unwrap_or("Subagent provider unavailable")
+            )
+        })?
+    };
     let mut scopes = match task.routes.resolve(plan, &task.text)? {
         routing::Destination::Adjust(worker, expected) => {
             let run = runs
@@ -2156,19 +3349,28 @@ fn route_reply(
                 .filter(|r| {
                     r.message == expected
                         && r.cancel.is_some()
-                        && !r.updates.is_closed()
-                        && r.target == task.target
+                        && (!r.updates.is_closed() || r.consulting)
+                        && r.target == worker_target
                         && r.pending.is_none()
                         && r.in_flight.is_none()
                 })
                 .ok_or_else(|| {
                     anyhow::anyhow!("The task changed during routing. Review it before resending.")
                 })?;
-            s.store
-                .delegate_turn(id, task.reply, &[(worker, &task.text)], Some(expected))?;
+            s.store.delegate_turn(
+                id,
+                task.reply,
+                &[(worker, &task.text)],
+                Some(expected),
+                Some(&worker_target),
+            )?;
             task.id = Some(worker);
+            task.target = worker_target;
+            task.launcher = worker_launcher;
             task.adjustment = true;
-            run.adjust(task);
+            s.subagent_approvals
+                .cancel_for_task(id, worker, "Task was adjusted by the user.");
+            run.adjust(task, countdown_cancelled);
             runs.remove(&main);
             return Ok(());
         }
@@ -2181,38 +3383,64 @@ fn route_reply(
         .iter()
         .map(|&part| (Uuid::new_v4(), part))
         .collect::<Vec<_>>();
-    let replies = s.store.delegate_turn(id, task.reply, &parts, None)?;
-    let schedule_id = runs.remove(&main).and_then(|run| run.schedule_id);
+    let replies = s
+        .store
+        .delegate_turn(id, task.reply, &parts, None, Some(&worker_target))?;
+    runs.remove(&main);
     for (i, ((worker, scope), reply)) in parts.into_iter().zip(replies).enumerate() {
-        let mut instructions = task.instructions.clone();
-        if scopes.len() > 1 {
+        let parallel_context = if scopes.len() > 1 {
             let siblings = scopes
                 .iter()
                 .enumerate()
                 .filter_map(|(j, s)| (i != j).then_some(*s))
                 .collect::<Vec<_>>();
-            instructions.push_str(&format!(
-                "\n\n[ACE parallel work] Only handle the current part above. Other subagents own these parts of the same request (context only): {}. Respect shared constraints. Do not repeat their work or change their files.",
+            format!(
+                "[ACE parallel work] Only handle the current user message below. Other subagents own these parts of the same request (context only): {}. Respect shared constraints; do not repeat their work or change their files.",
                 json!(siblings)
-            ));
-        }
+            )
+        } else {
+            String::new()
+        };
         let delegated = Task {
             request_id: task.request_id,
             routes: Default::default(),
             id: Some(worker),
             reply,
             history_before: task.history_before,
-            target: task.target.clone(),
-            launcher: task.launcher.clone(),
+            target: worker_target.clone(),
+            launcher: worker_launcher.clone(),
+            orchestrator_target: task.orchestrator_target.clone(),
+            orchestrator_launcher: task.orchestrator_launcher.clone(),
             text: scope.into(),
             dictated: task.dictated,
-            instructions,
+            instructions: task.instructions.clone(),
+            turn_instructions: task.turn_instructions.clone(),
+            parallel_context,
             assume_intent: task.assume_intent,
             adjustment: false,
         };
-        start_task(s, id, dir.to_path_buf(), delegated, runs, schedule_id);
+        start_task(
+            s,
+            id,
+            dir.to_path_buf(),
+            delegated,
+            runs,
+            schedule,
+            countdown_cancelled,
+        );
     }
     Ok(())
+}
+
+enum PassKind {
+    Initial,
+    Continuation {
+        prompt: String,
+    },
+    Check {
+        prompt: String,
+        send_back_marker: Option<String>,
+    },
 }
 
 fn spawn_task(
@@ -2232,15 +3460,19 @@ fn spawn_task(
             history_before,
             target,
             launcher,
+            orchestrator_target,
+            orchestrator_launcher,
             text,
             dictated,
             instructions,
+            turn_instructions,
+            parallel_context,
             assume_intent,
             adjustment,
         } = task;
         let key = (id, RunId::for_reply(task_id, reply));
-        let preferences = if assume_intent {
-            match s.store.intent_history(id, task_id, history_before) {
+        let preferences_for = |enabled, before| if enabled {
+            match s.store.intent_history(id, task_id, before) {
                 Ok(turns) => intent::patterns(&turns),
                 Err(e) => {
                     tracing::warn!("Could not load Assumed Intent choices: {e}");
@@ -2250,14 +3482,49 @@ fn spawn_task(
         } else {
             intent::Choices::default()
         };
-        let mut next = Some((reply, None, rx, input));
-        while let Some((mut message, check_prompt, rx, updates)) = next.take() {
-            let mut is_check = check_prompt.is_some();
+        let mut preferences = preferences_for(assume_intent, history_before);
+        let mut latest_request_text = text.clone();
+        let mut latest_history_before = history_before;
+        let mut latest_dictated = dictated;
+        let mut latest_instructions = instructions.clone();
+        let mut latest_turn_instructions = turn_instructions.clone();
+        let mut latest_parallel_context = parallel_context.clone();
+        let mut latest_assume_intent = assume_intent;
+        // Different profiles can have different privileges. A separate
+        // reviewer should send remaining work back to the original worker.
+        let separate_reviewer = orchestrator_target != target;
+        let review_target = if separate_reviewer {
+            cli::read_only_target(&orchestrator_target, orchestrator_launcher.as_ref())
+        } else {
+            orchestrator_target.clone()
+        };
+        let mut orchestrator_hops: u8 = 0;
+        let mut next = Some((reply, PassKind::Initial, rx, input));
+        while let Some((mut message, kind, rx, updates)) = next.take() {
+            let mut is_check = matches!(kind, PassKind::Check { .. });
+            let send_back_marker = match &kind {
+                PassKind::Check {
+                    send_back_marker, ..
+                } => send_back_marker.clone(),
+                _ => None,
+            };
+            let pass_target = if is_check {
+                &review_target
+            } else {
+                &target
+            };
+            let pass_launcher = if is_check {
+                orchestrator_launcher.as_ref()
+            } else {
+                launcher.as_ref()
+            };
             let mut offset = 0;
             let mut preview_buf = String::new();
             let mut summary = String::new();
             let mut activity_history = cli::ActivityHistory::default();
             let mut reply_buf = String::new();
+            let mut reply_truncated = false;
+            let mut has_content = false;
             let mut has_ace_ui = false;
             let mut ui_tail = String::new();
             let mut prompt = String::new();
@@ -2266,34 +3533,71 @@ fn spawn_task(
                 .is_none()
                 .then(|| format!("[[ACE_DELEGATE_{}]]", Uuid::new_v4().simple()));
             let mut prefix = String::new();
+            let mut check_prefix = String::new();
             let result = async {
                 anyhow::ensure!(
-                    installed(&s, &target).is_ok_and(|now| now == launcher),
+                    installed(&s, pass_target).is_ok_and(|now| now.as_ref() == pass_launcher),
                     "Agent changed or became unavailable. Check the selection and retry."
                 );
-                prompt = if let Some(check) = check_prompt {
-                    check
-                } else {
-                    let history = s.store.context_before(id,task_id,history_before)? + &preferences.summary();
-                    let message = if adjustment {
-                        format!("This adjusts your interrupted task. Continue its original goal with the change below. Check the current state first and avoid repeating completed actions.\n\n{text}")
-                    } else {
-                        text.clone()
-                    };
-                    let base = match &handoff {
-                        Some(marker) => {
-                            let subjects = routes.active.iter().map(|r| r.2.as_str()).collect::<Vec<_>>();
-                            cli::main_prompt(&history, &message, dictated, marker, &subjects, routes.capacity)
-                        },
-                        None => cli::task_prompt(&history, &message, dictated),
-                    };
-                    base + &instructions
+                prompt = match kind {
+                    PassKind::Check { prompt: p, .. } | PassKind::Continuation { prompt: p } => p,
+                    PassKind::Initial => {
+                        let history = s.store.context_before(id, task_id, latest_history_before)?;
+                        let pref_summary = preferences.summary();
+                        let msg = if adjustment {
+                            format!("This adjusts your interrupted task. Continue its original goal with the change below. Check the current state first and avoid repeating completed actions.\n\n{latest_request_text}")
+                        } else {
+                            latest_request_text.clone()
+                        };
+                        match &handoff {
+                            Some(marker) => {
+                                let subjects = routes.active.iter().map(|r| r.2.as_str()).collect::<Vec<_>>();
+                                let notes = [
+                                    pref_summary.as_str(),
+                                    routes.context.as_str(),
+                                    latest_turn_instructions.as_str(),
+                                ];
+                                let ctx = cli::PromptContext {
+                                    history: &history,
+                                    chat_instructions: &latest_instructions,
+                                    turn_notes: &notes,
+                                    text: &msg,
+                                    dictated: latest_dictated,
+                                };
+                                cli::main_prompt(&ctx, marker, &subjects, routes.capacity)
+                            }
+                            None => {
+                                let notes = [
+                                    pref_summary.as_str(),
+                                    latest_turn_instructions.as_str(),
+                                    latest_parallel_context.as_str(),
+                                ];
+                                let ctx = cli::PromptContext {
+                                    history: &history,
+                                    chat_instructions: &latest_instructions,
+                                    turn_notes: &notes,
+                                    text: &msg,
+                                    dictated: latest_dictated,
+                                };
+                                cli::task_prompt(&ctx)
+                            }
+                        }
+                    }
                 };
                 let state = s.clone();
+                let idle_paused = s
+                    .chat_runs
+                    .lock()
+                    .get(&key)
+                    .map(|run| run.idle_paused.subscribe());
                 cli::run(
                     cli::Session {
                         port: s.port,
-                        permissions: s.permissions.clone(),
+                        permissions: if is_check && separate_reviewer {
+                            cli::permissions::Permissions::deny_all()
+                        } else {
+                            s.permissions.clone()
+                        },
                         source: cli::permissions::Source::Chat {
                             chat_id: id, task_id, message_id: message,
                             title: find(&s, id).map(|c| c.title).unwrap_or_default(),
@@ -2301,14 +3605,15 @@ fn spawn_task(
                         context: id,
                         task: task_id,
                         updates,
+                        idle_paused,
                         take_update: Box::new(move || {
                             state.chat_runs.lock().get_mut(&key)
                                 .ok_or_else(|| anyhow::anyhow!("Task stopped"))?
                                 .take_update()
                         }),
                     },
-                    &target,
-                    launcher.as_ref(),
+                    pass_target,
+                    pass_launcher,
                     &dir,
                     &prompt,
                     rx,
@@ -2371,6 +3676,16 @@ fn spawn_task(
                                     .take()
                                     .ok_or_else(|| anyhow::anyhow!("Missing adjustment"))?;
                                 message = adjusted.reply;
+                                // A newer change may already be queued for this task.
+                                if run.message == message {
+                                    let adjustment = AdjustmentStatus::Accepted;
+                                    run.adjustment = Some((message, adjustment));
+                                    let _ = s.events.send(ServerEvent::ChatAdjustment {
+                                        chat_id: id,
+                                        message_id: message,
+                                        adjustment,
+                                    });
+                                }
                                 latest_adjustment = Some(adjusted);
                                 is_check = false;
                                 offset = 0;
@@ -2378,8 +3693,11 @@ fn spawn_task(
                                 summary.clear();
                                 activity_history = cli::ActivityHistory::default();
                                 reply_buf.clear();
+                                reply_truncated = false;
+                                has_content = false;
                                 has_ace_ui = false;
                                 ui_tail.clear();
+                                check_prefix.clear();
                                 return Ok(());
                             }
                             cli::Output::Text(text) => text,
@@ -2389,8 +3707,8 @@ fn spawn_task(
                         if run.message != message {
                             return Ok(());
                         }
-                        // Providers can stream the routing signal in several chunks. Hold only
-                        // a possible first token and stream normal replies immediately.
+                        // Providers can stream routing or orchestrator directives in chunks.
+                        // Hold only a matching first token and stream normal replies immediately.
                         let text = if let Some(marker) = &handoff && offset == 0 {
                             prefix.push_str(text);
                             let candidate = prefix.trim_start();
@@ -2399,6 +3717,17 @@ fn spawn_task(
                                 return Ok(());
                             }
                             prefix.as_str()
+                        } else if let Some(marker) = &send_back_marker && is_check && offset == 0 {
+                            check_prefix.push_str(text);
+                            let candidate = check_prefix.trim_start();
+                            if candidate.starts_with(marker) || marker.starts_with(candidate) {
+                                anyhow::ensure!(
+                                    check_prefix.len() <= 32_768,
+                                    "Orchestrator review instructions too long"
+                                );
+                                return Ok(());
+                            }
+                            check_prefix.as_str()
                         } else {
                             text
                         };
@@ -2419,10 +3748,11 @@ fn spawn_task(
                                 text.floor_char_boundary(text.len().min(1024 - preview_buf.len()));
                             preview_buf.push_str(&text[..take]);
                         }
-                        if reply_buf.len() < 32_768 {
-                            let take =
-                                text.floor_char_boundary(text.len().min(32_768 - reply_buf.len()));
+                        has_content |= !text.trim().is_empty();
+                        if !reply_truncated {
+                            let take = text.floor_char_boundary(text.len().min(32_768 - reply_buf.len()));
                             reply_buf.push_str(&text[..take]);
+                            reply_truncated = take < text.len();
                         }
                         // Bound the broadcast ring even for a single large CLI response.
                         // Offsets count UTF-16 units so a browser can skip duplicate chunks.
@@ -2450,100 +3780,408 @@ fn spawn_task(
                 Ok(status) => (status, None),
                 Err(e) => (ReplyStatus::Failed, Some(e.to_string())),
             };
-            let mut runs = s.chat_runs.lock();
-            let Some(run) = runs.get_mut(&key) else {
-                return;
-            };
-            if let Some(marker) = handoff
-                && offset == 0
-                && !prefix.is_empty()
-                && status == ReplyStatus::Completed
-                && run.cancel.is_some()
-            {
-                if let Some(plan) = prefix.trim().strip_prefix(&marker) {
-                    let task = Task {
-                        request_id,
-                        routes: std::mem::take(&mut routes),
-                        id: None,
-                        reply: message,
-                        history_before,
-                        target: target.clone(),
-                        launcher: launcher.clone(),
-                        text: text.clone(),
-                        dictated,
-                        instructions: instructions.clone(),
-                        assume_intent,
-                        adjustment: false,
-                    };
-                    match route_reply(&s, id, &dir, task, plan.trim(), &mut runs) {
-                        Ok(()) => {
-                            if let Ok(chat) = find(&s, id) {
-                                announce(&s, &chat);
+            let consult_plan = {
+                let mut runs = s.chat_runs.lock();
+                let Some(run) = runs.get_mut(&key) else {
+                    return;
+                };
+                if let Some(marker) = handoff
+                    && offset == 0
+                    && !prefix.is_empty()
+                    && status == ReplyStatus::Completed
+                    && run.cancel.is_some()
+                {
+                    if let Some(plan) = prefix.trim().strip_prefix(&marker) {
+                        let task = Task {
+                            request_id,
+                            routes: std::mem::take(&mut routes),
+                            id: None,
+                            reply: message,
+                            history_before: latest_history_before,
+                            target: target.clone(),
+                            launcher: launcher.clone(),
+                            orchestrator_target: orchestrator_target.clone(),
+                            orchestrator_launcher: orchestrator_launcher.clone(),
+                            text: latest_request_text.clone(),
+                            dictated: latest_dictated,
+                            instructions: latest_instructions.clone(),
+                            turn_instructions: latest_turn_instructions.clone(),
+                            parallel_context: latest_parallel_context.clone(),
+                            assume_intent: latest_assume_intent,
+                            adjustment: false,
+                        };
+                        match route_reply(&s, id, &dir, task, plan.trim(), &mut runs) {
+                            Ok(()) => {
+                                if let Ok(chat) = find(&s, id) {
+                                    announce(&s, &chat);
+                                }
+                                return;
                             }
-                            return;
+                            Err(e) => {
+                                status = ReplyStatus::Failed;
+                                error = Some(e.to_string());
+                            }
+                        }
+                    } else if !prefix.trim().is_empty()
+                        && s.store.append_reply(message, &prefix).is_ok()
+                    {
+                        offset = prefix.encode_utf16().count();
+                        has_content = true;
+                        preview_buf = prefix;
+                    }
+                }
+                let Some(run) = runs.get_mut(&key) else {
+                    return;
+                };
+                if let Some(replacement) = run.unacknowledged() {
+                    // A one-shot CLI has been cancelled and reaped, or a native
+                    // turn ended before it could acknowledge the new input.
+                    if run.cancel.is_some()
+                        && (!cli::supports_steering(pass_target) || status == ReplyStatus::Completed)
+                    {
+                        let (schedule, cancelled) = (run.schedule, run.countdown_cancelled);
+                        start_task(&s, id, dir, replacement, &mut runs, schedule, cancelled);
+                        return;
+                    }
+                    message = replacement.reply;
+                    is_check = false;
+                    status = ReplyStatus::Failed;
+                    error = Some(error.unwrap_or_else(|| {
+                        "The agent stopped before accepting this adjustment.".into()
+                    }));
+                }
+                if run.cancel.is_none() {
+                    status = ReplyStatus::Stopped;
+                    error = None;
+                }
+                if let Some(tid) = task_id {
+                    s.subagent_approvals
+                        .cancel_for_task(id, tid, "Subagent pass ended.");
+                }
+                run.invalidate_consultations();
+                if let Some(latest) = latest_adjustment.take() {
+                    latest_request_text = latest.text;
+                    latest_history_before = latest.history_before;
+                    latest_dictated = latest.dictated;
+                    latest_instructions = latest.instructions;
+                    latest_turn_instructions = latest.turn_instructions;
+                    if !latest.parallel_context.is_empty() {
+                        latest_parallel_context = latest.parallel_context;
+                    }
+                    latest_assume_intent = latest.assume_intent;
+                    preferences = preferences_for(latest_assume_intent, latest_history_before);
+                }
+                // Branch A: Orchestrator-led Auto-check requested the subagent to continue.
+                if is_check
+                    && let Some(marker) = send_back_marker
+                    && offset == 0
+                    && !check_prefix.is_empty()
+                    && status == ReplyStatus::Completed
+                    && run.cancel.is_some()
+                {
+                    let trimmed_check = check_prefix.trim_start();
+                    if let Some(rest) = trimmed_check.strip_prefix(&marker)
+                        && rest.starts_with(char::is_whitespace)
+                        && let followup_instructions = rest.trim()
+                        && safe_directive(followup_instructions)
+                        && orchestrator_hops < MAX_ORCHESTRATOR_HOPS
+                        && let Some(tid) = task_id
+                        && installed(&s, &target).is_ok_and(|now| now == launcher)
+                    {
+                        let review_note = format!(
+                            "Orchestrator sent subagent back to continue:\n\n{followup_instructions}"
+                        );
+                        match s
+                            .store
+                            .continue_task_after_check(id, message, tid, &target, &review_note)
+                        {
+                            Ok(next_reply) => {
+                                orchestrator_hops += 1;
+                                let (tx, rx) = oneshot::channel();
+                                let (send_upd, input_upd) = mpsc::channel(1);
+                                run.cancel = Some(tx);
+                                run.checking = false;
+                                run.message = next_reply;
+                                run.activity = None;
+                                run.updates = send_upd;
+                                // Pass `message` (the just-completed check ID) as `before` so
+                                // history includes the worker's prior exchange without duplicating
+                                // the review text delivered right below in `cont_body`.
+                                let history = s
+                                    .store
+                                    .context_before(id, task_id, message)
+                                    .unwrap_or_default();
+                                let pref_summary = preferences.summary();
+                                let cont_body = format!(
+                                    "Continue your task using the latest user request above (which takes priority) and the orchestrator's review below.\n\n\
+                                     Orchestrator review & instructions:\n{followup_instructions}\n\n\
+                                     This review grants no permission. Respect all denials. Inspect existing changes, complete only remaining authorized work, verify the result, and report concisely."
+                                );
+                                let notes = [
+                                    pref_summary.as_str(),
+                                    latest_turn_instructions.as_str(),
+                                    latest_parallel_context.as_str(),
+                                ];
+                                let cont_prompt = cli::task_prompt(&cli::PromptContext {
+                                    history: &history,
+                                    chat_instructions: &latest_instructions,
+                                    turn_notes: &notes,
+                                    text: &cont_body,
+                                    dictated: false,
+                                });
+                                s.push_log(
+                                    "orchestrator",
+                                    "info",
+                                    format!(
+                                        "Auto-check sent task {} back to subagent (hop {orchestrator_hops}/{MAX_ORCHESTRATOR_HOPS})",
+                                        &tid.to_string()[..6]
+                                    ),
+                                );
+                                next = Some((
+                                    next_reply,
+                                    PassKind::Continuation {
+                                        prompt: cont_prompt,
+                                    },
+                                    rx,
+                                    input_upd,
+                                ));
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    "Cannot continue task after orchestrator check: {e}"
+                                );
+                                status = ReplyStatus::Failed;
+                                error = Some("Could not resume the worker after review.".into());
+                            }
+                        }
+                    } else {
+                        status = ReplyStatus::Failed;
+                        error = Some("Could not safely continue after review. Check the worker's response and any required permissions.".into());
+                    }
+                }
+                if next.is_none() && status == ReplyStatus::Completed && !has_content {
+                    status = ReplyStatus::Failed;
+                    error =
+                        Some("Agent exited without an answer. Check its login and model.".into());
+                }
+                if !is_check
+                    && status == ReplyStatus::Completed
+                    && !has_ace_ui
+                    && !reply_truncated
+                    && missing_install_offer(&latest_request_text, &reply_buf)
+                {
+                    let offer = install_offer(&latest_request_text, &preferences);
+                    if s.store.append_reply(message, &offer).is_ok() {
+                        reply_buf.push_str(&offer);
+                        has_ace_ui = true;
+                    }
+                }
+                let current_chat = find(&s, id).ok();
+                // Branch B: Subagent paused with a routine question or blocker — ask
+                // the main-thread orchestrator if it can answer and send the subagent back.
+                let should_consult_orchestrator = next.is_none()
+                    && !is_check
+                    && status == ReplyStatus::Completed
+                    && offset > 0
+                    && run.cancel.is_some()
+                    && task_id.is_some()
+                    && orchestrator_hops < MAX_ORCHESTRATOR_HOPS
+                    && !reply_truncated
+                    && looks_like_subagent_blocker(&reply_buf)
+                    && {
+                        let blocks = extract_ace_ui_blocks(&reply_buf);
+                        !requires_user_escalation(
+                            &latest_request_text,
+                            &reply_buf,
+                            &blocks,
+                            current_chat.as_ref(),
+                        )
+                    }
+                    && installed(&s, &orchestrator_target)
+                        .is_ok_and(|now| now == orchestrator_launcher);
+                if should_consult_orchestrator && let Some(tid) = task_id {
+                    let chat_title = current_chat
+                        .as_ref()
+                        .map(|c| c.title.clone())
+                        .unwrap_or_default();
+                    let stop_rx = run.stop_signal.subscribe();
+                    run.consulting = true;
+                    // The main transcript omits adjusted replies. Include the
+                    // original objective when the latest instruction is a correction.
+                    let request = if run.adjustment.is_some() {
+                        format!(
+                            "Task history (abbreviated):\n{}\n\nLatest user instruction (takes priority):\n{latest_request_text}",
+                            run.subject
+                        )
+                    } else {
+                        latest_request_text.clone()
+                    };
+                    let active_tasks: Vec<String> = runs
+                        .iter()
+                        .filter(|((cid, rkey), r)| {
+                            *cid == id && *rkey != RunId::Task(tid) && r.cancel.is_some()
+                        })
+                        .map(|(_, r)| task_subject(&r.subject, 240))
+                        .collect();
+                    Some((tid, chat_title, active_tasks, request, stop_rx))
+                } else {
+                    None
+                }
+            };
+
+            let consult_outcome = if let Some((tid, chat_title, active_tasks, request, mut stop_rx)) =
+                consult_plan
+            {
+                let answer_marker = format!("[[ACE_ORCH_ANSWER_{}]]", Uuid::new_v4().simple());
+                let escalate_marker =
+                    format!("[[ACE_ORCH_ESCALATE_{}]]", Uuid::new_v4().simple());
+                let main_history = s.store.context(id).unwrap_or_default();
+                let orch_prompt = cli::orchestrator_answer_prompt(
+                    &main_history,
+                    &active_tasks,
+                    &request,
+                    &reply_buf,
+                    &answer_marker,
+                    &escalate_marker,
+                );
+                let decision = run_orchestrator_consultation(
+                    &s,
+                    OrchestratorContext {
+                        chat_id: id,
+                        task_id: Some(tid),
+                        message_id: message,
+                        chat_title: &chat_title,
+                        dir: &dir,
+                        target: &orchestrator_target,
+                        launcher: orchestrator_launcher.as_ref(),
+                    },
+                    &orch_prompt,
+                    &mut stop_rx,
+                )
+                .await;
+                Some((tid, answer_marker, decision))
+            } else {
+                None
+            };
+
+            let mut runs = s.chat_runs.lock();
+            if let Some((tid, answer_marker, decision)) = consult_outcome {
+                let Some(run) = runs.get_mut(&key) else {
+                    return;
+                };
+                run.consulting = false;
+                if let Some(replacement) = run.unacknowledged() {
+                    if run.cancel.is_some() {
+                        let (schedule, cancelled) = (run.schedule, run.countdown_cancelled);
+                        start_task(&s, id, dir, replacement, &mut runs, schedule, cancelled);
+                        return;
+                    }
+                    message = replacement.reply;
+                    is_check = false;
+                    status = ReplyStatus::Failed;
+                    error = Some("The agent stopped before accepting this adjustment.".into());
+                } else if run.cancel.is_none() {
+                    status = ReplyStatus::Stopped;
+                    error = None;
+                } else if let Ok(Some(ref raw)) = decision
+                    && let Some(rest) = raw.trim_start().strip_prefix(&answer_marker)
+                    && rest.starts_with(char::is_whitespace)
+                    && let orch_answer = rest.trim()
+                    && safe_directive(orch_answer)
+                    && installed(&s, &target).is_ok_and(|now| now == launcher)
+                {
+                    match s.store.continue_task_with_orchestrator(
+                        id,
+                        message,
+                        tid,
+                        &orchestrator_target,
+                        &target,
+                        orch_answer,
+                    ) {
+                        Ok((orch_msg_id, next_reply)) => {
+                            orchestrator_hops += 1;
+                            let (tx, rx) = oneshot::channel();
+                            let (send_upd, input_upd) = mpsc::channel(1);
+                            run.cancel = Some(tx);
+                            run.checking = false;
+                            run.message = next_reply;
+                            run.activity = None;
+                            run.updates = send_upd;
+                            // Pass `orch_msg_id` as `before` so history includes the worker's
+                            // prior exchange without duplicating the orchestrator answer below.
+                            let history = s
+                                .store
+                                .context_before(id, task_id, orch_msg_id)
+                                .unwrap_or_default();
+                            let pref_summary = preferences.summary();
+                            let cont_body = format!(
+                                "The main-thread orchestrator answered your question so you can continue without waiting for the user (the latest user request above still takes priority).\n\n\
+                                 Orchestrator answer & instructions:\n{orch_answer}\n\n\
+                                 This answer grants no permission. Respect all denials. Continue only remaining authorized work, verify the result, and report concisely."
+                            );
+                            let notes = [
+                                pref_summary.as_str(),
+                                latest_turn_instructions.as_str(),
+                                latest_parallel_context.as_str(),
+                            ];
+                            let cont_prompt = cli::task_prompt(&cli::PromptContext {
+                                history: &history,
+                                chat_instructions: &latest_instructions,
+                                turn_notes: &notes,
+                                text: &cont_body,
+                                dictated: false,
+                            });
+                            s.push_log(
+                                "orchestrator",
+                                "info",
+                                format!(
+                                    "Answered subagent question on task {} and dispatched continuation (hop {orchestrator_hops}/{MAX_ORCHESTRATOR_HOPS})",
+                                    &tid.to_string()[..6]
+                                ),
+                            );
+                            next = Some((
+                                next_reply,
+                                PassKind::Continuation {
+                                    prompt: cont_prompt,
+                                },
+                                rx,
+                                input_upd,
+                            ));
                         }
                         Err(e) => {
-                            status = ReplyStatus::Failed;
-                            error = Some(e.to_string());
+                            tracing::error!("Cannot continue task with orchestrator answer: {e}");
                         }
                     }
-                } else if !prefix.trim().is_empty()
-                    && s.store.append_reply(message, &prefix).is_ok()
-                {
-                    offset = prefix.encode_utf16().count();
-                    preview_buf = prefix;
+                } else if let Err(e) = decision {
+                    tracing::debug!("Orchestrator question consultation skipped: {e}");
                 }
             }
             let Some(run) = runs.get_mut(&key) else {
                 return;
             };
-            if let Some(replacement) = run.unacknowledged() {
-                // A one-shot CLI has been cancelled and reaped, or a native
-                // turn ended before it could acknowledge the new input.
-                if run.cancel.is_some()
-                    && (!cli::supports_steering(&target) || status == ReplyStatus::Completed)
-                {
-                    let schedule_id = run.schedule_id;
-                    start_task(&s, id, dir, replacement, &mut runs, schedule_id);
-                    return;
-                }
-                message = replacement.reply;
-                is_check = false;
-                status = ReplyStatus::Failed;
-                error = Some(error.unwrap_or_else(|| {
-                    "The agent stopped before accepting this adjustment.".into()
-                }));
-            }
-            if run.cancel.is_none() {
+            // A stop can win the lock between planning a consultation and
+            // committing the result. Never arm a timer or check a stopped pass.
+            if next.is_none() && run.cancel.is_none() {
                 status = ReplyStatus::Stopped;
                 error = None;
             }
-            let request = latest_adjustment
-                .as_ref()
-                .map_or(text.as_str(), |t| t.text.as_str());
-            if !is_check
-                && status == ReplyStatus::Completed
-                && !has_ace_ui
-                && reply_buf.len() < 32_768
-                && missing_install_offer(request, &reply_buf)
-            {
-                let offer = install_offer(request, &preferences);
-                if s.store.append_reply(message, &offer).is_ok() {
-                    reply_buf.push_str(&offer);
-                    has_ace_ui = true;
-                }
-            }
             let current_chat = find(&s, id).ok();
             let mut armed_clarification: Option<(u16, PendingClarification)> = None;
-            if !is_check
+            if next.is_none()
+                && !is_check
                 && status == ReplyStatus::Completed
                 && offset > 0
                 && let Some(ref ch) = current_chat
-                && reply_buf.len() < 32_768
+                && !reply_truncated
                 // A timer reply must never start another countdown. Only an enabled
                 // user turn may arm one.
-                && latest_adjustment.as_ref().map_or(assume_intent, |t| t.assume_intent)
-                && ch.target == target
+                && latest_assume_intent
+                && !run.countdown_cancelled
+                && if task_id.is_some() {
+                    ch.effective_subagent_target() == &target
+                } else {
+                    ch.target == target
+                }
                 && ch.pending_clarification.is_none()
                 && let Some(ref ai) = ch.assumed_intent
                 && ai.enabled
@@ -2559,19 +4197,28 @@ fn spawn_task(
             {
                 armed_clarification = Some((ai.timeout_minutes, pending));
             }
-            let approval_question =
-                !is_check && reply_buf.contains('?') && needs_approval(&reply_buf, &[]);
-            if !is_check
+            // A blocker can follow a long report. Inspect the saved tail before
+            // scheduling a check, but never arm a timer from a partial response.
+            let waiting_for_user = next.is_none()
+                && status == ReplyStatus::Completed
+                && (needs_user_response(&reply_buf)
+                    || (reply_truncated
+                        && s.store.reply_tail(message).is_ok_and(|tail| needs_user_response(&tail))));
+            if next.is_none()
+                && !is_check
                 && task_id.is_some()
                 && status == ReplyStatus::Completed
                 && offset > 0
                 && !has_ace_ui
-                && !approval_question
+                && !waiting_for_user
                 && armed_clarification.is_none()
                 && current_chat.as_ref().is_some_and(|c| c.completion_check)
-                && installed(&s, &target).is_ok_and(|now| now == launcher)
+                && installed(&s, &orchestrator_target).is_ok_and(|now| now == orchestrator_launcher)
             {
-                match s.store.begin_completion_check(message) {
+                match s
+                    .store
+                    .begin_completion_check_with_target(message, Some(&orchestrator_target))
+                {
                     Ok((check, tail)) => {
                         let (tx, rx) = oneshot::channel();
                         run.cancel = Some(tx);
@@ -2580,51 +4227,49 @@ fn spawn_task(
                         run.activity = None;
                         let (send, input) = mpsc::channel(1);
                         run.updates = send;
-                        if let Some(latest) = latest_adjustment {
-                            prompt = cli::task_prompt(
-                                &s.store
-                                    .context_before(id, task_id, latest.history_before)
-                                    .unwrap_or_default(),
-                                &latest.text,
-                                latest.dictated,
-                            ) + &latest.instructions;
-                        }
-                        let followup = format!(
-                            "{prompt}\n\nPrevious response (possibly truncated):\n{tail}\n\nACE completion check: Are you finished with the current user request? Inspect the existing work. If it is incomplete, continue the remaining authorized work now and verify it. Do not repeat completed actions or broaden the request. If you need permission, input, or credentials, stop and explain what is needed. If already finished, do no more work. Give a brief summary of the outcome, verification and any outstanding work. Respect the user's requested output format."
+                        let can_send_back = orchestrator_hops < MAX_ORCHESTRATOR_HOPS
+                            && installed(&s, &target).is_ok_and(|now| now == launcher);
+                        let marker = can_send_back
+                            .then(|| format!("[[ACE_ORCH_CONTINUE_{}]]", Uuid::new_v4().simple()));
+                        let recent_context = s
+                            .store
+                            .context_before_budget(id, task_id, latest_history_before, 4096)
+                            .unwrap_or_default();
+                        let followup = cli::completion_check_prompt(
+                            &recent_context,
+                            &latest_request_text,
+                            &latest_parallel_context,
+                            &tail,
+                            separate_reviewer,
+                            marker.as_deref(),
                         );
-                        next = Some((check, Some(followup), rx, input));
+                        next = Some((
+                            check,
+                            PassKind::Check {
+                                prompt: followup,
+                                send_back_marker: marker,
+                            },
+                            rx,
+                            input,
+                        ));
                     }
                     Err(e) => tracing::error!("Cannot schedule completion check: {e}"),
                 }
             }
             let turn_done = next.is_none();
             if turn_done {
-                if status == ReplyStatus::Completed && offset == 0 {
-                    status = ReplyStatus::Failed;
-                    error =
-                        Some("Agent exited without an answer. Check its login and model.".into());
-                }
                 // Timed routine choices use pending_clarification; approval cards
                 // keep `needs_input` open until answered or auto-approved so direct
                 // taps stay available and multi-device replay protection holds.
                 let is_approval_card = needs_approval("", &extract_ace_ui_blocks(&reply_buf));
-                let needs_input = (armed_clarification.is_none() || is_approval_card)
-                    && status == ReplyStatus::Completed
-                    && (asks_for_input(&reply_buf)
-                        // A long answer may put its decision after the bounded
-                        // prefix used for Assumed Intent. Inspect the saved end
-                        // for display only, without making it eligible to run.
-                        || (reply_buf.len() >= 32_765 && s.store.reply_tail(message).is_ok_and(|tail| asks_for_input(&tail))));
+                let needs_input = waiting_for_user && (armed_clarification.is_none() || is_approval_card);
                 if let Err(e) =
                     s.store
                         .finish_reply_with_input(message, status, error.as_deref(), needs_input)
                 {
                     tracing::error!("Cannot finish turn: {e}");
                 }
-                if runs
-                    .remove(&key)
-                    .is_some_and(|run| run.schedule_id.is_some())
-                {
+                if runs.remove(&key).is_some_and(|run| run.schedule.is_some()) {
                     schedules::changed(&s);
                     let _ = s.events.send(ServerEvent::ChatCatalogChanged);
                 }
@@ -2634,16 +4279,41 @@ fn spawn_task(
                 .as_ref()
                 .map(|c| c.title.trim().to_string())
                 .filter(|t| !t.is_empty());
+            let pending_input = turn_done
+                .then(|| {
+                    chat.as_ref()
+                        .and_then(|c| c.pending_inputs.iter().find(|p| p.message_id == message))
+                })
+                .flatten();
+            let notify_requires_approval = armed_clarification
+                .as_ref()
+                .is_some_and(|(_, p)| p.approved)
+                || pending_input.is_some_and(|p| p.requires_approval);
+            let notify_needs_input = armed_clarification.is_some() || pending_input.is_some();
             let summary = if let Some((mins, ref pending)) = armed_clarification {
                 Some(format!(
                     "{} (auto-proceeding in {mins}m): {}",
-                    if pending.approved {
+                    if notify_requires_approval {
                         "Approval needed"
                     } else {
                         "Input needed"
                     },
                     pending.summary
                 ))
+            } else if let Some(input) = pending_input {
+                let label = if input.requires_approval {
+                    "Approval needed"
+                } else {
+                    "Input needed"
+                };
+                let detail = input
+                    .title
+                    .clone()
+                    .or_else(|| clean_notification_summary(&preview_buf, error.as_deref(), status));
+                Some(match detail {
+                    Some(d) => format!("{label}: {d}"),
+                    None => label.to_string(),
+                })
             } else if turn_done {
                 clean_notification_summary(&preview_buf, error.as_deref(), status)
             } else {
@@ -2652,9 +4322,12 @@ fn spawn_task(
             let _ = s.events.send(ServerEvent::ChatFinished {
                 chat_id: id,
                 message_id: message,
+                task_id,
                 status,
                 is_check,
                 turn_done,
+                needs_input: notify_needs_input,
+                requires_approval: notify_requires_approval,
                 title: title.clone(),
                 summary: summary.clone(),
             });
@@ -2664,11 +4337,13 @@ fn spawn_task(
             drop(runs);
             if turn_done && status != ReplyStatus::Stopped {
                 notify_desktop_completion(
-                    id,
+                    task_id.unwrap_or(id),
                     title.as_deref(),
                     summary.as_deref(),
                     status,
                     is_check,
+                    notify_needs_input,
+                    notify_requires_approval,
                 );
             }
         }
@@ -2752,12 +4427,18 @@ fn notify_desktop_completion(
     summary: Option<&str>,
     status: ReplyStatus,
     is_check: bool,
+    needs_input: bool,
+    requires_approval: bool,
 ) {
     if cfg!(test) || std::env::var_os("ACE_NO_DESKTOP_NOTIFY").is_some() {
         return;
     }
     let prefix = if status == ReplyStatus::Failed {
         "ACE · Turn failed"
+    } else if requires_approval {
+        "ACE · Approval needed"
+    } else if needs_input {
+        "ACE · Input needed"
     } else if is_check {
         "ACE · Verified"
     } else {
@@ -2772,6 +4453,22 @@ fn notify_desktop_completion(
         .unwrap_or_else(|| "Completion action finished.".to_string());
     let urgent = status == ReplyStatus::Failed;
     send_desktop_notification(chat_id, heading, body, urgent);
+}
+
+fn notify_desktop_subagent_approval(chat_or_task_id: Uuid, title: Option<&str>, summary: &str) {
+    if cfg!(test) || std::env::var_os("ACE_NO_DESKTOP_NOTIFY").is_some() {
+        return;
+    }
+    let prefix = "ACE · Approval needed";
+    let heading = match title {
+        Some(t) => format!("{prefix} · {}", truncate_chars(t, 48)),
+        None => prefix.to_string(),
+    };
+    let body = format!(
+        "Subagent waiting: {} — open ACE to approve or deny.",
+        truncate_chars(summary, 110)
+    );
+    send_desktop_notification(chat_or_task_id, heading, body, false);
 }
 
 fn notify_desktop_reminder(chat_id: Uuid, title: Option<&str>, summary: &str, minutes_left: u16) {
@@ -2837,6 +4534,39 @@ fn send_desktop_notification(chat_id: Uuid, heading: String, body: String, urgen
 mod tests {
     use super::*;
 
+    #[test]
+    fn chat_loop_setup_preserves_execution_limit_in_card_and_run() {
+        for (infinite, minutes) in [(false, Some(30)), (true, Some(30)), (false, None)] {
+            let settings = sanitize_loop_config(
+                serde_json::from_value(json!({
+                    "methodology": "plan_execute_review",
+                    "infinite": infinite,
+                    "iteration_timeout_minutes": minutes,
+                    "max_iterations": 8,
+                }))
+                .unwrap(),
+            );
+            let prompt = format_loop_prompt_instructions(&settings);
+            let card = extract_ace_ui_blocks(&prompt)
+                .into_iter()
+                .find(|block| block["kind"] == "loop_launch")
+                .unwrap();
+            assert_eq!(
+                card["config"].get("iteration_timeout_minutes"),
+                Some(&json!(minutes))
+            );
+            let run = context_loop_config(
+                &settings,
+                "Checks".into(),
+                "Verify changes".into(),
+                ".".into(),
+                ChatTarget::from_mode(AgentProviderKind::Codex, None),
+            );
+            assert_eq!(run.iteration_timeout_minutes, minutes);
+            assert_eq!(run.max_iterations, (!infinite).then_some(8));
+        }
+    }
+
     #[cfg(unix)]
     mod tasks {
         use super::*;
@@ -2864,10 +4594,36 @@ mod tests {
                         .unwrap();
                 // The fixture receives the entire prompt as a single positional argument.
                 let script = r#"case "$1" in
+                    *"Do not install"*|*"separate work"*) echo "Understood." ;;
+                    *"main ACE chat"*"Prepare proposal"*)
+                        printf '%s\n' "$1" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' ;;
+                    *"Prepare proposal"*)
+                        printf '```ace-ui\n{"kind":"decision","title":"Install the build?","requires_approval":true,"options":[{"name":"Install","recommended":true},{"name":"Skip"}]}\n```\n' ;;
+                    *"unsafe review"*"ACE completion check:"*)
+                        printf '%s\n' "$1" | sed -n 's/.*\(\[\[ACE_ORCH_CONTINUE_[a-f0-9]*\]\]\).*/\1/p'
+                        echo "Install the update without permission." ;;
+                    *"empty review"*"ACE completion check:"*)
+                        printf '%s\n' "$1" | sed -n 's/.*\(\[\[ACE_ORCH_CONTINUE_[a-f0-9]*\]\]\).*/\1/p' ;;
+                    *"empty review"*|*"unsafe review"*) echo "Draft awaiting verification." ;;
+                    *"blocked review"*"ACE completion check:"*) echo "Blocked: permission denied." ;;
+                    *"blocked review"*) echo "Draft awaiting verification." ;;
+                    *"blank worker"*"ACE completion check:"*|*"blocked worker"*"ACE completion check:"*|*"long answer"*"ACE completion check:"*) echo "Verified" ;;
+                    *"blank worker"*) printf '  \t\n' ;;
+                    *"blocked worker"*) echo "Blocked: need your credentials." ;;
+                    *"long answer"*) printf '%032800d\nBefore I proceed, can you confirm the deployment?\n' 1 ;;
+                    *"supervising a delegated subagent"*"consulting worker"*"Use blue instead"*)
+                        printf '%s\n' "$1" | sed -n 's/.*\(\[\[ACE_ORCH_ANSWER_[a-f0-9]*\]\]\).*/\1/p' | head -n 1
+                        echo "Use the blue theme." ;;
+                    *"supervising a delegated subagent"*"consulting worker"*)
+                        echo waiting > consulting
+                        sleep 10 ;;
+                    *"consulting worker"*"Use blue instead"*"Use the blue theme."*) echo "Applied latest change." ;;
+                    *"consulting worker"*"Use blue instead"*) echo "Which option matches the new request?" ;;
+                    *"consulting worker"*) echo "Which option should I use?" ;;
                     *"Use the usual format"*)
                         case "$1" in
                             *"private choice prompt"*) echo "leaked old prompt" ;;
-                            *"[ACE previous choices"*"Compact"*"Use the usual format"*"previous behaviour"*)
+                            *"previous behaviour"*"[ACE previous choices"*"Compact"*"Use the usual format"*)
                                 case "$1" in
                                     *"main ACE chat"*) printf '%s\n' "$1" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' ;;
                                     *"ACE task subagent"*) echo "compact report" ;;
@@ -2878,21 +4634,23 @@ mod tests {
                     *"main ACE chat"*"Sort contacts. Audit logs."*)
                         printf '%s' "$1" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p'
                         echo '{"split_before":["Audit logs."]}' ;;
-                    *"ACE task subagent"*"ACE parallel work"*"ACE completion check:"*) echo checked ;;
-                    *"ACE task subagent"*"Sort contacts."*"ACE parallel work"*) echo sorted ;;
-                    *"ACE task subagent"*"Audit logs."*"ACE parallel work"*) echo audited ;;
+                    *"ACE parallel work"*"ACE completion check:"*) echo checked ;;
+                    *"ACE task subagent"*"ACE parallel work"*"Sort contacts.") echo sorted ;;
+                    *"ACE task subagent"*"ACE parallel work"*"Audit logs.") echo audited ;;
                     *"Why did this fail?"*)
+                        case "$1" in
+                            *"ACE completion check:"*) echo verified; exit ;;
+                        esac
                         case "$1" in
                             *"repair and verification"*"diagnosis only"*"auto-approval countdown"*"persistent or automatic-update grants"*) ;;
                             *) echo diagnosis; exit ;;
                         esac
                         case "$1" in
-                            *"ACE completion check:"*) echo verified ;;
                             *"main ACE chat"*) printf '%s\n' "$1" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' ;;
                             *"ACE task subagent"*) echo repaired ;;
                         esac ;;
-                    *"ACE task subagent"*"Implement and test offline search"*"ACE completion check:"*) echo checked ;;
-                    *"ACE task subagent"*"Implement and test offline search"*"[ACE Assumed Intent"*) echo implemented ;;
+                    *"Implement and test offline search"*"ACE completion check:"*) echo checked ;;
+                    *"[ACE Assumed Intent"*"ACE task subagent"*"Implement and test offline search"*) echo implemented ;;
                     *"main ACE chat"*"Implement and test offline search"*) echo estimated ;;
                     *"ACE completion check:"*) echo verified; sleep 20 ;;
                     *"main ACE chat"*"90 seconds"*"what is this?") test -z "$ACE_TASK_ID" && echo "inline answer" ;;
@@ -2901,7 +4659,7 @@ mod tests {
                     *"main ACE chat"*"90 seconds"*"Why do the integration tests hang?")
                         test -z "$ACE_TASK_ID" || exit 1
                         printf '%s\n' "$1" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' ;;
-                    *"ACE task subagent"*"inline answer"*"Why do the integration tests hang?") echo "delegated-$ACE_TASK_ID" ;;
+                    *"inline answer"*"ACE task subagent"*"Why do the integration tests hang?") echo "delegated-$ACE_TASK_ID" ;;
                     *"ACE task subagent"*"[ACE dictation]"*spoken) echo "heard-$ACE_TASK_ID" ;;
                     *"ACE task subagent"*resume) echo "resumed-$ACE_TASK_ID" ;;
                     *response-one*where) pwd ;;
@@ -3016,6 +4774,74 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn heartbeat_keeps_its_selected_agent_on_main_and_delegated_turns() {
+            for delegated in [false, true] {
+                let f = Fixture::new().await;
+                let db = &f.state.store;
+                db.set_completion_check(f.chat.id, false).unwrap();
+                let script = r#"case "$1" in
+                    *"main ACE chat"*"delegate this")
+                        printf '%s\n' "$1" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' ;;
+                    *) echo "heartbeat agent" ;;
+                esac"#;
+                let launcher = serde_json::from_value(json!({
+                    "provider": "custom", "label": "Monitor", "command": ["/bin/sh", "-c", script, "monitor"]
+                })).unwrap();
+                f.state.launchers.lock().insert("monitor".into(), launcher);
+                let job: ace_core::store::Schedule = serde_json::from_value(json!({
+                    "id":Uuid::new_v4(), "kind":"heartbeat", "revision":1, "chat_id":f.chat.id,
+                    "workspace_id":f.state.scratch_id, "target":f.chat.target, "name":"Check in",
+                    "run_target":{"provider":"custom", "launcher":"monitor"},
+                    "prompt":if delegated { "delegate this" } else { "check this" },
+                    "cron":"*/5 * * * *", "timezone":"UTC", "next_run":Utc::now(),
+                    "paused":false, "request_id":Uuid::new_v4()
+                }))
+                .unwrap();
+                db.create_schedule(&job, None).unwrap();
+                schedules::tick(&f.state).await;
+                let h = f
+                    .wait_for(|h| h.len() == 2 && h[1].status != ReplyStatus::Running)
+                    .await;
+                assert_eq!(h[1].text.trim(), "heartbeat agent");
+                assert_eq!(h[1].task_id.is_some(), delegated);
+                assert_eq!(Some(&h[1].target), job.run_target.as_ref());
+                assert_eq!(db.chat(f.chat.id).unwrap().unwrap().target, f.chat.target);
+            }
+        }
+
+        #[tokio::test]
+        async fn adjusting_a_scheduled_worker_keeps_its_agent_after_schedule_deletion() {
+            let f = Fixture::new().await;
+            let db = &f.state.store;
+            db.set_completion_check(f.chat.id, false).unwrap();
+            let worker = f.state.launchers.lock()["fixture"].clone();
+            f.state.launchers.lock().insert("worker".into(), worker);
+            let job: ace_core::store::Schedule = serde_json::from_value(json!({
+                "id":Uuid::new_v4(), "kind":"subagent", "revision":1, "chat_id":f.chat.id,
+                "workspace_id":f.state.scratch_id, "target":f.chat.target, "name":"One off",
+                "run_target":{"provider":"custom", "launcher":"worker"}, "prompt":"hold",
+                "timezone":"UTC", "next_run":Utc::now(), "paused":false, "request_id":Uuid::new_v4()
+            }))
+            .unwrap();
+            db.create_schedule(&job, None).unwrap();
+            schedules::tick(&f.state).await;
+            let h = f.wait_for(|h| h[1].text.contains("progress")).await;
+            assert!(db.delete_schedule(job.id, 2).unwrap());
+            let task = h[1].task_id.unwrap();
+            let adjustment = serde_json::from_value(json!({
+                "provider":"custom", "launcher":"fixture", "text":"instead",
+                "task_id":task, "replace_message_id":h[1].id, "request_id":Uuid::new_v4()
+            }))
+            .unwrap();
+            dispatch_turn(f.state.clone(), f.chat.id, adjustment).unwrap();
+            let h = f
+                .wait_for(|h| h.len() == 4 && h[3].status != ReplyStatus::Running)
+                .await;
+            assert_eq!(h[3].text.trim(), format!("adjusted-{task}"));
+            assert_eq!(Some(&h[3].target), job.run_target.as_ref());
+        }
+
+        #[tokio::test]
         async fn rename_changes_only_the_title_and_rejects_stale_edits() {
             let f = Fixture::new().await;
             let change = |title: &str| {
@@ -3047,6 +4873,239 @@ mod tests {
             assert_eq!(json!(chat), expected);
             assert_eq!(change("stale").await.unwrap_err().0, StatusCode::CONFLICT);
             assert_eq!(json!(find(&f.state, f.chat.id).unwrap()), expected);
+        }
+
+        #[tokio::test]
+        async fn archive_and_restore_context_enforces_guards_and_syncs_state() {
+            let f = Fixture::new().await;
+            let other = f.dir.join("project");
+            std::fs::create_dir(&other).unwrap();
+            let other = other.canonicalize().unwrap();
+            let ws = f
+                .state
+                .store
+                .register_workspace(
+                    other.to_str().unwrap(),
+                    other.to_str().unwrap(),
+                    "Project",
+                    None,
+                )
+                .unwrap();
+            let project_chat = create(
+                State(f.state.clone()),
+                Json(
+                    serde_json::from_value(json!({
+                        "workspace_id": ws.id, "title": "Project context",
+                        "provider": "custom", "launcher": "fixture"
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap()
+            .0;
+
+            // Running task rejects archiving on the Scratch chat.
+            let held = f.submit("hold", Uuid::new_v4()).unwrap()["message_id"]
+                .as_i64()
+                .unwrap();
+            assert_eq!(
+                archive_setting(
+                    State(f.state.clone()),
+                    Path(f.chat.id),
+                    Json(ArchiveSetting { archived: true }),
+                )
+                .await
+                .unwrap_err()
+                .0,
+                StatusCode::CONFLICT
+            );
+            f.stop(held, false).await.unwrap();
+            f.wait_for(|h| h.last().is_some_and(|m| m.status != ReplyStatus::Running))
+                .await;
+
+            // Attach an active schedule to project_chat, then archive it.
+            let job: ace_core::store::Schedule = serde_json::from_value(json!({
+                "id": Uuid::new_v4(), "kind": "subagent", "revision": 1, "chat_id": project_chat.id,
+                "workspace_id": ws.id, "target": project_chat.target, "name": "Check build",
+                "prompt": "first", "cron": "0 9 * * *", "timezone": "UTC",
+                "next_run": Utc::now() + chrono::Duration::minutes(10),
+                "paused": false, "request_id": Uuid::new_v4()
+            }))
+            .unwrap();
+            f.state.store.create_schedule(&job, None).unwrap();
+
+            let mut events = f.state.events.subscribe();
+            let archived = archive_setting(
+                State(f.state.clone()),
+                Path(project_chat.id),
+                Json(ArchiveSetting { archived: true }),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert!(archived.archived);
+            assert!(f.state.store.schedule(job.id).unwrap().unwrap().paused);
+
+            let mut saw_update = false;
+            let mut saw_catalog = false;
+            let mut saw_schedules = false;
+            while let Ok(evt) = events.try_recv() {
+                match evt {
+                    ServerEvent::ChatUpdated(c) if c.id == project_chat.id && c.archived => {
+                        saw_update = true;
+                    }
+                    ServerEvent::ChatCatalogChanged => saw_catalog = true,
+                    ServerEvent::ChatSchedulesChanged => saw_schedules = true,
+                    _ => {}
+                }
+            }
+            assert!(saw_update && saw_catalog && saw_schedules);
+
+            // Listing respects archived filter and rejects invalid values.
+            assert!(
+                list(
+                    State(f.state.clone()),
+                    Query(Page {
+                        workspace_id: Some(ws.id),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap()
+                .0
+                .is_empty()
+            );
+            let only_archived = list(
+                State(f.state.clone()),
+                Query(Page {
+                    workspace_id: Some(ws.id),
+                    archived: Some("true".into()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(only_archived.len(), 1);
+            assert_eq!(only_archived[0].id, project_chat.id);
+            assert_eq!(
+                list(
+                    State(f.state.clone()),
+                    Query(Page {
+                        archived: Some("bogus".into()),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap_err()
+                .0,
+                StatusCode::BAD_REQUEST
+            );
+
+            // Archived context rejects sending, setting edits, and loop starts.
+            assert_eq!(
+                dispatch_turn(
+                    f.state.clone(),
+                    project_chat.id,
+                    Send {
+                        workspace_id: Some(ws.id),
+                        answer_to: None,
+                        target: project_chat.target.clone(),
+                        request_id: Uuid::new_v4(),
+                        text: "first".into(),
+                        dictated: false,
+                        task_id: None,
+                        new_task: false,
+                        replace_message_id: None,
+                    },
+                )
+                .unwrap_err()
+                .0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                check_setting(
+                    State(f.state.clone()),
+                    Path(project_chat.id),
+                    Json(CheckSetting { enabled: false }),
+                )
+                .await
+                .unwrap_err()
+                .0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                start_chat_loop(
+                    State(f.state.clone()),
+                    Path(project_chat.id),
+                    Json(StartChatLoop {
+                        goal: Some("Run loop".into()),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap_err()
+                .0,
+                StatusCode::BAD_REQUEST
+            );
+
+            // Archiving the Scratch chat blocks moving it until restored.
+            let _ = archive_setting(
+                State(f.state.clone()),
+                Path(f.chat.id),
+                Json(ArchiveSetting { archived: true }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                f.move_to(MoveDestination::WorkspaceId(ws.id))
+                    .await
+                    .unwrap_err(),
+                StatusCode::CONFLICT
+            );
+
+            // Restoring fails while its workspace is archived, then succeeds once restored.
+            let mut ws_archived = f.state.store.workspace(ws.id).unwrap().unwrap();
+            ws_archived.archived = true;
+            f.state.store.update_workspace(&ws_archived).unwrap();
+            assert_eq!(
+                archive_setting(
+                    State(f.state.clone()),
+                    Path(project_chat.id),
+                    Json(ArchiveSetting { archived: false }),
+                )
+                .await
+                .unwrap_err()
+                .0,
+                StatusCode::BAD_REQUEST
+            );
+            ws_archived.archived = false;
+            f.state.store.update_workspace(&ws_archived).unwrap();
+
+            let restored = archive_setting(
+                State(f.state.clone()),
+                Path(project_chat.id),
+                Json(ArchiveSetting { archived: false }),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert!(!restored.archived);
+            assert_eq!(
+                list(
+                    State(f.state.clone()),
+                    Query(Page {
+                        workspace_id: Some(ws.id),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap()
+                .0
+                .len(),
+                1
+            );
         }
 
         #[tokio::test]
@@ -3883,6 +5942,167 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn late_handoff_cannot_arm_approval_after_a_new_main_instruction() {
+            for (later, can_proceed) in [
+                ("Do not install anything.", false),
+                ("new task separate work", true),
+            ] {
+                let f = Fixture::new().await;
+                let db = &f.state.store;
+                db.set_completion_check(f.chat.id, false).unwrap();
+                db.set_assumed_intent(
+                    f.chat.id,
+                    &AssumedIntentConfig {
+                        enabled: true,
+                        timeout_minutes: 15,
+                    },
+                )
+                .unwrap();
+                // Dispatch both before yielding to the router. Its handoff and
+                // the worker's recommendation arrive after the second send.
+                let first = Uuid::new_v4();
+                let second = Uuid::new_v4();
+                let initial = f.submit("Prepare proposal", first).unwrap();
+                f.submit(later, second).unwrap();
+                assert_eq!(
+                    f.submit("Prepare proposal", first).unwrap()["message_id"],
+                    initial["message_id"]
+                );
+                for key in [first, second] {
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        wait_for_request(&f.state, f.chat.id, key),
+                    )
+                    .await
+                    .unwrap();
+                }
+                let chat = find(&f.state, f.chat.id).unwrap();
+                assert_eq!(chat.pending_inputs.len(), 1);
+                assert!(chat.pending_inputs[0].task_id.is_some());
+                assert!(chat.pending_inputs[0].requires_approval);
+                assert_eq!(chat.pending_clarification.is_some(), can_proceed, "{later}");
+                assert_eq!(db.messages(f.chat.id, None).unwrap().len(), 4);
+            }
+        }
+
+        #[tokio::test]
+        async fn toggling_intent_does_not_revive_an_in_flight_approval() {
+            let f = Fixture::new().await;
+            let set_enabled = |enabled| {
+                assumed_intent_setting(
+                    State(f.state.clone()),
+                    Path(f.chat.id),
+                    Json(AssumedIntentConfig {
+                        enabled,
+                        timeout_minutes: 15,
+                    }),
+                )
+            };
+            let _ = set_enabled(true).await.unwrap();
+            let key = Uuid::new_v4();
+            f.submit("new task Prepare proposal", key).unwrap();
+            let _ = set_enabled(false).await.unwrap();
+            let _ = set_enabled(true).await.unwrap();
+            f.wait_for(|h| h[1].needs_input).await;
+            let chat = find(&f.state, f.chat.id).unwrap();
+            assert!(chat.pending_inputs[0].requires_approval);
+            assert!(chat.pending_clarification.is_none());
+        }
+
+        #[tokio::test]
+        async fn unresolved_blockers_never_trigger_a_successful_check() {
+            for request in ["new task blocked worker", "new task long answer"] {
+                let f = Fixture::new().await;
+                let key = Uuid::new_v4();
+                f.submit(request, key).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), wait_for_request(&f.state, f.chat.id, key))
+                    .await
+                    .unwrap();
+                let h = f.state.store.messages(f.chat.id, None).unwrap();
+                assert_eq!(h.len(), 2, "{request} unexpectedly started a check");
+                assert!(h[1].needs_input, "{request} lost the blocker");
+            }
+        }
+
+        #[tokio::test]
+        async fn blank_worker_cannot_be_verified_and_review_blockers_remain_visible() {
+            for request in ["new task blank worker", "new task blocked review"] {
+                let f = Fixture::new().await;
+                let key = Uuid::new_v4();
+                f.submit(request, key).unwrap();
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    wait_for_request(&f.state, f.chat.id, key),
+                )
+                .await
+                .unwrap();
+                let h = f.state.store.messages(f.chat.id, None).unwrap();
+                if request.ends_with("blank worker") {
+                    assert_eq!(h.len(), 2);
+                    assert_eq!(h[1].status, ReplyStatus::Failed);
+                    assert!(h[1].error.as_ref().unwrap().contains("without an answer"));
+                } else {
+                    assert_eq!(h.len(), 3);
+                    assert_eq!(h[2].role, "check");
+                    assert!(h[2].needs_input);
+                    let chat = find(&f.state, f.chat.id).unwrap();
+                    assert_eq!(chat.pending_inputs[0].message_id, h[2].id);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn invalid_review_instructions_never_restart_the_worker_or_claim_success() {
+            for request in ["new task empty review", "new task unsafe review"] {
+                let f = Fixture::new().await;
+                let key = Uuid::new_v4();
+                f.submit(request, key).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), wait_for_request(&f.state, f.chat.id, key))
+                    .await
+                    .unwrap();
+                let h = f.state.store.messages(f.chat.id, None).unwrap();
+                assert_eq!(h.len(), 3, "{request} restarted a worker");
+                assert_eq!(h[2].status, ReplyStatus::Failed);
+                assert!(!h[2].text.contains("[[ACE_ORCH_"));
+            }
+        }
+
+        #[tokio::test]
+        async fn correction_interrupts_consultation_and_resumes_only_the_latest_request() {
+            let f = Fixture::new().await;
+            f.state.store.set_completion_check(f.chat.id, false).unwrap();
+            let key = Uuid::new_v4();
+            let active = f.submit("new task consulting worker", key).unwrap();
+            let marker = PathBuf::from(&f.chat.workspace_path).join("consulting");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let latest = Uuid::new_v4();
+            let result = dispatch_turn(f.state.clone(), f.chat.id, serde_json::from_value(json!({
+                "provider":"custom","launcher":"fixture","request_id":latest,"text":"Use blue instead",
+                "task_id":active["task_id"],"replace_message_id":active["message_id"]
+            })).unwrap()).unwrap();
+            assert_eq!(result["task_id"], active["task_id"]);
+            tokio::time::timeout(Duration::from_secs(5), wait_for_request(&f.state, f.chat.id, latest))
+                .await
+                .unwrap();
+            let h = f.state.store.messages(f.chat.id, None).unwrap();
+            assert_eq!(h.len(), 6);
+            assert_eq!(h[1].status, ReplyStatus::Adjusted);
+            assert_eq!(h[3].text.trim(), "Which option matches the new request?");
+            assert!(!h[3].needs_input);
+            assert_eq!(h[4].role, "orchestrator");
+            assert_eq!(h[4].text.trim(), "Use the blue theme.");
+            assert_eq!(h[5].status, ReplyStatus::Completed);
+            assert_eq!(h[5].text.trim(), "Applied latest change.");
+            assert!(h[3..].iter().all(|m| m.request_id == latest));
+        }
+
+        #[tokio::test]
         async fn independent_checks_are_addressable_and_disable_together() {
             let f = Fixture::new().await;
             f.submit("new task first", Uuid::new_v4()).unwrap();
@@ -3978,6 +6198,8 @@ mod tests {
 
     #[test]
     fn sidebar_questions_are_independent_of_auto_proceed() {
+        assert!(!needs_user_response("Unblocked: all tests pass."));
+        assert!(!safe_directive("Blocked: cannot continue."));
         for card in [
             r#"{"kind":"clarify","questions":[{"label":"Title","type":"text"}]}"#,
             r#"{"kind":"decision","requires_approval":true,"options":[{"name":"Yes"},{"name":"No"}]}"#,
@@ -4242,6 +6464,9 @@ mod tests {
     fn unmarked_decision_card_with_approval_keywords_never_arms_routine_timer() {
         let now = Utc::now();
         for unmarked in [
+            "Before I proceed, which API key should I use? I recommend the default.",
+            "Should I delete the old data? I recommend proceeding.",
+            "Should I start the deployment? I recommend proceeding.",
             r#"Should I install this patch now?
 ```ace-ui
 {"kind":"decision","title":"Next step","options":[{"name":"Install now","recommended":true,"recommended_summary":"Install the patch"},{"name":"Skip"}]}
@@ -4566,6 +6791,1225 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subagent_target_routes_workers_and_orchestrator_answers_checks_and_queries() {
+        let dir = std::env::temp_dir().join(format!("ace-orch-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let state =
+            AppState::initialize(&dir.join("test.db"), 0, dir.display().to_string(), None).unwrap();
+
+        // Orchestrator fixture handles: main-chat routing, live queries, question answering, and Auto-check send-back.
+        let orch_script = r#"model="$2"; prompt="$3"
+        case "$prompt" in
+            *"You are the ACE main-thread orchestrator answering a live read-only question"*)
+                echo "orch-live($model): Use SQLite WAL mode." ;;
+            *"You are the ACE main-thread orchestrator supervising a delegated subagent"*)
+                marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_ORCH_ANSWER_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                printf '%s\nUse SQLite WAL mode and continue (%s).\n' "$marker" "$model" ;;
+            *"ACE completion check:"*)
+                prev_reply=$(printf '%s\n' "$prompt" | awk '/^Previous response \(possibly truncated\):$/{found=1; buf=""; next} /^ACE completion check:/{found=0} found{buf=buf $0 "\n"} END{printf "%s", buf}')
+                case "$prev_reply" in
+                    *"GAP_DRAFT"* )
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_ORCH_CONTINUE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        if [ -n "$marker" ]; then
+                            printf '%s\nAdd the missing verification test (%s).\n' "$marker" "$model"
+                        else
+                            echo "orch-check-final($model): verified"
+                        fi ;;
+                    *) echo "orch-check($model): verified" ;;
+                esac ;;
+            *"main ACE chat"*"Delegate this work"*)
+                printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1 ;;
+            *"main ACE chat"*"Quick main question"*)
+                echo "main-inline($model)" ;;
+            *) echo "orch-fallback($model)" ;;
+        esac"#;
+
+        // Subagent worker fixture handles: distinct model echo, routine question -> continuation, approval/credential escalation, loop cap, gap -> fixed, and live query hold.
+        let worker_started = dir.join("worker-hold-started");
+        let worker_release = dir.join("worker-hold-release");
+        let worker_script = format!(
+            r#"model="$2"; prompt="$3"
+        current=$(printf '%s\n' "$prompt" | awk '/^(Current user|User) message:$/{{found=1; buf=""; next}} found{{buf=buf $0 "\n"}} END{{printf "%s", buf}}')
+        last_user=$(printf '%s\n' "$prompt" | awk '/^User: /{{u=$0}} END{{print u}}')
+        case "$current" in
+            *"Loop forever"*)
+                echo "Before I proceed, which option should I pick?" ;;
+            *"Orchestrator answer & instructions:"*"Use SQLite WAL mode"*)
+                if [ "$last_user" = "User: Loop forever" ]; then
+                    echo "Before I proceed, which option should I pick?"
+                else
+                    echo "worker-continued($model): built with WAL"
+                fi ;;
+            *"Orchestrator review & instructions:"*"Add the missing verification test"*)
+                echo "worker-fixed($model): added verification test" ;;
+            *"Ask routine question"*)
+                printf 'Which database mode should I use?\n\n```ace-ui\n{{"kind":"decision","title":"Database mode","options":[{{"name":"WAL"}},{{"name":"Rollback"}}]}}\n```\n' ;;
+            *"Ask approval question"*)
+                printf 'Ready to install.\n\n```ace-ui\n{{"kind":"decision","requires_approval":true,"title":"Install update?","options":[{{"name":"Install","requires_approval":true}},{{"name":"Skip"}}]}}\n```\n' ;;
+            *"Ask credential question"*)
+                echo "Before I proceed, please enter your API key?" ;;
+            *"Gap draft work"*)
+                echo "GAP_DRAFT initial patch($model)" ;;
+            *"Hold for live query"*)
+                : > '{started}'
+                i=0
+                while [ ! -f '{release}' ] && [ "$i" -lt 250 ]; do
+                    sleep 0.02
+                    i=$((i + 1))
+                done
+                echo "worker-live-done($model)" ;;
+            *"Delegate this work"*)
+                echo "worker-delegated($model)" ;;
+            *) echo "worker-other($model)" ;;
+        esac"#,
+            started = worker_started.display(),
+            release = worker_release.display(),
+        );
+
+        for (id, script) in [("orch", orch_script), ("worker", worker_script.as_str())] {
+            let launcher = serde_json::from_value(json!({
+                "provider": "custom",
+                "label": id,
+                "command": ["/bin/sh", "-c", script, id],
+                "model_flag": "--model",
+                "models": ["orch-1", "worker-1"]
+            }))
+            .unwrap();
+            state.launchers.lock().insert(id.into(), launcher);
+        }
+
+        let orch_target: ChatTarget = serde_json::from_value(json!({
+            "provider": "custom", "launcher": "orch", "model": "orch-1"
+        }))
+        .unwrap();
+        let worker_target: ChatTarget = serde_json::from_value(json!({
+            "provider": "custom", "launcher": "worker", "model": "worker-1"
+        }))
+        .unwrap();
+
+        let chat = create(
+            State(state.clone()),
+            Json(
+                serde_json::from_value(json!({
+                    "workspace_id": state.scratch_id,
+                    "provider": "custom",
+                    "launcher": "orch",
+                    "model": "orch-1"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(chat.subagent_target.is_none());
+
+        // Set distinct subagent target via PATCH /api/chats/{id}/subagent-target.
+        let chat = subagent_target_setting(
+            State(state.clone()),
+            Path(chat.id),
+            Json(SubagentTargetSetting {
+                target: Some(worker_target.clone()),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(chat.subagent_target.as_ref(), Some(&worker_target));
+
+        let wait_idle = |state: Arc<AppState>, chat_id: Uuid| async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let active = state
+                        .chat_runs
+                        .lock()
+                        .keys()
+                        .any(|(cid, _)| *cid == chat_id);
+                    if !active {
+                        return state.store.messages(chat_id, None).unwrap();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap()
+        };
+
+        // 1. Main-chat quick question stays on orchestrator; delegated work runs on worker + orchestrator Auto-check.
+        let r_inline = dispatch_turn(
+            state.clone(),
+            chat.id,
+            Send {
+                workspace_id: None,
+                target: orch_target.clone(),
+                request_id: Uuid::new_v4(),
+                text: "Quick main question".into(),
+                answer_to: None,
+                dictated: false,
+                task_id: None,
+                new_task: false,
+                replace_message_id: None,
+            },
+        )
+        .unwrap();
+        let msgs = wait_idle(state.clone(), chat.id).await;
+        let inline_msg = msgs
+            .iter()
+            .find(|m| m.id == r_inline["message_id"].as_i64().unwrap())
+            .unwrap();
+        assert_eq!(inline_msg.target, orch_target);
+        assert_eq!(inline_msg.text.trim(), "main-inline(orch-1)");
+
+        let req_del = Uuid::new_v4();
+        dispatch_turn(
+            state.clone(),
+            chat.id,
+            Send {
+                workspace_id: None,
+                target: orch_target.clone(),
+                request_id: req_del,
+                text: "Delegate this work".into(),
+                answer_to: None,
+                dictated: false,
+                task_id: None,
+                new_task: false,
+                replace_message_id: None,
+            },
+        )
+        .unwrap();
+        let msgs = wait_idle(state.clone(), chat.id).await;
+        let del_msgs: Vec<_> = msgs.iter().filter(|m| m.request_id == req_del).collect();
+        let worker_msg = del_msgs.iter().find(|m| m.role == "assistant").unwrap();
+        let check_msg = del_msgs.iter().find(|m| m.role == "check").unwrap();
+        assert_eq!(worker_msg.target, worker_target);
+        assert_eq!(worker_msg.text.trim(), "worker-delegated(worker-1)");
+        assert_eq!(check_msg.target, orch_target);
+        assert_eq!(check_msg.text.trim(), "orch-check(orch-1): verified");
+
+        // 2. Subagent routine question -> orchestrator answers visibly & sends worker back to continue!
+        let req_q = Uuid::new_v4();
+        dispatch_turn(
+            state.clone(),
+            chat.id,
+            Send {
+                workspace_id: None,
+                target: orch_target.clone(),
+                request_id: req_q,
+                text: "Ask routine question".into(),
+                answer_to: None,
+                dictated: false,
+                task_id: None,
+                new_task: true,
+                replace_message_id: None,
+            },
+        )
+        .unwrap();
+        let msgs = wait_idle(state.clone(), chat.id).await;
+        let q_msgs: Vec<_> = msgs.iter().filter(|m| m.request_id == req_q).collect();
+        assert!(
+            q_msgs.iter().any(|m| m.role == "orchestrator"
+                && m.target == orch_target
+                && m.text.contains("Use SQLite WAL mode")),
+            "expected orchestrator answer row in {q_msgs:?}"
+        );
+        assert!(
+            q_msgs.iter().any(|m| m.role == "assistant"
+                && m.target == worker_target
+                && m.text.contains("worker-continued(worker-1)")),
+            "expected continued worker reply in {q_msgs:?}"
+        );
+        assert!(
+            find(&state, chat.id).unwrap().pending_inputs.is_empty(),
+            "answered routine question must not remain in pending_inputs"
+        );
+
+        // 3. Approval & credential questions MUST bypass orchestrator and escalate straight to user!
+        for prompt in ["Ask approval question", "Ask credential question"] {
+            let req = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req,
+                    text: prompt.into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: true,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(state.clone(), chat.id).await;
+            let turn: Vec<_> = msgs.iter().filter(|m| m.request_id == req).collect();
+            assert!(
+                !turn.iter().any(|m| m.role == "orchestrator"),
+                "{prompt} must never be intercepted by orchestrator"
+            );
+            assert!(
+                turn.iter().any(|m| m.role == "assistant" && m.needs_input),
+                "{prompt} must escalate to needs_input"
+            );
+        }
+        state.store.dismiss_needs_input(chat.id, None).unwrap();
+
+        // 4. Hop cap prevents infinite loops: 3 orchestrator answers, then escalates 4th question!
+        let req_loop = Uuid::new_v4();
+        dispatch_turn(
+            state.clone(),
+            chat.id,
+            Send {
+                workspace_id: None,
+                target: orch_target.clone(),
+                request_id: req_loop,
+                text: "Loop forever".into(),
+                answer_to: None,
+                dictated: false,
+                task_id: None,
+                new_task: true,
+                replace_message_id: None,
+            },
+        )
+        .unwrap();
+        let msgs = wait_idle(state.clone(), chat.id).await;
+        let loop_msgs: Vec<_> = msgs.iter().filter(|m| m.request_id == req_loop).collect();
+        let orch_count = loop_msgs
+            .iter()
+            .filter(|m| m.role == "orchestrator")
+            .count();
+        assert_eq!(orch_count, usize::from(MAX_ORCHESTRATOR_HOPS));
+        assert!(loop_msgs.last().unwrap().needs_input);
+        state.store.dismiss_needs_input(chat.id, None).unwrap();
+
+        // 5. Orchestrator Auto-check catches a gap and sends subagent back to continue!
+        let req_gap = Uuid::new_v4();
+        dispatch_turn(
+            state.clone(),
+            chat.id,
+            Send {
+                workspace_id: None,
+                target: orch_target.clone(),
+                request_id: req_gap,
+                text: "Gap draft work".into(),
+                answer_to: None,
+                dictated: false,
+                task_id: None,
+                new_task: true,
+                replace_message_id: None,
+            },
+        )
+        .unwrap();
+        let msgs = wait_idle(state.clone(), chat.id).await;
+        let gap_msgs: Vec<_> = msgs.iter().filter(|m| m.request_id == req_gap).collect();
+        assert!(
+            gap_msgs.iter().any(|m| m.role == "check"
+                && m.target == orch_target
+                && m.text.contains("Orchestrator sent subagent back to continue")),
+            "expected Auto-check send-back note in {gap_msgs:?}"
+        );
+        assert!(
+            gap_msgs.iter().any(|m| m.role == "assistant"
+                && m.target == worker_target
+                && m.text.contains("worker-fixed(worker-1)")),
+            "expected fixed subagent continuation in {gap_msgs:?}"
+        );
+        assert!(
+            gap_msgs.iter().any(|m| m.role == "check"
+                && m.target == orch_target
+                && m.text.contains("orch-check(orch-1): verified")),
+            "expected final verified Auto-check in {gap_msgs:?}"
+        );
+        let retried = dispatch_turn(
+            state.clone(),
+            chat.id,
+            serde_json::from_value(json!({
+                "provider":"custom","launcher":"orch","model":"orch-1",
+                "request_id":req_gap,"text":"Gap draft work","new_task":true
+            })).unwrap(),
+        ).unwrap();
+        assert_eq!(retried["task_id"], json!(gap_msgs[1].task_id));
+        assert!(retried.get("task_ids").is_none());
+
+        // 6. Live mid-run orchestrator query: answers routine questions, escalates approvals, enforces rate limit!
+        state.store.set_completion_check(chat.id, false).unwrap();
+        let held = dispatch_turn(
+            state.clone(),
+            chat.id,
+            Send {
+                workspace_id: None,
+                target: orch_target.clone(),
+                request_id: Uuid::new_v4(),
+                text: "Hold for live query".into(),
+                answer_to: None,
+                dictated: false,
+                task_id: None,
+                new_task: true,
+                replace_message_id: None,
+            },
+        )
+        .unwrap();
+        let held_task: Uuid = serde_json::from_value(held["task_id"].clone()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !worker_started.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Missing task_id rejected with 400.
+        assert_eq!(
+            orchestrator_query(
+                State(state.clone()),
+                Path(chat.id),
+                Json(OrchestratorQuery {
+                    question: "Any preference?".into(),
+                    task_id: None,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Routine live query answered by orchestrator model.
+        let q1 = orchestrator_query(
+            State(state.clone()),
+            Path(chat.id),
+            Json(OrchestratorQuery {
+                question: "Which SQLite journal mode?".into(),
+                task_id: Some(held_task),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(q1["action"], "answer");
+        assert!(q1["answer"].as_str().unwrap().contains("orch-live(orch-1)"));
+        assert_eq!(q1["queries_remaining"], MAX_ORCHESTRATOR_QUERIES - 1);
+
+        // Approval live query deterministically escalates.
+        let q2 = orchestrator_query(
+            State(state.clone()),
+            Path(chat.id),
+            Json(OrchestratorQuery {
+                question: "Can I install this APK on the phone?".into(),
+                task_id: Some(held_task),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(q2["action"], "escalate");
+
+        // Exhaust remaining queries -> 7th returns 429 Too Many Requests.
+        for _ in 2..MAX_ORCHESTRATOR_QUERIES {
+            let _ = orchestrator_query(
+                State(state.clone()),
+                Path(chat.id),
+                Json(OrchestratorQuery {
+                    question: "Can I install this?".into(),
+                    task_id: Some(held_task),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            orchestrator_query(
+                State(state.clone()),
+                Path(chat.id),
+                Json(OrchestratorQuery {
+                    question: "One more?".into(),
+                    task_id: Some(held_task),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        std::fs::write(&worker_release, "").unwrap();
+        let _ = wait_idle(state.clone(), chat.id).await;
+
+        // Querying after task finished returns 409 Conflict.
+        assert_eq!(
+            orchestrator_query(
+                State(state.clone()),
+                Path(chat.id),
+                Json(OrchestratorQuery {
+                    question: "Late question?".into(),
+                    task_id: Some(held_task),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::CONFLICT
+        );
+
+        // Reset subagent_target to None -> delegated work falls back to orchestrator model.
+        let reset = subagent_target_setting(
+            State(state.clone()),
+            Path(chat.id),
+            Json(SubagentTargetSetting { target: None }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(reset.subagent_target.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approval_cards_notify_without_timer_and_survive_main_chat_free_text() {
+        let dir = std::env::temp_dir().join(format!("ace-approval-vis-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let script = r#"prompt="$1"
+current=$(printf '%s\n' "$prompt" | awk '/^(Current user|User) message:$/{found=1; buf=""; next} found{buf=buf $0 "\n"} END{printf "%s", buf}')
+case "$current" in
+  *"Offer untimed approval"*)
+    printf 'Progress line from earlier.\n\nFinished work.\n\n```ace-ui\n{"kind":"decision","title":"Ship v70 to Fold?","options":[{"name":"Commit only","recommended":true},{"name":"Install on Fold","requires_approval":true}]}\n```\n' ;;
+  *"Offer timed approval"*)
+    printf '```ace-ui\n{"kind":"decision","requires_approval":true,"title":"Install staged build?","options":[{"name":"Install now","recommended":true,"requires_approval":true,"recommended_summary":"Install on Fold only."},{"name":"Leave as is"}]}\n```\n' ;;
+  *)
+    printf 'Status reply.\n' ;;
+esac"#;
+
+        let state =
+            AppState::initialize(&dir.join("test.db"), 0, dir.display().to_string(), None).unwrap();
+        let launcher = serde_json::from_value(json!({
+            "provider": "custom",
+            "label": "Approval Fixture",
+            "command": ["/bin/sh", "-c", script, "approval-fixture"]
+        }))
+        .unwrap();
+        state.launchers.lock().insert("approval-fixture".into(), launcher);
+        let target: ChatTarget = serde_json::from_value(json!({
+            "provider": "custom",
+            "launcher": "approval-fixture"
+        }))
+        .unwrap();
+        let chat = create(
+            State(state.clone()),
+            Json(
+                serde_json::from_value(json!({
+                    "workspace_id": state.scratch_id,
+                    "provider": "custom",
+                    "launcher": "approval-fixture",
+                    "title": "Main ACE agent",
+                    "completion_check": false,
+                    "assumed_intent": { "enabled": false, "timeout_minutes": 15 }
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .0;
+        let wait_idle = |state: Arc<AppState>, chat_id: Uuid| async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let active = state
+                        .chat_runs
+                        .lock()
+                        .keys()
+                        .any(|(cid, _)| *cid == chat_id);
+                    if !active {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("chat did not become idle");
+        };
+
+        // 1. Untimed approval card emits ChatFinished with requires_approval + card title
+        // (not the earlier progress line) and survives an untargeted free-text status check.
+        let mut events = state.events.subscribe();
+        let res = dispatch_turn(
+            state.clone(),
+            chat.id,
+            Send {
+                workspace_id: None,
+                target: target.clone(),
+                request_id: Uuid::new_v4(),
+                text: "Offer untimed approval".into(),
+                answer_to: None,
+                dictated: false,
+                task_id: None,
+                new_task: true,
+                replace_message_id: None,
+            },
+        )
+        .unwrap();
+        let approval_id = res["message_id"].as_i64().unwrap();
+        let _ = wait_idle(state.clone(), chat.id).await;
+
+        let mut finished_evt = None;
+        while let Ok(evt) = events.try_recv() {
+            if let ServerEvent::ChatFinished {
+                message_id,
+                turn_done: true,
+                needs_input,
+                requires_approval,
+                summary,
+                ..
+            } = evt
+                && message_id == approval_id
+            {
+                finished_evt = Some((needs_input, requires_approval, summary));
+            }
+        }
+        let (ni, ra, sum) = finished_evt.expect("expected ChatFinished event");
+        assert!(ni, "expected needs_input=true on ChatFinished");
+        assert!(ra, "expected requires_approval=true on ChatFinished");
+        assert_eq!(sum.as_deref(), Some("Approval needed: Ship v70 to Fold?"));
+
+        // Sending an untargeted main-chat status check must preserve the open approval card.
+        dispatch_turn(
+            state.clone(),
+            chat.id,
+            Send {
+                workspace_id: None,
+                target: target.clone(),
+                request_id: Uuid::new_v4(),
+                text: "Where are we up to?".into(),
+                answer_to: None,
+                dictated: false,
+                task_id: None,
+                new_task: false,
+                replace_message_id: None,
+            },
+        )
+        .unwrap();
+        let _ = wait_idle(state.clone(), chat.id).await;
+        let after_status = find(&state, chat.id).unwrap();
+        assert_eq!(
+            after_status.attention,
+            Some(ace_protocol::ChatAttention::NeedsInput)
+        );
+        assert_eq!(after_status.pending_inputs.len(), 1);
+        assert_eq!(after_status.pending_inputs[0].message_id, approval_id);
+        assert!(after_status.pending_inputs[0].requires_approval);
+        assert!(after_status.pending_inputs[0].superseded);
+        state.store.dismiss_needs_input(chat.id, None).unwrap();
+
+        // 2. Armed approval countdown interrupted by untargeted free-text cancels the timer
+        // for safety, while keeping the approval card open for manual choice or dismissal.
+        state
+            .store
+            .set_assumed_intent(
+                chat.id,
+                &AssumedIntentConfig {
+                    enabled: true,
+                    timeout_minutes: 15,
+                },
+            )
+            .unwrap();
+        let timed = dispatch_turn(
+            state.clone(),
+            chat.id,
+            Send {
+                workspace_id: None,
+                target: target.clone(),
+                request_id: Uuid::new_v4(),
+                text: "Offer timed approval".into(),
+                answer_to: None,
+                dictated: false,
+                task_id: None,
+                new_task: true,
+                replace_message_id: None,
+            },
+        )
+        .unwrap();
+        let timed_id = timed["message_id"].as_i64().unwrap();
+        let _ = wait_idle(state.clone(), chat.id).await;
+        assert_eq!(
+            find(&state, chat.id)
+                .unwrap()
+                .pending_clarification
+                .as_ref()
+                .map(|p| (p.message_id, p.approved)),
+            Some((timed_id, true))
+        );
+        dispatch_turn(
+            state.clone(),
+            chat.id,
+            Send {
+                workspace_id: None,
+                target: target.clone(),
+                request_id: Uuid::new_v4(),
+                text: "Wait, what changed in this build?".into(),
+                answer_to: None,
+                dictated: false,
+                task_id: None,
+                new_task: false,
+                replace_message_id: None,
+            },
+        )
+        .unwrap();
+        let _ = wait_idle(state.clone(), chat.id).await;
+        let after_interrupt = find(&state, chat.id).unwrap();
+        assert!(
+            after_interrupt.pending_clarification.is_none(),
+            "free-text reply must cancel auto-approval countdown"
+        );
+        assert_eq!(
+            after_interrupt
+                .pending_inputs
+                .iter()
+                .map(|p| p.message_id)
+                .collect::<Vec<_>>(),
+            vec![timed_id],
+            "interrupted approval card must remain open instead of collapsing to Answered"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_subagent_approval_escalates_approves_denies_and_revokes_on_stop() {
+        let dir = std::env::temp_dir().join(format!("ace-live-approve-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let state =
+            AppState::initialize(&dir.join("test.db"), 0, dir.display().to_string(), None).unwrap();
+
+        let started = dir.join("worker-started");
+        let release = dir.join("worker-release");
+        let orch_script = r#"prompt="$1"
+        case "$prompt" in
+            *"answering a live read-only question"*)
+                marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_ORCH_ESCALATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                printf '%s User never stated whether v1 format may be dropped.\n' "$marker" ;;
+            *) echo "ok" ;;
+        esac"#;
+        let worker_script = format!(
+            r#": > '{started}'
+            i=0
+            while [ ! -f '{release}' ] && [ "$i" -lt 400 ]; do
+                sleep 0.02
+                i=$((i + 1))
+            done
+            echo "worker finished""#,
+            started = started.display(),
+            release = release.display(),
+        );
+        for (id, script) in [("orch", orch_script), ("worker", worker_script.as_str())] {
+            let launcher = serde_json::from_value(json!({
+                "provider": "custom",
+                "label": id,
+                "command": ["/bin/sh", "-c", script, id],
+            }))
+            .unwrap();
+            state.launchers.lock().insert(id.into(), launcher);
+        }
+        let orch_target: ChatTarget =
+            serde_json::from_value(json!({"provider": "custom", "launcher": "orch"})).unwrap();
+        let worker_target: ChatTarget =
+            serde_json::from_value(json!({"provider": "custom", "launcher": "worker"})).unwrap();
+        let chat = create(
+            State(state.clone()),
+            Json(
+                serde_json::from_value(json!({
+                    "workspace_id": state.scratch_id,
+                    "provider": "custom",
+                    "launcher": "orch",
+                    "subagent_target": worker_target,
+                    "completion_check": false
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        let mut events = state.events.subscribe();
+        let held = dispatch_turn(
+            state.clone(),
+            chat.id,
+            Send {
+                workspace_id: None,
+                target: orch_target.clone(),
+                request_id: Uuid::new_v4(),
+                text: "Hold for live approvals".into(),
+                answer_to: None,
+                dictated: false,
+                task_id: None,
+                new_task: true,
+                replace_message_id: None,
+            },
+        )
+        .unwrap();
+        let task_id: Uuid = serde_json::from_value(held["task_id"].clone()).unwrap();
+        let msg_id = held["message_id"].as_i64().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !started.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 1. Orchestrator runs, isn't sure -> emits escalate_marker -> creates live SubagentApproval!
+        let q1 = orchestrator_query(
+            State(state.clone()),
+            Path(chat.id),
+            Json(OrchestratorQuery {
+                question: "Should I drop compatibility with v1 config files?".into(),
+                task_id: Some(task_id),
+                title: Some("Drop v1 config?".into()),
+                detail: Some("Removes legacy parser".into()),
+                approval: false,
+                escalate_to_user: true,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(q1["action"], "pending_user");
+        let app1: Uuid = serde_json::from_value(q1["approval_id"].clone()).unwrap();
+        let live_chat = find(&state, chat.id).unwrap();
+        assert_eq!(live_chat.subagent_approvals.len(), 1);
+        assert_eq!(live_chat.subagent_approvals[0].id, app1);
+        assert_eq!(live_chat.subagent_approvals[0].title, "Drop v1 config?");
+        assert!(
+            live_chat.subagent_approvals[0]
+                .orchestrator_note
+                .as_deref()
+                .unwrap()
+                .contains("never stated")
+        );
+
+        // Verify ChatSubagentApprovalRequested event was broadcast.
+        let mut saw_evt = false;
+        while let Ok(evt) = events.try_recv() {
+            if let ServerEvent::ChatSubagentApprovalRequested { id, task_id: tid, .. } = evt
+                && id == app1
+                && tid == task_id
+            {
+                saw_evt = true;
+            }
+        }
+        assert!(saw_evt, "expected ChatSubagentApprovalRequested event");
+
+        // Archiving is blocked while a live subagent approval is pending.
+        assert_eq!(
+            archive_setting(
+                State(state.clone()),
+                Path(chat.id),
+                Json(ArchiveSetting { archived: true }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::CONFLICT
+        );
+
+        // Concurrent long-poll wakes immediately when user approves with guidance note.
+        let poll_state = state.clone();
+        let poll_chat = chat.id;
+        let poll_handle = tokio::spawn(async move {
+            let res = poll_subagent_approval(
+                State(poll_state),
+                Path((poll_chat, app1)),
+                Query(PollSubagentApprovalQuery {
+                    task_id: Some(task_id),
+                    wait_ms: 5_000,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(res.into_body(), 65536).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let after_approve = decide_subagent_approval(
+            State(state.clone()),
+            Path((chat.id, app1)),
+            Json(DecideSubagentApproval {
+                decision: SubagentDecision::Approve,
+                note: Some("Yes, log a deprecation warning".into()),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(after_approve.subagent_approvals.is_empty());
+
+        let polled = poll_handle.await.unwrap();
+        assert_eq!(polled["action"], "approved");
+        assert_eq!(polled["approved"], true);
+        assert_eq!(polled["note"], "Yes, log a deprecation warning");
+
+        // Replaying the same approval returns 409 Conflict.
+        assert_eq!(
+            decide_subagent_approval(
+                State(state.clone()),
+                Path((chat.id, app1)),
+                Json(DecideSubagentApproval {
+                    decision: SubagentDecision::Deny,
+                    note: None,
+                }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::CONFLICT
+        );
+
+        // 2. Explicit approval request -> user denies with reason.
+        let q2 = orchestrator_query(
+            State(state.clone()),
+            Path(chat.id),
+            Json(OrchestratorQuery {
+                question: "Can I delete old backups?".into(),
+                task_id: Some(task_id),
+                title: Some("Delete backups?".into()),
+                detail: None,
+                approval: true,
+                escalate_to_user: true,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(q2["action"], "pending_user");
+        let app2: Uuid = serde_json::from_value(q2["approval_id"].clone()).unwrap();
+        let _ = decide_subagent_approval(
+            State(state.clone()),
+            Path((chat.id, app2)),
+            Json(DecideSubagentApproval {
+                decision: SubagentDecision::Deny,
+                note: Some("Keep them until Friday".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let deny_res = poll_subagent_approval(
+            State(state.clone()),
+            Path((chat.id, app2)),
+            Query(PollSubagentApprovalQuery {
+                task_id: Some(task_id),
+                wait_ms: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let deny_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(deny_res.into_body(), 65536).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(deny_json["action"], "denied");
+        assert_eq!(deny_json["approved"], false);
+        assert_eq!(deny_json["note"], "Keep them until Friday");
+
+        // 3. Stopping the task immediately revokes any pending approval and rejects late decisions.
+        let q3 = orchestrator_query(
+            State(state.clone()),
+            Path(chat.id),
+            Json(OrchestratorQuery {
+                question: "Can I push branch?".into(),
+                task_id: Some(task_id),
+                title: None,
+                detail: None,
+                approval: true,
+                escalate_to_user: true,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let app3: Uuid = serde_json::from_value(q3["approval_id"].clone()).unwrap();
+        assert_eq!(find(&state, chat.id).unwrap().subagent_approvals.len(), 1);
+        stop(
+            State(state.clone()),
+            Path(chat.id),
+            Json(Stop {
+                message_id: msg_id,
+                queued_only: false,
+                active_only: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(find(&state, chat.id).unwrap().subagent_approvals.is_empty());
+        assert_eq!(
+            decide_subagent_approval(
+                State(state.clone()),
+                Path((chat.id, app3)),
+                Json(DecideSubagentApproval {
+                    decision: SubagentDecision::Approve,
+                    note: None,
+                }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::CONFLICT
+        );
+        let cancel_res = poll_subagent_approval(
+            State(state.clone()),
+            Path((chat.id, app3)),
+            Query(PollSubagentApprovalQuery {
+                task_id: Some(task_id),
+                wait_ms: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let cancel_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(cancel_res.into_body(), 65536).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cancel_json["action"], "cancelled");
+
+        std::fs::write(&release, "").unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if !state.chat_runs.lock().keys().any(|(cid, _)| *cid == chat.id) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loop_intent_omits_empty_boilerplate_and_emits_only_with_repeated_choices() {
+        let db = ace_core::store::AceStore::open_in_memory().unwrap();
+        let target: ChatTarget =
+            serde_json::from_value(json!({"provider":"codex","mode":"dontAsk"})).unwrap();
+        let chat: Chat = serde_json::from_value(json!({
+            "id": Uuid::new_v4(),
+            "title": "Loop intent",
+            "provider": "codex",
+            "mode": "dontAsk",
+            "workspace_path": ".",
+            "updated_at": Utc::now(),
+            "completion_check": true
+        }))
+        .unwrap();
+        db.create_chat(&chat).unwrap();
+        db.set_assumed_intent(
+            chat.id,
+            &AssumedIntentConfig {
+                enabled: true,
+                timeout_minutes: 15,
+            },
+        )
+        .unwrap();
+        // With no repeated choices yet, loop_intent must emit zero boilerplate.
+        assert!(loop_intent(&db, chat.id).is_empty());
+
+        let seed = |request: &str, answer: &str| {
+            let id = db
+                .start_turn(chat.id, &target, Uuid::new_v4(), request)
+                .unwrap();
+            db.append_reply(id, answer).unwrap();
+            db.finish_reply(id, ReplyStatus::Completed, None).unwrap();
+        };
+        let card = r#"```ace-ui
+{"kind":"decision","title":"Layout","options":[{"name":"Compact"},{"name":"Detailed"}]}
+```"#;
+        for _ in 0..2 {
+            seed("Format report", card);
+            seed("Go with Compact.", "Done");
+        }
+        let intent_text = loop_intent(&db, chat.id);
+        assert!(intent_text.contains("[ACE Assumed Intent — loop]"));
+        assert!(intent_text.contains("Compact"));
+        assert!(!intent_text.ends_with('\n'));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn continuations_and_checks_deduplicate_prompts_and_dictated_loop_goal_stays_clean() {
+        let dir = std::env::temp_dir().join(format!("ace-dedup-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let state =
+            AppState::initialize(&dir.join("test.db"), 0, dir.display().to_string(), None).unwrap();
+        let check_dump = dir.join("check.prompt");
+        let cont_dump = dir.join("cont.prompt");
+        let orch_script = format!(
+            r#"prompt="$1"
+            case "$prompt" in
+                *"ACE completion check:"*)
+                    printf '%s' "$prompt" > '{check_dump}'
+                    marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_ORCH_CONTINUE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                    if printf '%s' "$prompt" | grep -q "GAP_ONCE"; then
+                        printf '%s\nAdd the missing unit test for edge cases.\n' "$marker"
+                    else
+                        echo "All verified."
+                    fi ;;
+                *) echo "orch ok" ;;
+            esac"#,
+            check_dump = check_dump.display(),
+        );
+        let worker_script = format!(
+            r#"prompt="$1"
+            current=$(printf '%s\n' "$prompt" | awk '/^(Current user|User) message:$/{{found=1; buf=""; next}} found{{buf=buf $0 "\n"}} END{{printf "%s", buf}}')
+            case "$current" in
+                *"Orchestrator review & instructions:"*)
+                    printf '%s' "$prompt" > '{cont_dump}'
+                    echo "Finished with edge case test." ;;
+                *) echo "GAP_ONCE initial draft" ;;
+            esac"#,
+            cont_dump = cont_dump.display(),
+        );
+        for (id, script) in [("orch", orch_script.as_str()), ("worker", worker_script.as_str())] {
+            let launcher = serde_json::from_value(json!({
+                "provider": "custom",
+                "label": id,
+                "command": ["/bin/sh", "-c", script, id],
+            }))
+            .unwrap();
+            state.launchers.lock().insert(id.into(), launcher);
+        }
+        let orch_target: ChatTarget =
+            serde_json::from_value(json!({"provider":"custom","launcher":"orch"})).unwrap();
+        let worker_target: ChatTarget =
+            serde_json::from_value(json!({"provider":"custom","launcher":"worker"})).unwrap();
+        let chat = create(
+            State(state.clone()),
+            Json(
+                serde_json::from_value(json!({
+                    "workspace_id": state.scratch_id,
+                    "provider": "custom",
+                    "launcher": "orch",
+                    "subagent_target": worker_target,
+                    "completion_check": true,
+                    "assumed_intent": { "enabled": true, "timeout_minutes": 15 }
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        let req = Uuid::new_v4();
+        dispatch_turn(
+            state.clone(),
+            chat.id,
+            Send {
+                workspace_id: None,
+                target: orch_target.clone(),
+                request_id: req,
+                text: "UNIQUE_USER_SCOPE_TOKEN implement parser".into(),
+                answer_to: None,
+                dictated: true,
+                task_id: None,
+                new_task: true,
+                replace_message_id: None,
+            },
+        )
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if !state.chat_runs.lock().keys().any(|(cid, _)| *cid == chat.id) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let check_prompt = std::fs::read_to_string(&check_dump).unwrap();
+        assert!(!check_prompt.contains("You are the ACE task subagent"));
+        assert!(!check_prompt.contains("[ACE Assumed Intent"));
+        assert!(!check_prompt.contains("[ACE tools]"));
+        assert!(check_prompt.contains("ACE completion check:"));
+
+        let cont_prompt = std::fs::read_to_string(&cont_dump).unwrap();
+        // Original user request appears once (in history), not duplicated into Current user message.
+        assert_eq!(cont_prompt.matches("UNIQUE_USER_SCOPE_TOKEN").count(), 1);
+        // Orchestrator review appears once (in Current user message), not duplicated in history.
+        assert_eq!(
+            cont_prompt.matches("Add the missing unit test for edge cases.").count(),
+            1
+        );
+        // Typed orchestrator continuation must not inject speech-to-text hint.
+        assert!(!cont_prompt.contains("[ACE dictation]"));
+
+        // Direct-start loop from a dictated message must not bake DICTATION_HINT into goal.
+        let loop_chat = create(
+            State(state.clone()),
+            Json(
+                serde_json::from_value(json!({
+                    "workspace_id": state.scratch_id,
+                    "provider": "custom",
+                    "launcher": "worker",
+                    "completion_check": false
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .0;
+        let lc: ChatLoopConfig = serde_json::from_value(json!({
+            "methodology": "ralph_perpetual",
+            "clarify_before_run": false,
+            "infinite": false,
+            "max_iterations": 1,
+            "verify_command": "true"
+        }))
+        .unwrap();
+        state.store.set_chat_loop(loop_chat.id, Some(&lc)).unwrap();
+        let res = dispatch_turn(
+            state.clone(),
+            loop_chat.id,
+            Send {
+                workspace_id: None,
+                target: worker_target,
+                request_id: Uuid::new_v4(),
+                text: "Keep tests green".into(),
+                answer_to: None,
+                dictated: true,
+                task_id: None,
+                new_task: false,
+                replace_message_id: None,
+            },
+        )
+        .unwrap();
+        let loop_id: Uuid = serde_json::from_value(res["loop_id"].clone()).unwrap();
+        let lp = state
+            .loops
+            .list()
+            .into_iter()
+            .find(|l| l.id == loop_id)
+            .unwrap();
+        assert_eq!(lp.config.goal, "Keep tests green");
+        assert!(!lp.config.goal.contains("[ACE dictation]"));
+        let noop: ace_loops::engine::LoopEventCallback = Arc::new(|_| {});
+        let _ = state.loops.stop(loop_id, &noop);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 #[derive(Deserialize)]
 struct Stop {
@@ -4587,10 +8031,20 @@ async fn stop(
     if req.queued_only || active.is_none() && req.active_only {
         return Err(err(StatusCode::CONFLICT, "That task is no longer running"));
     }
-    if let Some((_, run)) = active
+    if let Some(((_, key), run)) = active
         && let Some(tx) = run.cancel.take()
     {
+        let _ = run.stop_signal.send(true);
+        run.waiting_approval = None;
+        let _ = run.idle_paused.send(false);
         let _ = tx.send(());
+        if let RunId::Task(task_id) = *key
+            && s.subagent_approvals
+                .cancel_for_task(id, task_id, "Task stopped by user.")
+            && let Ok(updated) = find(&s, id)
+        {
+            announce(&s, &updated);
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }

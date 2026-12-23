@@ -4,7 +4,10 @@ mod nat_pmp;
 
 use crate::{
     chats::{App, Error, bad, internal},
-    peer::{Call, dispatch},
+    peer::{
+        Call, EventQueue, Focus, Inbound, MAX_READS, MAX_WAITING, dispatch, pop_next_read,
+        should_deliver_event,
+    },
     server::user_routes,
     state::AppState,
 };
@@ -16,10 +19,15 @@ use ace_protocol::{PairingInfo, ServerEvent};
 use anyhow::{Context, Result, ensure};
 use axum::{Json, extract::State};
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{
+    SinkExt, StreamExt,
+    future::{AbortHandle, abortable},
+    stream::FuturesUnordered,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, VecDeque},
     fs,
     io::Write,
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
@@ -40,7 +48,7 @@ use tokio_rustls::{
         pki_types::{CertificateDer, PrivatePkcs8KeyDer},
     },
 };
-use tokio_util::codec::LengthDelimitedCodec;
+use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
 #[derive(Default, Clone, Serialize)]
 pub struct Status {
@@ -590,17 +598,18 @@ async fn session(state: Arc<AppState>, tls: TlsAcceptor, tcp: TcpStream) -> Resu
     // Keep receive allocations small even when a history page is large.
     let stream = socket.into_inner();
     let (reader, writer) = tokio::io::split(stream);
-    let mut recv = LengthDelimitedCodec::builder()
+    let recv = LengthDelimitedCodec::builder()
         .max_frame_length(512 * 1024)
         .new_read(reader);
     let mut send = LengthDelimitedCodec::builder()
         .max_frame_length(16 * 1024 * 1024 + 1024)
         .new_write(writer);
-    let mut events = state.events.subscribe();
+    let events = state.events.subscribe();
     let hello = ServerEvent::Hello {
         version: env!("CARGO_PKG_VERSION").into(),
         hardware: state.hardware.clone(),
         voice: state.voice.config(),
+        transport_controls: true,
     };
     let routes = user_routes()
         .layer(axum::Extension(crate::pairing::Access(Some(key.clone()))))
@@ -610,20 +619,10 @@ async fn session(state: Arc<AppState>, tls: TlsAcceptor, tcp: TcpStream) -> Resu
         send.send(Bytes::from_static(br#"{"ready":true}"#)).await?;
         let _connected = Connected::register(&state, peer);
         send.send(Bytes::from(serde_json::to_vec(&hello)?)).await?;
-        loop {
-            let payload = tokio::select! {
-                frame=recv.next()=>{
-                    let Some(frame)=frame else {break};
-                    let frame=frame?;
-                    let call:Call=serde_json::from_slice(&frame)?;
-                    ensure!(state.store.device_valid(&key),"Revoked");
-                    dispatch(routes.clone(),call).await?
-                }
-                event=events.recv()=>serde_json::to_vec(&event?)?,
-            };
-            timeout(Duration::from_secs(15), send.send(Bytes::from(payload))).await??;
-        }
-        Ok::<_, anyhow::Error>(())
+        exchange(recv, send, routes, events, || {
+            state.store.device_valid(&key)
+        })
+        .await
     };
     tokio::pin!(session);
     loop {
@@ -636,9 +635,195 @@ async fn session(state: Arc<AppState>, tls: TlsAcceptor, tcp: TcpStream) -> Resu
     }
 }
 
+async fn exchange(
+    mut recv: FramedRead<impl tokio::io::AsyncRead + Unpin, LengthDelimitedCodec>,
+    mut send: FramedWrite<impl tokio::io::AsyncWrite + Unpin, LengthDelimitedCodec>,
+    routes: axum::Router,
+    mut events: tokio::sync::broadcast::Receiver<ServerEvent>,
+    authorized: impl Fn() -> bool,
+) -> Result<()> {
+    // A model lookup, history long poll or TTS request can take seconds.
+    // RPC IDs let those replies arrive later. Keep writes inline and ordered,
+    // reserve read slots for chat navigation, support cancellation/focus, and
+    // drop all queued work with the session on disconnect or revocation.
+    let mut reads = FuturesUnordered::new();
+    let mut active_reads: HashMap<u32, AbortHandle> = HashMap::new();
+    let mut active_heavy: usize = 0;
+    let mut waiting: VecDeque<Call> = VecDeque::new();
+    let mut event_queue = EventQueue::default();
+    let mut focus: Option<Focus> = None;
+    loop {
+        while reads.len() < MAX_READS {
+            let Some(call) = pop_next_read(&mut waiting, active_heavy) else {
+                break;
+            };
+            ensure!(authorized(), "Revoked");
+            let id = call.id;
+            let heavy = call.is_heavy();
+            if heavy {
+                active_heavy += 1;
+            }
+            let routes_clone = routes.clone();
+            let (fut, handle) = abortable(async move { dispatch(routes_clone, call).await });
+            active_reads.insert(id, handle);
+            reads.push(async move { (id, heavy, fut.await) });
+        }
+        let payload = if let Some(event) = event_queue.pop_front() {
+            serde_json::to_vec(&event)?
+        } else {
+            tokio::select! {
+                frame = recv.next(), if waiting.len() < MAX_WAITING => {
+                    let Some(frame) = frame else { break };
+                    match serde_json::from_slice::<Inbound>(&frame?)? {
+                        Inbound::Focus { focus: next_focus } => {
+                            event_queue.prune_for_focus(&next_focus);
+                            focus = Some(next_focus);
+                            continue;
+                        }
+                        Inbound::Cancel { cancel } => {
+                            waiting.retain(|c| c.id != cancel);
+                            if let Some(handle) = active_reads.remove(&cancel) {
+                                handle.abort();
+                            }
+                            continue;
+                        }
+                        Inbound::Call(call) => {
+                            if call.independent_read() {
+                                waiting.push_back(call);
+                                continue;
+                            }
+                            ensure!(authorized(), "Revoked");
+                            dispatch(routes.clone(), call).await?
+                        }
+                    }
+                }
+                Some((id, heavy, outcome)) = reads.next(), if !reads.is_empty() => {
+                    if heavy {
+                        active_heavy = active_heavy.saturating_sub(1);
+                    }
+                    let still_active = active_reads.remove(&id).is_some();
+                    match outcome {
+                        Ok(reply) => {
+                            let bytes = reply?;
+                            if still_active {
+                                bytes
+                            } else {
+                                continue;
+                            }
+                        }
+                        Err(_) => continue,
+                    }
+                }
+                evt = events.recv() => {
+                    match evt {
+                        Ok(event) => {
+                            if should_deliver_event(&event, focus.as_ref()) {
+                                event_queue.push(event);
+                            }
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::debug!("Direct TLS event stream lagged by {skipped} events; resyncing");
+                            event_queue.on_lagged();
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        };
+        timeout(Duration::from_secs(15), send.send(Bytes::from(payload))).await??;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_decisions_pass_slow_reads_and_keep_write_order() {
+        use axum::routing::{get, post};
+        use serde_json::{Value, json};
+        use tokio::sync::Notify;
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let slow = {
+            let started = started.clone();
+            let release = release.clone();
+            move || async move {
+                started.notify_one();
+                release.notified().await;
+                Json(json!({"done":true}))
+            }
+        };
+        let decide = |Json(body): Json<Value>| async move {
+            if body["answer_to"] == 1 {
+                tokio::task::yield_now().await;
+            }
+            Json(body)
+        };
+        let routes = axum::Router::new()
+            .route("/api/providers/test/models", get(slow.clone()))
+            .route("/api/voice/speak", post(slow.clone()))
+            .route("/api/chats/test/messages", get(slow).post(decide));
+        let (_events, rx) = tokio::sync::broadcast::channel(4);
+        let (server, client) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(server);
+        let pump = exchange(
+            LengthDelimitedCodec::builder().new_read(reader),
+            LengthDelimitedCodec::builder().new_write(writer),
+            routes,
+            rx,
+            || true,
+        );
+        let client = async move {
+            let mut socket = LengthDelimitedCodec::builder().new_framed(client);
+            let send = |id, method: &str, path: &str| {
+                Bytes::from(
+                    json!({"id":id, "method":method, "path":path, "body":{"answer_to":id}})
+                        .to_string(),
+                )
+            };
+            for (method, path) in [
+                ("GET", "providers/test/models"),
+                ("POST", "voice/speak"),
+                ("GET", "chats/test/messages?wait_ms=20000"),
+            ] {
+                socket.send(send(10, method, path)).await?;
+                started.notified().await;
+                for id in [1, 2] {
+                    socket.send(send(id, "POST", "chats/test/messages")).await?;
+                }
+                for id in [1, 2] {
+                    let reply: Value = serde_json::from_slice(&socket.next().await.unwrap()?)?;
+                    assert_eq!(
+                        reply,
+                        json!({"id":id, "status":200, "body":{"answer_to":id}})
+                    );
+                }
+                release.notify_one();
+                let reply: Value = serde_json::from_slice(&socket.next().await.unwrap()?)?;
+                assert_eq!(reply["id"], 10);
+            }
+            // Disconnect with an outstanding read. The session must exit
+            // without waiting for that read or carrying it into a reconnect.
+            socket
+                .send(send(11, "GET", "providers/test/models"))
+                .await?;
+            started.notified().await;
+            drop(socket);
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(2), async {
+            tokio::try_join!(pump, client)
+        })
+        .await
+        .expect("decision blocked by a slow RPC")
+        .unwrap();
+    }
+
     #[test]
     fn classify_direct_peers_on_dual_stack_sockets() {
         for ip in [
@@ -696,5 +881,118 @@ mod tests {
         assert!(db.device_valid(&key));
         db.revoke(db.devices().unwrap()[0].id).unwrap();
         assert!(authenticate(&db, login("1")).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_cancel_focus_and_lag_recovery_keep_session_alive() {
+        use axum::routing::get;
+        use serde_json::{Value, json};
+        use tokio::sync::Notify;
+
+        let started = Arc::new(Notify::new());
+        let slow = {
+            let started = started.clone();
+            move || async move {
+                started.notify_one();
+                std::future::pending::<()>().await;
+                Json(json!({"never": true}))
+            }
+        };
+        let fast = || async { Json(json!({"ok": true})) };
+        let routes = axum::Router::new()
+            .route("/api/chats/slow/messages", get(slow))
+            .route("/api/chats/fast/messages", get(fast));
+        let (events_tx, events_rx) = tokio::sync::broadcast::channel(4);
+        let (server, client) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(server);
+        let pump = exchange(
+            LengthDelimitedCodec::builder().new_read(reader),
+            LengthDelimitedCodec::builder().new_write(writer),
+            routes,
+            events_rx,
+            || true,
+        );
+        let focused = uuid::Uuid::new_v4();
+        let background = uuid::Uuid::new_v4();
+        let client_task = async move {
+            let mut socket = LengthDelimitedCodec::builder().new_framed(client);
+            // Set focus to `focused` chat so `background` deltas are dropped.
+            socket
+                .send(Bytes::from(
+                    json!({"focus": {"chat_id": focused, "terminal_id": null}}).to_string(),
+                ))
+                .await?;
+            // Start a stuck read, then cancel it and verify a fast read completes immediately.
+            socket
+                .send(Bytes::from(
+                    json!({"id": 1, "method": "GET", "path": "chats/slow/messages"}).to_string(),
+                ))
+                .await?;
+            started.notified().await;
+            socket
+                .send(Bytes::from(json!({"cancel": 1}).to_string()))
+                .await?;
+            socket
+                .send(Bytes::from(
+                    json!({"id": 2, "method": "GET", "path": "chats/fast/messages"}).to_string(),
+                ))
+                .await?;
+            let reply: Value = serde_json::from_slice(&socket.next().await.unwrap()?)?;
+            assert_eq!(reply, json!({"id": 2, "status": 200, "body": {"ok": true}}));
+
+            // Background delta must be filtered out; focused delta arrives.
+            let _ = events_tx.send(ServerEvent::ChatDelta {
+                chat_id: background,
+                message_id: 99,
+                offset: 0,
+                text: "ignored".into(),
+                progress: None,
+            });
+            let _ = events_tx.send(ServerEvent::ChatDelta {
+                chat_id: focused,
+                message_id: 100,
+                offset: 0,
+                text: "delivered".into(),
+                progress: None,
+            });
+            let evt: Value = serde_json::from_slice(&socket.next().await.unwrap()?)?;
+            assert_eq!(evt["type"], "chat_delta");
+            assert_eq!(evt["text"], "delivered");
+
+            // Overflow the 4-slot broadcast channel to force RecvError::Lagged.
+            // Session must survive and emit chat_catalog_changed instead of dying.
+            for i in 0..16 {
+                let _ = events_tx.send(ServerEvent::ChatDelta {
+                    chat_id: focused,
+                    message_id: 100,
+                    offset: i,
+                    text: "x".into(),
+                    progress: None,
+                });
+            }
+            socket
+                .send(Bytes::from(
+                    json!({"id": 3, "method": "GET", "path": "chats/fast/messages"}).to_string(),
+                ))
+                .await?;
+            let mut saw_reply = false;
+            for _ in 0..10 {
+                let frame: Value = serde_json::from_slice(&socket.next().await.unwrap()?)?;
+                if frame["id"] == 3 {
+                    assert_eq!(frame["status"], 200);
+                    saw_reply = true;
+                    break;
+                }
+            }
+            assert!(saw_reply, "session must remain alive after broadcast lag");
+            drop(socket);
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::try_join!(pump, client_task)
+        })
+        .await
+        .expect("cancel/focus/lag test timed out")
+        .unwrap();
     }
 }

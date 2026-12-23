@@ -1,4 +1,5 @@
 const paths = {
+  tasks: "M4 6h.4M4 12h.4M4 18h.4M9 6h12M9 12h12M9 18h12",
   mail: "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z M3 7l9 6 9-6",
   mailOpen: "M2 9l10-7 10 7v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z M2 9l10 6 10-6",
   needs_input: "M13.5 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0 M3 20v-1a6 5 0 0 1 6-5h2a6 5 0 0 1 6 5v1 M20 5v5 M20 13v.2",
@@ -20,6 +21,7 @@ const paths = {
   file: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6",
   attach: "M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48",
   down: "M6 9l6 6 6-6",
+  toBottom: "M12 3v13 M6 10l6 6 6-6 M5 21h14",
   chevronLeft: "M15 6l-6 6 6 6",
   chevronRight: "M9 6l6 6-6 6",
   check: "M5 12.5l4.5 4.5L19 7.5",
@@ -49,6 +51,8 @@ const paths = {
   calendar: "M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM8 3v4M16 3v4M3 10h18M8 15h3",
   cpu: "M5 5h14v14H5zM9 9h6v6H9zM9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3",
   copy: "M8 8h12v13H8zM4 16H3V3h12v1",
+  archive: "M3 4h18v4H3z M5 8v11a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8 M10 12h4",
+  restore: "M3 4h18v4H3z M5 8v11a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8 M12 17v-5 M9.5 14.5L12 12l2.5 2.5",
 };
 export const icon = (key) =>
   '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="' +

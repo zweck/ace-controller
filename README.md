@@ -2,7 +2,7 @@
 
 ACE is a Rust host for coding agents with a browser interface and an Android client. Choose a workspace, start a context and switch providers mid-chat. ACE connects your devices to your own computer.
 
-**[Set up Linux, macOS and Android](deploy/START.md)** · [Provider configuration examples](deploy/providers.example.json)
+**[Set up Linux, macOS and Android](deploy/START.md)** · [Install on iPhone or iPad](#iphone-and-ipad-web-app) · [Provider configuration examples](deploy/providers.example.json)
 
 ## Build from source
 
@@ -19,9 +19,9 @@ Open [localhost](http://127.0.0.1:7070/). The daemon defaults to the current dir
 
 Each workspace has its own **Contexts** list. A context is a saved chat with its own transcript, draft and agent selection. Tap any workspace to show or hide its contexts and terminals without leaving your chat. You can keep several workspaces expanded. ACE remembers each choice on the device. Select a context or use the new context or terminal button under a workspace to work in that folder. On phones, swipe right to open the sidebar and left to close it. The sidebar stays open on wide screens.
 
-**Desktop updates.** After a host update, a desktop tab checks whether the interface files changed. It refreshes once the tab is visible and ACE has been idle for 12 seconds. It waits for tasks, running loops, terminals, voice sessions, open editors and unsent attachments. Your context, draft and follow-up recipient are restored without sending anything. If another tab has changed the saved context or draft, the first tab stays open. Tabs from before this feature need one manual reload after installation.
+**Web updates.** After a host update, the desktop tab or HTTPS web app checks whether the interface files changed. It refreshes once visible and idle for 12 seconds. It waits for tasks, running loops, terminals, voice sessions, open editors and unsent attachments. Your context, draft and follow-up recipient are restored without sending anything. If another tab has changed the saved context or draft, the first tab stays open. Tabs from before this feature need one manual reload after installation.
 
-The top gear opens **Settings & Ops**. You can also swipe left across a chat on mobile or press Ctrl+, or ⌘, on desktop. Model settings under the draft open in place.
+Open **Tasks** with the list icon at the top right or swipe left from the right half of the chat. On a phone the panel fills the screen. Unfold the phone or use a desktop to see the chat and selected task together. Swipe right on the panel to close it. **Settings** is at the bottom of the workspace sidebar. Ctrl+, or ⌘, also opens settings. Model settings under the draft open in place.
 
 **Settings → Hosts** lists the computers saved on this device. Select the current computer for its providers, paired devices, voice and other settings. In the app, choose **Add host**, paste a pairing link from another computer and tap **Connect**. To return, select a saved computer and tap **Switch host**. The app reconnects to the last paired computer on launch. If you use a private HTTP connection, choose **Manage saved hosts** to open the app’s list.
 
@@ -33,7 +33,13 @@ In a browser, **Add host** saves a private HTTP or HTTPS shortcut for this dashb
 
 To reuse those settings with a new prompt, choose the configuration from the **Loop** menu under the draft. The chat keeps its provider and workspace and asks you to review the loop before launch. For a standalone run, choose **Run** in Settings, check the provider, folder and command, then enter or change the goal and tap **Start loop**. Verification commands run on the host after each iteration. Infinite loops continue until you stop them or they hit the consecutive failure limit.
 
-Antigravity loops allow up to 30 minutes of agent work per iteration, including time spent waiting for builds or permission reviews. An iteration succeeds only when the agent finishes successfully and any configured verification passes. A timeout counts toward the consecutive failure limit even if the tests pass.
+Choose **Agent time per iteration** in chat loop settings, on the launch card or in a saved configuration. For longer tasks, select **30 min**. The default is 5 minutes for most providers and 30 for Antigravity. This limit covers each execution attempt, including builds and permission reviews, even in infinite loops.
+
+To change an existing run, open **Settings → Loops** and pause it. If the failure limit has already tripped, find the run in its history. Choose a new time limit on the run and then select **Resume** when ready. The change applies only to that run and keeps its history, verification command and failure settings.
+
+The CLI accepts whole minutes from 1 to 120, for example `ace loop --provider codex --iteration-timeout-minutes 30 "Improve test coverage"`. The equivalent configuration field is `iteration_timeout_minutes`. Omit it or use `null` for the provider default.
+
+The agent inactivity check stays separate and normally stops a silent agent after five minutes. The verification command still has its own three-minute limit. An iteration succeeds only when the agent finishes successfully and any configured verification passes. A timeout counts toward the consecutive failure limit even if the tests pass.
 
 **Scratch** is always pinned first. Press its plus button for a fresh chat outside your project. Files in Scratch persist in `$ACE_HOME/scratch` (normally `~/.ace/scratch`) and are shared by its contexts.
 
@@ -51,10 +57,10 @@ The Android app and desktop browsers with a writable file picker support downloa
 
 Use **Paste** in the terminal header to insert clipboard text. If your browser blocks clipboard access, long-press in the text field or use Ctrl+V or ⌘V, then select **Paste into terminal**.
 
-Choose a provider, model and thinking level below the draft. Use **Profiles** to save settings or make a profile the default for new contexts. The **Permissions** picker works the same way in chat, profiles, fresh schedules and standalone loops.
+Choose a provider, model and thinking level below the draft. Use **Profiles** to save settings or make a profile the default for new contexts. The **Permissions** picker works the same way in chat, profiles, schedules and standalone loops.
 
 - **Ask** uses the provider’s normal review rules. Antigravity sends requests to your paired device. Other providers can block actions when they cannot prompt during a background run. Aider answers questions without editing files. Pi has no approval mode, so use **Advanced** to limit its tools.
-- **Don’t ask** requests full access for trusted work. Check the confirmation before enabling it. Depending on the provider, the agent may run commands, use the network and edit files outside the workspace without asking. Host restrictions still apply. Changing providers never copies this grant to a different provider.
+- **Don’t ask** is the default for new contexts, fresh schedules and standalone loop configurations on built-in providers. Depending on the provider, the agent may run commands, use the network and edit files outside the workspace without asking. Host restrictions still apply. Choose **Ask** or **Advanced** at any time for stricter limits. Existing saved chats, profiles, schedules and loops keep their original settings.
 - **Advanced** shows individual modes such as Plan, Read only and Auto-edit. When neither button is selected, the current setting appears below the buttons. Saved settings keep their original meaning. Custom launchers only expose their configured options. A host that lacks a shortcut cannot use it.
 
 The app saves the provider’s actual mode ID. For example, **Workspace only** keeps Codex’s existing `dontAsk` setting sandboxed. **Don’t ask** explicitly requests `danger-full-access` and no prompts. For Claude and Grok, `dontAsk` remains **Deny prompts** and **Don’t ask** requests `bypassPermissions`. See [Codex approvals](https://developers.openai.com/codex/agent-approvals-security/) and [Claude permission modes](https://code.claude.com/docs/en/permission-modes). Use `ace catalog` for the host’s available IDs.
@@ -67,32 +73,34 @@ In chats and loops, ACE normally stops Antigravity after five minutes without an
 
 Requests expire without approval after 15 minutes. Waiting for a decision suspends the silence check. The overall loop deadline still applies. Denying a loop request or letting it expire pauses the loop without consuming a breaker failure. Chat loops retain the provider, launcher, mode, model, thinking and Swarm settings selected at launch. Each iteration checks that the provider is still enabled and consults the originating chat’s current Assumed Intent setting. Resuming a loop restores its original selection. Choose a mode under **Standalone runs** or use `ace loop --provider codex --mode read-only "Review changes"`. Leaving the mode blank uses the CLI default.
 
-**Antigravity modes** follow the selected chat or profile through subagents and completion checks. For a fresh schedule, choose a mode in the schedule editor. An attached schedule uses the chat settings captured when it was saved. Changes to settings never upgrade an outstanding Assumed Intent decision.
+**Antigravity modes** follow the selected chat or profile through subagents and completion checks. You can choose a mode for an individual schedule in the schedule editor. Changes to settings never upgrade an outstanding Assumed Intent decision.
 
-- **CLI default** leaves the provider’s configured mode alone. **Ask** selects the native Default mode. **Plan** and **Auto-edit** are available under **Advanced**. Auto-edit remains the suggestion for new Antigravity chats.
+- **CLI default** leaves the provider’s configured mode alone. **Ask** selects the native Default mode. **Plan** and **Auto-edit** are available under **Advanced**.
 - **Auto (sandboxed)** keeps the existing `auto` setting and its terminal sandbox. It caps access at workspace edits or falls back to the host’s review policy. **Native Auto** (`native-auto`) explicitly requests Antigravity’s own `auto` mode, which may allow edits outside the workspace. Availability depends on the host.
-- **Don’t ask** (`full-access`) is opt-in for built-in Antigravity. Switching it on or off applies to the next turn; active turns and subagents stay locked on the model and permissions they started with. Following [Paseo’s approach](https://paseo.sh/docs/providers/antigravity), ACE selects **Allow once** for eligible file and command requests in a verified native Default session. This includes requests outside the workspace. Choose it only for trusted work. Host rules still apply. Explicit review settings, unreadable policy or a provider mode change prevent automatic grants.
+- **Don’t ask** (`full-access`) is the default for built-in Antigravity contexts. Switching it on or off applies to the next turn; active turns and subagents stay locked on the model and permissions they started with. Following [Paseo’s approach](https://paseo.sh/docs/providers/antigravity), ACE selects **Allow once** for eligible file and command requests in a verified native Default session. This includes requests outside the workspace. Host rules still apply. Explicit review settings, unreadable policy or a provider mode change prevent automatic grants.
 
 ACE never chooses persistent grants, accepts sandbox bypass requests or supplies client-side terminal or file tools. Requests without a clear supported target and a unique one-time option are refused. Automatic grants never count as user choices for Assumed Intent.
 
 
 **Sidebar icons & Needs-input locator.** A blue dot means **Unread**, a red exclamation mark means a reply failed or was interrupted, and a spinning ring means **Working**. An amber person means **Needs input** and takes priority over other activity. Check the chat for a question, decision or plan, or review a pending permission on a paired device.
 
-When a chat has open questions or approval prompts, an in-chat **Needs input** / **Approval needed** banner above the composer shows the count and summary, flags older prompts that have newer chat activity as **May be superseded**, and lets you **Show** or step (**Next**) straight to the prompt—even across earlier message pages. You can dismiss a prompt directly from the banner, from its inline card or strip, or clear all open prompts for a chat from **Context details**. Dismissing an approval card closes it on every device and rejects replays without changing drafts or sidebar order.
+When a chat has open questions or approval prompts, an in-chat **Needs input** / **Approval needed** banner above the composer shows the count and summary, flags older prompts that have newer chat activity as **May be superseded**, and lets you **Show** or step (**Next**) straight to the prompt—even across earlier message pages. When a running subagent needs approval and the main agent cannot safely grant it or isn’t sure, ACE pauses the subagent in place and surfaces a live **Subagent approval** card in both the main chat and that subagent’s **Tasks** view so you can **Approve** or **Deny** (with optional guidance) and let it continue immediately without restarting. You can also approve paused subagent decision cards directly inside the **Tasks** view, or dismiss open prompts from the banner, card, or **Context details**. Dismissing an approval card closes it on every device and rejects replays without changing drafts or sidebar order.
 
 Unread and failed indicators clear across devices when the reply is visible in a focused chat. Opening a question leaves it pending. Choosing an option, continuing that same task, replying, or dismissing clears its indicator. Starting a separate task leaves it in place. The icons do not grant permission or change Assumed Intent timers. Read tracking starts with new results after the host update.
 
 **Context details.** Tap **…** beside a context in the sidebar. **Mark as read** clears unread and failed indicators for the whole context, including older replies. **Mark as unread** adds a blue dot until you select the context again or mark it as read. **Dismiss needs input** clears all open input prompts (and any countdown linked to them) for that context. The changes sync across devices. A context already open on another screen keeps an unread dot. Mark as read / unread never answers a question, approves a request or changes a timer.
 
-The same menu lets you rename a context or copy its ID. The name syncs across devices. Renaming keeps the same ID, drafts, active work, history position and schedules. Use `ace context rename ID "New name"` from the CLI.
+The same menu lets you rename a context, copy its ID, or **Archive context** when it is idle. Archiving hides a context from active workspace lists across devices, pauses any attached schedules, and keeps its full transcript and files intact. Open **Archived contexts** in the sidebar to read an archived context or tap **Restore** to bring it back. From the CLI, use `ace context rename ID "New name"`, `ace context archive ID`, `ace context restore ID`, and `ace context list --archived`.
 
 **Scheduled tasks and heartbeats.** Switch to the **Schedules** tab in the left sidebar and tap **Scheduled → +**, or ask in chat. Choose a delay, a date or a recurring time. The presets fill in a five-field cron expression. A named time zone such as `Europe/London` keeps local times aligned across daylight saving changes. Recurring runs start at the next matching clock time.
 
 - **A fresh chat each time** starts with the saved workspace and agent settings and an empty conversation. Choose the current settings, a saved profile or a provider. Auto-check and assumed intent start off. Under **Run options**, choose a new Git worktree per run for isolation. This needs an existing commit. ACE keeps branches and files. Finished chats are archived by default. Open the schedule’s **Run history** to read the result or send a follow-up to bring a chat back into the workspace.
-- **A new subagent in this chat** keeps the parent in its workspace. Each occurrence gets its own worker with live progress, Adjust, Stop and Follow up. Existing schedules keep this behaviour. Tap the calendar count or the context’s **…** to manage its tasks.
+- **A new subagent in this chat** keeps the parent in its workspace. Each occurrence gets its own worker with live progress, Adjust, Stop and Follow up. Existing schedules keep this behaviour. Open **Tasks** or the context’s **…** to manage its schedules.
 - **This chat · Heartbeat** sends a repeating check-in to the same conversation with its recent history. Tap its pill above the composer to change the cadence, pause or delete it. Create a new heartbeat to change the prompt or destination.
 
-Open **…** beside a schedule to edit, pause, resume, view the latest 50 runs or delete it. **Also run now** on creation and **Run once** on a saved schedule queue an extra run without shifting the next occurrence, including while paused. These options are unavailable for heartbeats. Optional limits count all starts, including manual ones. Deleting a schedule keeps running work and chat history.
+To change the agent, open **…** beside a schedule and choose **Run with agent**. Select an installed provider or a saved profile, review the permissions and tap **Save**. ACE copies these settings for future runs of this schedule only. Editing the profile later leaves the schedule unchanged. For schedules attached to a chat, **Chat default** restores the chat’s usual subagent for tasks or its main agent for heartbeats.
+
+The same menu lets you pause, resume, view the latest 50 runs or delete a schedule. **Also run now** on creation and **Run once** on a saved schedule queue an extra run without shifting the next occurrence, including while paused. These options are unavailable for heartbeats. Optional limits count all starts, including manual ones. Deleting a schedule keeps running work and chat history.
 
 The computer runs schedules while the phone is closed. Each run may incur provider charges. ACE waits for an attached chat to finish or resolve a pending clarification. Missed runs catch up once. A paused one-off past its due time runs on resume. A recurring schedule resumes at its next future occurrence. Changes to an attached chat’s workspace, provider or permissions pause dispatch for review. Schedules cannot start chat loops.
 
@@ -132,26 +140,32 @@ When you ask whether an update is installed and it is missing, ACE offers to ins
 
 ACE handles short corrections like “Use blue instead” locally. The main chat can also recognize a follow-up by meaning and attach it to a matching running task that supports live adjustments. “Separately, check the docs” gets a fresh estimate. If a correction could refer to several tasks, ACE asks you to pick one. Use **Adjust** or **Stop** in the active list. To request one separate subagent directly, choose **Start a separate task** or begin your message with “New task”. The label above the draft applies to one send. Tap it to return to automatic routing.
 
-**Follow a subagent.** The sidebar shows how many subagents are working in each context. The count includes completion checks and disappears when the last subagent finishes. Main-chat replies show **Working** on their own. In built-in Codex modes that support live adjustments, the main chat displays reply text as it arrives. Other modes may provide only a completed message.
+**Follow a task.** Each workspace contains contexts. Each context owns its tasks. **Tasks** shows the original goal for each assignment, including the specific part of a split request. Questions needing your input appear first. Select a goal to see the agent, live activity, steering receipts, main-chat replies and results. The sidebar shows which contexts are working or waiting for you. In built-in Codex modes that support live adjustments, the main chat displays reply text as it arrives. Other modes may provide only a completed message.
 
 Expand **Sent to subagent** or **Subagent progress** to follow a task. Open **Thinking** for the provider’s public reasoning summary, when available. **Tool calls** shows each call’s text result, timing, status and exit code. Results appear as calls finish, both here and in **View full task**. Completion checks have a separate timeline. Older calls and tools without text results may have no saved output. Plain-text providers only supply reply text.
 
 ACE saves up to 16 KiB of result text per call for the latest 96 steps per pass. Your device fetches the results when you open **Tool calls**. Results can include sensitive file contents or logs. ACE masks common credentials, but the filter can miss secrets. Only pair devices you trust. ACE excludes raw arguments and private reasoning from the timeline and keeps activity, summaries and tool output out of future prompts.
 
 
-Choose **View full task** for the transcript and controls, or tap the **subagent count** in the top bar to see all active tasks. The full view stays open through adjustments. Use the back arrow to switch tasks or **Show in chat** to jump to the request.
+Choose **View full task** from a progress update or select a goal in **Tasks**. Type directly in the task to steer the assigned agent or continue a finished task. Each task has a separate local draft. Use the back arrow to switch goals or **Show in chat** to jump to the original request.
+
+An agent can ask the main chat for clarification using its read-only consultation channel. The main chat can answer a routine blocker and send the agent back to work. **Review in chat** opens the original question or approval card. Viewing the task never grants permission. A task notification on a paired phone or supported remote browser opens that task in its own context. Local desktop alerts use the host’s existing notification service.
 
 Built-in Codex in **Workspace only**, **Don’t ask** or **Auto-review** mode accepts adjustments during the current turn using the Codex app server over private standard I/O. ACE sends changes as soon as Codex is ready. While Codex starts or acknowledges a change, ACE combines any further corrections to that task into one update in send order. Each message stays visible in the chat. Pending changes share the 64 KiB limit. If a turn finishes before accepting the changes, ACE resumes that task once with the outstanding instructions.
 
 Other modes and providers take input at startup. ACE asks before stopping and restarting that task with its prior request, available progress and your change. Restarting cannot undo actions already performed. Select the same agent settings to adjust a live task.
 
-Finished tasks leave the chip automatically. Use **Follow up** under a completed reply to continue with that task’s history. A subagent gets recent completed exchanges when it starts and its own work thereafter. A host restart leaves interrupted messages in history for manual retry.
+Completed, stopped and interrupted tasks stay in **Tasks**. Use **Earlier tasks** for older goals or **Earlier activity** in a long task. **Follow up** under a completed reply also continues its history. A subagent gets recent completed exchanges when it starts and its own work thereafter. A host restart leaves interrupted messages in history for manual retry.
 
 **Auto-check** starts enabled for each context. After a successful subagent reply, ACE sends the same provider one follow-up with the task and the end of the reply. It asks the agent to complete any unfinished authorized work, verify it and summarize the result. This may consume additional tokens and run tools. Checks run independently for each task. A stop, failure or interrupted run skips the check. The follow-up never schedules another check. Turn it off under the draft for one-call replies. An agent waiting for input inside a running process does not count as finished.
 
 Host-only account launchers can be configured in `$ACE_HOME/providers.json` (default `~/.ace/providers.json`). The supported provider IDs are `codex`, `claude_code`, `open_code`, `gemini_cli`, `aider`, `hermes`, `pi`, `grok`, `antigravity`, `copilot` and `muse`. Use [Codex sign-in](https://developers.openai.com/codex/auth/) for ChatGPT. Check `ace catalog` for installed and enabled providers. The browser can toggle providers and save profiles without receiving launcher credentials.
 
-Tap the **microphone** to dictate into the draft. Pause as long as you need. Tap the microphone again to review the text or tap **Send** to finish dictating and send in one step. Resuming dictation keeps line breaks and indentation. Leaving the app or hiding the tab ends dictation and keeps the draft. **Voice Mode** (the waveform) sends automatically when you pause and reads replies aloud. In both modes the mic ring responds to your volume when audio levels are available. ACE marks messages containing speech as **Dictated** and asks the agent to consider misheard words and clarify consequential ambiguities. The Prism runs ACE commands.
+Tap the **microphone** to dictate into the draft. Pause as long as you need. Tap the microphone again to review the text or tap **Send** to finish dictating and send in one step. Resuming dictation keeps line breaks and indentation. Leaving the app or hiding the tab ends dictation and keeps the draft.
+
+**Voice Mode** (the waveform) sends automatically when you pause and reads replies aloud. If the agent is still thinking after about a second, you'll hear two soft notes. They repeat every five seconds while you wait and stop when ACE starts speaking. The cue stays quiet when ACE is in the background.
+
+In both modes the mic ring responds to your volume when audio levels are available. ACE marks messages containing speech as **Dictated** and asks the agent to consider misheard words and clarify consequential ambiguities. The Prism runs ACE commands.
 
 Desktop Enter sends and Shift+Enter adds a line. Touch keyboards use the send button. Each turn receives up to 12 completed exchanges within 32 KiB. Switching providers shares that context with the new provider. Full transcripts stay in SQLite. Unsent drafts stay on the client.
 
@@ -173,6 +187,8 @@ ace context list --workspace scratch
 ace thread create --workspace scratch --title "Release ideas" --provider codex
 ```
 
+Use `ace context tasks "$id"` to list goals, task IDs and latest pass IDs. Supply `--before` with the returned cursor for older tasks. Use `ace context messages "$id" --task "$task_id"` for one task’s transcript. Both commands are read-only.
+
 `ace thread` and `ace context` are equivalent. Creating a context costs no model call. Use `ace context send ID --wait` with stdin to request work. Inspect `ace context messages ID` to read replies. Pass `--task TASK_ID` to follow up, `--new-task` for independent work, or `--dictated` for speech input. With a one-shot provider, `--task TASK_ID --replace-message-id MESSAGE_ID` confirms a restart of that exact pass. Choose a message ID from `active_messages` and use `ace context stop ID --message-id MESSAGE_ID --active-only` to stop only that pass. JSON output keeps IDs and settings usable by scripts. Use `ACE_URL` to select a local host on a different port. Chat processes receive `ACE_CLI`, `ACE_URL` and `ACE_CONTEXT_ID`. Only subagents receive `ACE_TASK_ID`. With `--wait`, the host signals completion when all workers on the request and their optional checks finish. The CLI renews the wait every 20 seconds for longer turns. Older hosts still use polling. Use `--timeout SECONDS` to stop waiting and leave the work running. A `--wait` response includes `task_id` for a single worker or `task_ids` for a split request. Split replies share the original `request_id` and carry their own `task_scope` and `task_id`. Their CLI and sandbox policies still apply.
 
 Register trusted host executables with `ace provider validate ID --file DEFINITION.json` followed by `ace provider add ID --file DEFINITION.json`. The definition is one JSON object. See [setup examples](deploy/START.md#custom-providers-and-swarm) and the [skill](skills/ace-controller/SKILL.md#register-a-provider-on-the-host). The CLI updates the file atomically and triggers a rescan. Keep command definitions private and use each CLI's own credential store. Select the result with `--provider '@ID'`.
@@ -182,6 +198,31 @@ Register trusted host executables with `ace provider validate ID --file DEFINITI
 For Android away from home, click **Set up phone** or open [guided phone setup](http://127.0.0.1:7070/?setup=phone) on the computer. Follow Address, Firewall, Pair and Test. The host shows platform-specific instructions and distinguishes a live public connection from a private session. The Android app opens one certificate-pinned TLS connection directly to the computer. Pairing also works across networks. No relay, VPN, shared account or public HTTP endpoint is needed. The daemon needs a reachable public address. Use automatic router mapping, a forwarded TCP port with stable DNS or global IPv6. See [setup, firewall and carrier NAT limits](deploy/START.md#connect-from-mobile-data-or-another-network). Keep HTTP port 7070 private.
 
 On a trusted private network, standard mode uses the host’s HTTP API and WebSocket. Optional peer mode sets up a [WebRTC data channel](https://developer.mozilla.org/en-US/docs/Web/API/WebRTC_API/Using_data_channels) between client and host. Choose it under **Hosts → current host → Chat connection on this device**. The authenticated host handles signaling. There are no third-party relays or signaling services. A private route supporting UDP is required. The client asks before switching back. Provider services and the host control connection are separate from chat transport.
+
+## iPhone and iPad web app
+
+ACE can serve its own Home Screen app over private HTTPS. Leave the desktop dashboard on loopback. Use a dedicated DNS name that resolves to your computer on the phone’s LAN or VPN, a certificate chain trusted by the phone and the matching private key. Keep the key outside workspaces and the web directory. Avoid port forwarding or public tunnels. A paired device can read files and run commands.
+
+If you already use Tailscale, use the computer’s Tailscale IP, full machine name and matching PEM files. [Tailscale’s HTTPS guide](https://tailscale.com/docs/how-to/set-up-https-certificates) explains certificate issuance, public logging of machine names and renewal. ACE reads the files at startup. Renew them before expiry and restart ACE when idle.
+
+Add these options to your existing daemon command, replacing the example values. Use a separate port from the desktop dashboard and Android Direct.
+
+```sh
+ace daemon \
+  --pwa-bind 100.64.0.8:8443 \
+  --pwa-host ace.example.com \
+  --pwa-cert /path/fullchain.pem \
+  --pwa-key /path/key.pem
+```
+
+The equivalent environment variables are `ACE_PWA_BIND`, `ACE_PWA_HOST`, `ACE_PWA_CERT` and `ACE_PWA_KEY`. Omit all four to keep HTTPS off. Use a specific RFC 1918, shared IPv4 (100.64.0.0/10) or unique local IPv6 address. Loopback works for tests on the computer. No `--address` or `--internet` flag is required.
+
+1. On the computer, open [iPhone setup](http://127.0.0.1:7070/?setup=iphone) or **Set up phone → Connect an iPhone or iPad → Create QR code**. The CLI equivalent is `ace pair --pwa`.
+2. On the same private network or VPN, scan the code and open the link in Safari. Stop if Safari shows a certificate warning. Each code works once and expires after 15 minutes.
+3. Once paired, tap **Share → Add to Home Screen**, enable **Open as Web App** if shown, then tap **Add**. See [Apple’s installation guide](https://support.apple.com/guide/iphone/open-as-web-app-iphea86e5236/ios).
+4. Open ACE from its icon. [iOS and iPadOS 17.2 and later](https://webkit.org/blog/14787/webkit-features-in-safari-17-2/) copy Safari’s login cookie at installation. If prompted to pair again, generate a fresh code on the computer and paste its link into the Home Screen app.
+
+Keep the same HTTPS name and port across upgrades. The app caches its interface and reconnects when the host returns. Live work requires a reachable host. Background push is unavailable. Revoke access under **Settings → Hosts → current computer → Paired devices**. Revocation blocks future access. Remove any locally cached data on the device separately.
 
 ## Android
 
@@ -208,6 +249,7 @@ cargo build --release                                                # Universal
 ## Chat verification
 
 - `cargo test --workspace --locked` runs the Rust tests.
+- `node tests/pwa.cjs` uses temporary loopback HTTPS, OpenSSL and Playwright Chromium to check pairing, Home Screen startup, updates, offline recovery and revocation. Optional `zbarimg` decodes the rendered QR. Set `ACE_TEST_BIN` to select the host binary. Set `ACE_TEST_BEFORE_BIN` to an earlier PWA build to test an upgrade between two releases.
 - `node tests/sidebar-status.cjs` checks sidebar indicators, manual and automatic reads, cross-device updates and persistence after restart. Set `ACE_TEST_PEER=1` for WebRTC.
 - `node tests/needs-input.cjs` checks the needs-input locator banner, cross-pagination jump, superseded badges, inline and Context details dismissal, cross-device sync and approval replay rejection.
 - `tests/direct.sh` places the native Java transport and a real daemon in separate, isolated Linux network namespaces. It exercises the packaged UI, an emulated NAT-PMP gateway with TCP forwarding, lease renewal and removal, reconnects, denial and revocation. Build the APK and `cargo build --bin ace` first. Requires user namespaces, iproute2, nftables, curl, Java 17, unzip, Python, Chromium and Playwright on `NODE_PATH`.

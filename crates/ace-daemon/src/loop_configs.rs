@@ -172,7 +172,10 @@ pub(crate) fn validate_target(s: &AppState, target: &ChatTarget) -> Result<(), E
 mod tests {
     use super::*;
     use ace_core::store::AceStore;
-    use ace_protocol::MethodologyPreset;
+    use ace_protocol::{
+        ChatLoopConfig, MAX_ITERATION_TIMEOUT_MINUTES, MethodologyPreset, SetLoopTimeoutRequest,
+    };
+    use serde_json::{from_value, json};
 
     fn sample() -> PerpetualLoopConfig {
         PerpetualLoopConfig {
@@ -184,11 +187,58 @@ mod tests {
             verify_command: Some("  true  ".into()),
             infinite: false,
             max_iterations: Some(6),
+            iteration_timeout_minutes: Some(30),
             breaker_threshold: 3,
             cooldown_secs: 2,
             context_hygiene_pct: 65,
             adversarial_review: true,
             isolate_worktree: false,
+        }
+    }
+
+    #[test]
+    fn chat_and_standalone_loop_timeouts_are_optional_and_bounded() {
+        let mut chat = json!({"methodology": "plan_execute_review"});
+        let mut saved = json!(PerpetualLoopConfig {
+            iteration_timeout_minutes: None,
+            ..sample()
+        });
+        let key = "iteration_timeout_minutes";
+        assert!(saved.get(key).is_none());
+        let check = |chat, saved, expected| {
+            let chat = from_value::<ChatLoopConfig>(chat).unwrap();
+            let saved = from_value::<PerpetualLoopConfig>(saved).unwrap();
+            assert_eq!(chat.iteration_timeout_minutes, expected);
+            assert_eq!(saved.iteration_timeout_minutes, expected);
+        };
+        check(chat.clone(), saved.clone(), None);
+        assert!(from_value::<SetLoopTimeoutRequest>(json!({})).is_err());
+        assert!(
+            from_value::<SetLoopTimeoutRequest>(json!({
+                "iteration_timeout_minutes": 30,
+                "verify_command": "true"
+            }))
+            .is_err()
+        );
+        for minutes in [None, Some(1), Some(30), Some(MAX_ITERATION_TIMEOUT_MINUTES)] {
+            chat[key] = json!(minutes);
+            saved[key] = json!(minutes);
+            check(chat.clone(), saved.clone(), minutes);
+            let req = from_value::<SetLoopTimeoutRequest>(json!({(key): minutes})).unwrap();
+            assert_eq!(req.iteration_timeout_minutes, minutes);
+        }
+        for invalid in [
+            json!(-1),
+            json!(0),
+            json!(MAX_ITERATION_TIMEOUT_MINUTES + 1),
+            json!(1.5),
+            json!("30"),
+        ] {
+            assert!(from_value::<SetLoopTimeoutRequest>(json!({(key): invalid})).is_err());
+            chat[key] = invalid.clone();
+            saved[key] = invalid;
+            assert!(from_value::<ChatLoopConfig>(chat.clone()).is_err());
+            assert!(from_value::<PerpetualLoopConfig>(saved.clone()).is_err());
         }
     }
 
@@ -222,6 +272,7 @@ mod tests {
         let remaining = db.loop_configs().unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, second.id);
+        assert_eq!(remaining[0].config.iteration_timeout_minutes, Some(30));
         assert!(db.list_loops().unwrap().is_empty());
     }
 
@@ -235,6 +286,7 @@ mod tests {
         cfg.verify_command = Some("  ".into());
         let saved = validate(cfg.clone()).unwrap();
         assert_eq!(saved.max_iterations, None);
+        assert_eq!(saved.iteration_timeout_minutes, Some(30));
         assert_eq!(saved.verify_command, None);
         assert!(
             validate(PerpetualLoopConfig {

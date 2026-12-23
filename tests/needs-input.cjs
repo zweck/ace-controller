@@ -135,7 +135,7 @@ async function sendAndWait(chatId, text, extra = {}) {
   return { ...msg, task_id: msg.task_id ?? task_id ?? null };
 }
 
-async function client(phone, colorScheme) {
+async function client(phone, colorScheme, directChat) {
   const page = await browser.newPage({
     viewport: { width: phone ? 384 : 1280, height: 820 },
     hasTouch: phone,
@@ -147,9 +147,139 @@ async function client(phone, colorScheme) {
   await page.addInitScript(({ phone }) => {
     if (phone) window.AceNative = { haptic() {} };
   }, { phone });
+  if (directChat) await page.addInitScript(directBridge, directChat);
   await page.goto(origin);
   await page.waitForSelector("#attachBtn:enabled");
   return page;
+}
+
+// Use the Direct UI against this test's loopback daemon. Hold the choice
+// before sending it, then lose only its acknowledgement, keeping events live.
+function directBridge({ id: chatId, timeout }) {
+  localStorage.setItem("ace.active", chatId);
+  const timer = window.setTimeout;
+  window.setTimeout = (fn, ms, ...args) => timer(fn, ms === 30000 ? timeout : ms, ...args);
+  window.choices = [];
+  const gate = new Promise((resolve) => { window.releaseChoice = resolve; });
+  let socket;
+  window.AceDirect = {
+    host: () => location.host,
+    connect() {
+      socket = new WebSocket("ws://" + location.host + "/ws");
+      socket.onopen = () => window.__aceDirect("ready");
+      socket.onmessage = (event) => window.__aceDirect(event.data);
+    },
+    disconnect: () => socket.close(),
+    send(raw) {
+      const { id, path, method, body } = JSON.parse(raw);
+      const choice = method === "POST" && path === "chats/" + chatId + "/messages" && body.answer_to;
+      const deliver = async () => {
+        if (choice) {
+          window.choices.push(body);
+          window.choiceDeadline = performance.now() + timeout;
+          await gate;
+        }
+        const res = await fetch("/api/" + path, {
+          method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+        });
+        if (choice && res.ok) return;
+        window.__aceDirect(JSON.stringify({ id, status: res.status, body: await res.json().catch(() => null) }));
+      };
+      deliver();
+      return true;
+    },
+  };
+}
+
+async function delayedDecision() {
+  const chat = await mustApi("chats", { ...target, title: "Slow Direct", completion_check: false });
+  const approval = await sendAndWait(chat.id, "Ask approval", { new_task: true });
+  const timeout = 2500;
+  const page = await client(true, "dark", { id: chat.id, timeout });
+  const card = page.locator(`article[data-id="${approval.id}"] .genui-decision`);
+  const badge = card.locator(".genui-status-badge");
+  const draft = "Keep this separate question";
+  await page.fill("#draft", draft);
+  await card.getByRole("button", { name: "Choose Install patch", exact: true }).tap();
+  await page.waitForFunction(() => window.choices.length === 1);
+  assert.match(await badge.innerText(), /Sending/);
+  const bubble = page.locator("#messages article.user").filter({hasText:"Go with Install patch."});
+  assert.equal(await bubble.getAttribute("data-status"), "sending");
+  assert.equal(await card.locator('button[aria-label^="Choose "]:disabled').count(), 2);
+  assert(await card.locator(".genui-dismiss").isDisabled());
+  assert(await page.isDisabled("#needsInputDismissBtn"));
+  assert(await page.isEnabled("#send"), "a decision blocked the main composer");
+  assert.equal(await page.inputValue("#draft"), draft);
+
+  const other = await sendAndWait(chat.id, "Parallel update", { new_task: true });
+  await page.locator(`article[data-id="${other.id}"]`).waitFor();
+  assert.match(await badge.innerText(), /Sending/, "unrelated activity confirmed the choice");
+  assert.equal(await bubble.getAttribute("data-status"), "sending");
+  assert.equal(await card.locator(".is-selected").count(), 0);
+
+  await page.evaluate(() => window.releaseChoice());
+  await card.getByText("Selected: Install patch", { exact: true }).waitFor();
+  assert.equal(await bubble.getAttribute("data-status"), "completed");
+  await page.waitForSelector("#send:enabled");
+  const remaining = await page.evaluate(() => window.choiceDeadline - performance.now());
+  assert(remaining > 0, "waited for the Direct timeout despite the matching history");
+  console.log("Direct selection confirmed in", Math.round(timeout - remaining), "ms including the gated wait");
+  await pause(remaining + 100);
+  assert.equal(await badge.innerText(), "Selected: Install patch");
+  assert.equal(await page.inputValue("#draft"), draft);
+  assert.equal(await page.locator('#notice[data-open="true"]').count(), 0, await page.textContent("#notice"));
+  const choices = await page.evaluate(() => window.choices);
+  assert.equal(choices.length, 1);
+  const history = await mustApi("chats/" + chat.id + "/messages");
+  const replies = history.filter((m) => m.role === "user" && m.text === choices[0].text);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].request_id, choices[0].request_id);
+  assert.equal(await bubble.getAttribute("data-id"), String(replies[0].id));
+  assert.equal(replies[0].task_id, approval.task_id);
+  await page.close();
+  console.log("PASS Direct decision shows pending, ignores unrelated updates and recovers a lost acknowledgement once");
+}
+
+async function retryDecision(page, chatId, otherChatId) {
+  const msg = await sendAndWait(chatId, "Ask lighting", { new_task: true });
+  const card = page.locator(`article[data-id="${msg.id}"] .genui-decision`);
+  const pick = card.getByRole("button", { name: "Choose Wet asphalt" });
+  const url = origin + "/api/chats/" + chatId + "/messages";
+  const attempts = [];
+  let release;
+  const delay = new Promise((resolve) => { release = resolve; });
+  await page.route(url, async (route) => {
+    const req = route.request();
+    if (req.method() !== "POST" || req.postDataJSON().answer_to !== msg.id) return route.continue();
+    attempts.push(req.postDataJSON().request_id);
+    if (attempts.length === 1) return route.fulfill({ status: 429, json: { error: "Task limit reached" } });
+    await delay;
+    assert((await route.fetch()).ok());
+    // The user has switched chats, so no history refresh will supply this receipt.
+    return route.abort("failed");
+  });
+  await pick.click();
+  await page.locator('#notice[data-open="true"]').filter({ hasText: "Task limit reached" }).waitFor();
+  assert.equal(await page.locator("#messages article.user").filter({hasText:"Go with Wet asphalt."}).count(), 0);
+  assert(await pick.isEnabled());
+  assert.equal(await card.locator(".is-selected").count(), 0);
+  const earlyLookup = page.waitForResponse((res) => res.url() === url + "?request_id=" + attempts[0]);
+  await pick.click();
+  await card.getByText(/Sending/).waitFor();
+  await page.locator(`#spaces .history-row[data-chat-id="${otherChatId}"]`).click();
+  await page.fill("#draft", "Unrelated draft in a different chat");
+  assert.equal(await page.locator('#messages article.user[data-status="sending"]').count(), 0);
+  assert.deepEqual(await (await earlyLookup).json(), [], "the early read should precede delivery");
+  release();
+  await page.waitForFunction((id) => localStorage.getItem("ace.genui.pick." + id) === "Wet asphalt", msg.id);
+  assert.equal(await page.inputValue("#draft"), "Unrelated draft in a different chat");
+  assert.equal(await page.evaluate(() => localStorage.getItem("ace.active")), otherChatId);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0], attempts[1], "manual retry lost the card request ID");
+  await page.locator(`#spaces .history-row[data-chat-id="${chatId}"]`).click();
+  await card.getByText("Selected: Wet asphalt", { exact: true }).waitFor();
+  await page.unroute(url);
+  console.log("PASS rejected decision stays open, retry after switching chats confirms by ID and preserves the other draft");
 }
 
 async function run() {
@@ -225,18 +355,22 @@ async function run() {
   await desktopLight.click("#needsInputNextBtn");
   assert.match(await desktopLight.textContent("#needsInputHeading"), /Needs input · 2 of 3/);
   await desktopLight.locator(`article[data-id="${plain.id}"] .msg-input-strip`).waitFor();
-  // Verify desktop light-mode top-bar blur reset, compact inline strip button sizing, and quiet Dismiss styling.
+  // Verify desktop light-mode floating blurred top-bar, compact inline strip button sizing, and quiet Dismiss styling.
   const lightCss = await desktopLight.evaluate((id) => {
     const topBar = getComputedStyle(document.querySelector(".top-bar"));
     const smBtn = document.querySelector(`article[data-id="${id}"] .msg-input-strip .genui-btn-sm`);
     const dismissBtn = document.querySelector(`article[data-id="${id}"] .msg-input-strip .genui-dismiss`);
     return {
       topBarBlur: topBar.backdropFilter || topBar.webkitBackdropFilter || "none",
+      topBarRadius: parseFloat(topBar.borderRadius) || 0,
+      topBarShadow: topBar.boxShadow,
       smHeight: smBtn.getBoundingClientRect().height,
       dismissShadow: getComputedStyle(dismissBtn).boxShadow,
     };
   }, plain.id);
-  assert.equal(lightCss.topBarBlur, "none");
+  assert(lightCss.topBarBlur.includes("blur("), `expected blurred light top-bar, got ${lightCss.topBarBlur}`);
+  assert(lightCss.topBarRadius >= 18, `expected rounded floating top-bar, got ${lightCss.topBarRadius}`);
+  assert.equal(lightCss.topBarShadow, "none");
   assert(lightCss.smHeight <= 28, `expected compact .genui-btn-sm height <= 28, got ${lightCss.smHeight}`);
   assert.equal(lightCss.dismissShadow, "none");
   const dismissHoverTarget = desktopLight.locator(`article[data-id="${plain.id}"] .msg-input-strip .genui-dismiss`);
@@ -384,6 +518,24 @@ async function run() {
   assert.equal(flashed, false, "Approval card flashed back open after Choose");
   console.log("PASS clicking Choose on an approval card closes cleanly without flashing back open");
 
+  // 7. Sending an untargeted free-text status check in main chat preserves an open
+  // subagent approval card instead of silently closing it as "Answered".
+  const keepApproval = await sendAndWait(clickChat.id, "Ask approval", { new_task: true });
+  await desktopLight.waitForSelector("#needsInputBanner:visible");
+  assert.match(await desktopLight.textContent("#needsInputHeading"), /Approval needed/);
+  await sendAndWait(clickChat.id, "Where are we up to?");
+  await desktopLight.waitForSelector("#needsInputBanner:visible");
+  assert.match(await desktopLight.textContent("#needsInputHeading"), /Approval needed/);
+  assert(await desktopLight.locator("#needsInputMeta").isVisible());
+  const keepCard = desktopLight.locator(`article[data-id="${keepApproval.id}"] .genui-decision`);
+  assert(await keepCard.getByRole("button", { name: "Choose Install patch", exact: true }).isVisible());
+  await keepCard.getByRole("button", { name: "Choose Install patch", exact: true }).click();
+  await keepCard.getByText("Selected: Install patch", { exact: true }).waitFor();
+  await desktopLight.waitForSelector("#needsInputBanner", { state: "hidden" });
+  console.log("PASS untargeted main-chat free-text preserves open approval card until explicitly chosen or dismissed");
+
+  await retryDecision(desktopLight, clickChat.id, busyChat.id);
+  await delayedDecision();
   assert.deepEqual(errors, []);
   await desktopLight.close();
   await phoneDark.close();

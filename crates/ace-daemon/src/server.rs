@@ -1,6 +1,6 @@
 use crate::state::AppState;
 use crate::static_ui::serve_static;
-use crate::{chats, pairing};
+use crate::{chats, pairing, pwa};
 use ace_core::ace_home;
 use ace_core::auth::render_terminal_qr;
 use ace_protocol::{
@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 pub struct DaemonOptions {
     pub host: String,
+    pub pwa: pwa::PwaOptions,
     pub address: Option<std::net::IpAddr>,
     pub internet: Option<String>,
     pub internet_bind: Option<SocketAddr>,
@@ -73,6 +74,7 @@ pub(crate) fn user_routes() -> Router<Arc<AppState>> {
         .route("/api/agents", get(list_agents).post(spawn_agent))
         .route("/api/agents/{id}/stop", post(stop_agent))
         .route("/api/loops", get(list_loops).post(start_loop))
+        .route("/api/loops/{id}/iteration-timeout", put(set_loop_timeout))
         .route("/api/loops/{id}/pause", post(pause_loop))
         .route("/api/loops/{id}/resume", post(resume_loop))
         .route("/api/loops/{id}/stop", post(stop_loop))
@@ -87,7 +89,12 @@ pub(crate) fn user_routes() -> Router<Arc<AppState>> {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    user_routes()
+    let routes = user_routes();
+    // The demo requires an actual loopback connection and a paired HTTPS
+    // viewer. Never expose the claim endpoint via transport RPC.
+    #[cfg(unix)]
+    let routes = routes.merge(chats::browser::routes(&state));
+    routes
         .route("/api/peer", post(crate::peer::offer))
         .route("/api/session", get(|| async { StatusCode::NO_CONTENT }))
         .route("/api/pair/redeem", post(pairing::redeem))
@@ -95,6 +102,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/devices/{id}", delete(pairing::revoke))
         .route("/api/health", get(get_health))
         .route("/api/pair", get(get_pair))
+        .route("/api/pwa", get(pwa::status))
+        .route("/api/pwa/pair", get(pwa::pair))
         .route(
             "/api/internet",
             get(crate::internet::status).post(crate::internet::setup),
@@ -122,10 +131,14 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
             "Use --address with a LAN or VPN address and the default localhost binding"
         );
     }
+    let https = pwa::Https::bind(opts.pwa, addr).await?;
     let pairing_address = opts
         .address
         .or_else(|| (!addr.ip().is_loopback()).then_some(addr.ip()));
     let state = AppState::initialize(&db_path, opts.port, opts.workspace, pairing_address)?;
+    let pwa_status = pwa::Https::status(https.as_ref());
+    #[cfg(unix)]
+    chats::browser::enable(&state, &pwa_status)?;
     let _ = state.voice.auto_discover_if_unset().await;
     tokio::task::spawn_blocking(crate::uploads::run_scheduled_cleanup);
 
@@ -146,6 +159,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
             interval.tick().await;
             bg_state.voice.evict_if_idle();
             chats::process_due_clarifications(&bg_state).await;
+            chats::expire_subagent_approvals(&bg_state);
             cleanup_ticks = cleanup_ticks.wrapping_add(1);
             if cleanup_ticks.is_multiple_of(900) {
                 tokio::task::spawn_blocking(crate::uploads::run_scheduled_cleanup);
@@ -198,7 +212,15 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         println!("{}", render_terminal_qr(&pair.pair_url));
     }
 
-    let app = build_router(state.clone());
+    let app = build_router(state.clone()).layer(Extension(pwa_status));
+    if let Some(listener) = https {
+        if opts.print_qr {
+            println!(
+                "Open http://{addr}/?setup=iphone or run ace pair --pwa for the iPhone web app."
+            );
+        }
+        tokio::spawn(listener.serve(app.clone()));
+    }
     // Keep loopback available even if a private interface comes up after login.
     if let Some(host) = opts.address {
         let mesh = SocketAddr::new(host, opts.port);
@@ -230,6 +252,8 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
+        #[cfg(unix)]
+        chats::browser::shutdown(&state);
         state.terminals.close_all();
         if let Some(task) = state.internet_task.lock().await.take() {
             task.abort();
@@ -354,6 +378,25 @@ pub(crate) async fn start_loop(
         .start_loop(Uuid::new_v4(), cfg, on_upd, on_log, on_mem);
     state.set_prism_state(PrismState::Looping, [0.45; 16], 0.4);
     Ok((StatusCode::CREATED, Json(lp)))
+}
+
+async fn set_loop_timeout(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ace_protocol::SetLoopTimeoutRequest>,
+) -> Result<Json<ace_protocol::PerpetualLoop>, chats::Error> {
+    let (on_update, _, _) = state.loop_callbacks();
+    state
+        .loops
+        .set_iteration_timeout(id, req.iteration_timeout_minutes, &on_update)
+        .map_err(chats::internal)?
+        .map(Json)
+        .ok_or_else(|| {
+            chats::err(
+                StatusCode::CONFLICT,
+                "Pause this loop before changing its time limit.",
+            )
+        })
 }
 
 async fn pause_loop(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) -> impl IntoResponse {
@@ -566,13 +609,22 @@ async fn handle_ws(
         version: env!("CARGO_PKG_VERSION").into(),
         hardware: state.hardware.clone(),
         voice: state.voice.config(),
+        transport_controls: true,
     };
     if let Ok(txt) = serde_json::to_string(&hello) {
         let _ = sender.send(Message::Text(txt.into())).await;
     }
 
     let mut send_task = tokio::spawn(async move {
-        while let Ok(evt) = rx.recv().await {
+        loop {
+            let evt = match rx.recv().await {
+                Ok(evt) => evt,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::debug!("WebSocket event stream lagged by {skipped} events; resyncing");
+                    ServerEvent::ChatCatalogChanged
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             if control && crate::peer::is_chat(&evt) {
                 continue;
             }

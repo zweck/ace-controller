@@ -4,16 +4,20 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#e3e7ee" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#080a0f" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="ACE" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <title>ACE — Agent Control Environment</title>
     <link rel="manifest" href="/manifest.json" />
     <link rel="icon" type="image/png" href="/icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="apple-touch-icon" href="/icon.png" />
     <link rel="stylesheet" href="/vendor/xterm.css" />
     <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/browser-handoff.css" />
   </head>
   <body>
     <div class="app-shell">
@@ -30,10 +34,6 @@
             data-icon="panelLeft"
           ></button>
           <div class="brand" id="brand">
-            <picture>
-              <source media="(prefers-color-scheme: light)" srcset="/prism-light.svg" />
-              <img src="/prism.jpg" alt="" />
-            </picture>
             <span class="brand-title">ACE</span>
           </div>
         </div>
@@ -48,11 +48,6 @@
           <span class="crumb-sep" aria-hidden="true">·</span>
           <strong id="contextCrumbTitle" class="crumb-title"></strong>
         </button>
-        <button id="tasksButton" type="button" hidden aria-haspopup="dialog" aria-controls="taskDialog">
-          <span data-icon="agents"></span><span id="taskCount"></span>
-          <span data-icon="calendar" hidden></span><span id="pendingScheduleCount" hidden></span>
-          <span id="taskLabel"></span>
-        </button>
         <button
           id="moveHint"
           class="ghost-pill"
@@ -66,49 +61,11 @@
           Move<span>…</span>
         </button>
         <div class="telemetry-pills">
-          <button
-            hidden
-            id="phoneSetup"
-            type="button"
-            class="chip ghost-chip"
-            aria-label="Set up your phone"
-            title="Set up your phone"
-          >
-            <span data-icon="phone"></span><span>Set up phone</span>
-          </button>
           <button id="connection" type="button" disabled>
             <span class="dot offline" id="connDot"></span><span id="connLabel" role="status">Connecting</span>
           </button>
-          <button
-            class="icon-button panel-trigger"
-            id="terminalButton"
-            type="button"
-            aria-label="Workspace terminal"
-            title="Open terminal in workspace (⌘J)"
-          >
-            <span data-icon="terminal"></span>
-            <span id="termActiveDot" class="term-active-dot" hidden></span>
-          </button>
-          <button
-            class="icon-button"
-            id="newButton"
-            type="button"
-            aria-label="New context"
-            title="New context"
-            data-icon="new"
-          ></button>
-          <button
-            class="icon-button panel-trigger"
-            id="panelButton"
-            type="button"
-            aria-label="Controls and settings"
-            aria-controls="controlPanel"
-            aria-expanded="false"
-            title="Controls and settings (⌘,)"
-          >
-            <span data-icon="settings"></span>
-            <span id="activityBadge" class="activity-badge" hidden></span>
-          </button>
+          <button id="tasksButton" class="icon-button" type="button" aria-label="Tasks"
+            aria-expanded="false" aria-controls="taskDialog" aria-haspopup="dialog" title="Tasks" data-icon="tasks"></button>
         </div>
       </header>
 
@@ -173,8 +130,13 @@
                   <summary>Hidden workspaces <span id="hiddenSpaceCount"></span></summary>
                   <div id="hiddenSpaces"></div>
                 </details>
+                <details id="archivedContexts" hidden>
+                  <summary>Archived contexts <span id="archivedContextCount"></span></summary>
+                  <div id="archivedContextList" class="history-list archived-history-list"></div>
+                  <button type="button" class="more more-chats" id="moreArchivedChats" hidden>Load more</button>
+                </details>
                 <details id="archive" hidden>
-                  <summary>Archived</summary>
+                  <summary>Archived workspaces <span id="archivedSpaceCount"></span></summary>
                   <div id="archivedSpaces"></div>
                 </details>
               </div>
@@ -194,6 +156,48 @@
                 </div>
               </template>
             </div>
+            <button
+              hidden
+              id="phoneSetup"
+              type="button"
+              class="chip ghost-chip"
+              aria-label="Set up your phone"
+              title="Set up your phone"
+            >
+              <span data-icon="phone"></span><span>Set up phone</span>
+            </button>
+            <footer class="sidebar-footer">
+              <button
+                class="icon-button panel-trigger"
+                id="panelButton"
+                type="button"
+                aria-label="Settings"
+                aria-controls="controlPanel"
+                aria-expanded="false"
+                title="Settings (⌘,)"
+              >
+                <span data-icon="settings"></span>Settings
+                <span id="activityBadge" class="activity-badge" hidden></span>
+              </button>
+              <button
+                class="icon-button panel-trigger"
+                id="terminalButton"
+                type="button"
+                aria-label="Workspace terminal"
+                title="Open terminal in workspace (⌘J)"
+              >
+                <span data-icon="terminal"></span>
+                <span id="termActiveDot" class="term-active-dot" hidden></span>
+              </button>
+              <button
+                class="icon-button"
+                id="newButton"
+                type="button"
+                aria-label="New context"
+                title="New context"
+                data-icon="new"
+              ></button>
+            </footer>
           </aside>
 
           <div class="conversation" id="conversation" data-mode="chat">
@@ -219,6 +223,15 @@
                   <span id="termCwd" class="term-cwd"></span>
                 </div>
                 <div class="term-top-actions">
+                  <button
+                    type="button"
+                    id="termBottomBtn"
+                    class="icon-button"
+                    data-icon="toBottom"
+                    aria-label="Jump to latest output"
+                    title="Jump to latest output"
+                    hidden
+                  ></button>
                   <button type="button" id="termPasteBtn" class="term-key" data-term-key="paste">Paste</button>
                   <button
                     type="button"
@@ -288,6 +301,7 @@
 
             <div id="scrollback" tabindex="0" aria-label="Context messages">
               <button type="button" class="more" id="older" hidden>Load earlier messages</button>
+              <div id="threadState" class="thread-state" role="status" aria-live="polite" hidden></div>
               <div id="messages" role="log"></div>
             </div>
 
@@ -419,6 +433,43 @@
                     <select id="chatMode" aria-label="Provider permissions" disabled></select>
                     <p id="composerModeHint" class="sheet-hint"></p>
                   </div>
+                </fieldset>
+                <div class="sheet-divider"></div>
+                <fieldset class="turn-options" id="subagentFieldset" aria-label="Subagent and session controls">
+                  <div id="chatSubagentSection" class="sheet-subagent-block">
+                    <label class="sheet-field">
+                      <span>Subagent model</span>
+                      <div class="sheet-select-wrap">
+                        <select id="subagentAgent" aria-label="Subagent provider"></select>
+                        <span data-icon="down"></span>
+                      </div>
+                    </label>
+                    <p id="subagentSameHint" class="sheet-hint">Uses the same model as the orchestrator.</p>
+                    <div id="subagentOptions" class="sheet-subagent-options" hidden>
+                      <div class="sheet-pair">
+                        <label class="sheet-field">
+                          <span>Model</span>
+                          <div class="sheet-select-wrap">
+                            <select id="subagentModel" aria-label="Subagent model" disabled>
+                              <option value="">Default</option>
+                            </select>
+                            <span data-icon="down"></span>
+                          </div>
+                        </label>
+                        <label class="sheet-field">
+                          <span>Thinking</span>
+                          <div class="sheet-select-wrap">
+                            <select id="subagentEffort" aria-label="Subagent thinking" disabled></select>
+                            <span data-icon="down"></span>
+                          </div>
+                        </label>
+                      </div>
+                      <div class="field permission-field">
+                        <select id="subagentMode" aria-label="Subagent permissions" disabled></select>
+                        <p id="subagentModeHint" class="sheet-hint"></p>
+                      </div>
+                    </div>
+                  </div>
                   <div class="sheet-divider"></div>
                   <button
                     type="button"
@@ -440,11 +491,11 @@
                     id="autoCheck"
                     role="switch"
                     aria-checked="true"
-                    title="Ask the subagent to summarize or finish its work. Uses another agent call."
+                    title="Ask the orchestrator to verify or continue delegated subagent work."
                   >
                     <span class="switch-copy">
                       <strong>Auto-check</strong>
-                      <small>Verify or finish delegated work</small>
+                      <small>Orchestrator verifies or continues subagent work</small>
                     </span>
                     <i></i>
                   </button>
@@ -518,6 +569,13 @@
                           <i></i>
                         </button>
                       </div>
+                      <label class="sheet-field">
+                        <span>Agent time per iteration</span>
+                        <div class="sheet-select-wrap">
+                          <select id="chatLoopTimeout"></select>
+                          <span data-icon="down"></span>
+                        </div>
+                      </label>
                       <button
                         type="button"
                         id="chatLoopClarify"
@@ -563,6 +621,14 @@
                   </div>
                 </fieldset>
               </div>
+
+              <div
+                id="subagentApprovalStack"
+                class="subagent-approval-stack"
+                hidden
+                role="region"
+                aria-label="Subagent approvals needed"
+              ></div>
 
               <div
                 id="needsInputBanner"
@@ -667,6 +733,15 @@
                   aria-label="Exit voice mode"
                   data-icon="close"
                 ></button>
+              </div>
+
+              <div id="archivedContextBanner" class="archived-context-banner" hidden role="status" aria-live="polite">
+                <span class="archived-banner-icon" data-icon="archive" aria-hidden="true"></span>
+                <div class="archived-banner-copy">
+                  <strong>Archived context</strong>
+                  <span>Read-only. Restore to send messages or run schedules.</span>
+                </div>
+                <button type="button" class="archived-restore-btn" id="restoreContextBtn">Restore</button>
               </div>
 
               <div id="heartbeats" hidden aria-label="Heartbeats in this chat"></div>
@@ -779,15 +854,14 @@
                       data-icon="mic"
                     ></button>
                     <button
-                      class="icon-button voice-prism-btn"
+                      class="icon-button"
                       type="button"
                       id="voiceModeBtn"
                       aria-label="Voice mode"
                       aria-pressed="false"
                       title="Hands-free voice mode: auto-send, speak replies, and keep listening"
-                    >
-                      <span class="voice-orb" aria-hidden="true"></span>
-                    </button>
+                      data-icon="waveform"
+                    ></button>
                     <button
                       class="icon-button"
                       type="button"
@@ -809,6 +883,35 @@
               </form>
             </div>
           </div>
+          <dialog id="taskDialog" aria-labelledby="taskTitle">
+            <div class="task-head">
+              <button id="taskBack" type="button" class="icon-button" data-icon="chevronLeft" aria-label="Back to tasks" hidden></button>
+              <h2 id="taskTitle">Tasks</h2>
+              <button type="button" class="icon-button" data-close data-icon="close" aria-label="Close tasks"></button>
+            </div>
+            <button class="btn" type="button" id="taskPermissions" hidden>Review Antigravity permissions</button>
+            <div id="taskContext"></div>
+            <p id="taskHint" class="card-sub"></p>
+            <div id="taskList" role="region" aria-label="Tasks in this context"></div>
+            <button class="btn" type="button" id="newTask">Start a separate task</button>
+            <div id="taskDetail" hidden>
+              <strong id="taskGoal"></strong>
+              <div class="task-summary">
+                <strong id="taskStatus" role="status"></strong>
+                <span id="taskAgent"></span>
+                <span id="taskElapsed"></span>
+              </div>
+              <div id="taskActivity" role="status" hidden></div>
+              <div id="taskTranscript" role="region" aria-label="Task messages" tabindex="0"></div>
+              <div id="taskActions" class="task-item"></div>
+              <div id="taskApproval" class="task-approval" hidden role="region" aria-label="Task approval"></div>
+              <form id="taskComposer">
+                <textarea id="taskDraft" rows="2" placeholder="Steer this task…" aria-label="Message this task"></textarea>
+                <button class="icon-button" type="submit" id="taskSend" aria-label="Send to this task" data-icon="send" disabled></button>
+              </form>
+              <div id="taskFeedback" role="status" hidden></div>
+            </div>
+          </dialog>
         </section>
       </main>
 
@@ -908,6 +1011,43 @@
                   <p class="card-sub" id="activeHostAddress"></p>
                   <button type="button" class="btn" id="hostRename">Rename</button>
                 </div>
+                <button type="button" class="btn" id="showInstall" hidden>Add ACE to Home Screen</button>
+                <details class="glass-card settings-disclosure" id="pwaCard" hidden>
+                  <summary>
+                    <span class="disc-title"><span data-icon="phone"></span>Connect an iPhone or iPad</span>
+                    <span class="disc-meta" id="pwaStatus" role="status"></span>
+                    <span class="disc-chev" data-icon="down"></span>
+                  </summary>
+                  <div class="disc-body">
+                    <p class="card-sub" id="pwaAddress"></p>
+                    <div id="pwaSetup" hidden>
+                      <p class="card-sub">
+                        Use a private LAN or VPN address, a DNS name that resolves to it and a certificate
+                        your phone trusts. Start ACE with these options, replacing the examples.
+                      </p>
+                      <pre>ace daemon \
+  --pwa-bind 100.64.0.8:8443 \
+  --pwa-host ace.example.com \
+  --pwa-cert /path/fullchain.pem \
+  --pwa-key /path/key.pem</pre>
+                      <p class="card-sub">Keep the key private. Leave router forwarding off.</p>
+                    </div>
+                    <div id="pwaReady" hidden>
+                      <p class="card-sub">A paired device can read files and run commands. Show the code only to someone you trust.</p>
+                      <div class="btn-row">
+                        <button class="btn primary" id="pwaInvite" type="button">Create QR code</button>
+                        <button class="btn" id="pwaHide" type="button" hidden>Hide code</button>
+                      </div>
+                      <div id="pwaQr" class="qr-wrap" hidden>
+                        <div id="pwaCode" role="img" aria-label="Private ACE pairing QR code"></div>
+                        <span>Single use · expires in 15 minutes</span>
+                        <div id="pwaCopy"></div>
+                        <p class="card-sub">Scan with Camera on the same network or VPN. Open in Safari, then choose Share → Add to Home Screen.</p>
+                      </div>
+                    </div>
+                    <p class="form-error" id="pwaIssue" role="alert"></p>
+                  </div>
+                </details>
                 <section class="glass-card hero-card" id="internetCard" aria-label="Phone setup" hidden>
                   <div class="setup-side">
                     <div class="setup-kicker"><span data-icon="phone"></span>Android setup</div>
@@ -1284,6 +1424,10 @@
                       <input class="ace-switch" type="checkbox" id="loopInfinite" />
                     </label>
                   </div>
+                  <div class="field">
+                    <label for="loopTimeout">Agent time per iteration</label>
+                    <select id="loopTimeout"></select>
+                  </div>
                   <div class="paired-fields">
                     <div class="field">
                       <label for="loopBreaker">Failure limit</label>
@@ -1410,27 +1554,6 @@
       <p class="permission-intro">Approval required. Each choice applies to one request. Unanswered requests expire after 15 minutes.</p>
       <div id="permissionItems"></div>
       <p id="permissionError" role="alert"></p>
-    </dialog>
-    <dialog id="taskDialog" aria-labelledby="taskTitle">
-      <div class="task-head">
-        <button id="taskBack" type="button" class="icon-button" data-icon="chevronLeft" aria-label="Back to tasks" hidden></button>
-        <h2 id="taskTitle">Active subagents</h2>
-        <button type="button" class="icon-button" data-close data-icon="close" aria-label="Close tasks"></button>
-      </div>
-      <button class="btn" type="button" id="taskPermissions" hidden>Review Antigravity permissions</button>
-      <p id="taskHint" class="card-sub"></p>
-      <div id="taskList" aria-live="polite"></div>
-      <button class="btn" type="button" id="newTask">Start a separate task</button>
-      <div id="taskDetail" hidden>
-        <div class="task-summary">
-          <strong id="taskStatus" role="status"></strong>
-          <span id="taskAgent"></span>
-          <span id="taskElapsed"></span>
-        </div>
-        <div id="taskActivity" role="status" hidden></div>
-        <div id="taskTranscript" role="region" aria-label="Subagent messages" tabindex="0"></div>
-        <div id="taskActions" class="task-item"></div>
-      </div>
     </dialog>
     <dialog id="adjustDialog" aria-labelledby="adjustTitle">
       <form method="dialog">
@@ -1592,6 +1715,10 @@
           <button type="submit" class="btn primary" id="renameContext">Rename</button>
           <button type="button" class="btn" data-close>Cancel</button>
         </div>
+        <div id="contextArchiveSection" class="context-archive-section">
+          <button type="button" class="btn" id="archiveContext"></button>
+          <p class="card-sub" id="contextArchiveHint"></p>
+        </div>
         <div class="context-id">
           <div id="copyContextId"></div>
           <code id="contextId"></code>
@@ -1616,13 +1743,13 @@
             <option value="heartbeat">This chat · Heartbeat</option>
           </select>
         </div>
-        <div id="scheduleFresh">
+        <div class="field" id="scheduleFresh">
+          <label for="scheduleWorkspace">Workspace</label>
+          <select id="scheduleWorkspace" required></select>
+        </div>
+        <div id="scheduleAgentSettings">
           <div class="field">
-            <label for="scheduleWorkspace">Workspace</label>
-            <select id="scheduleWorkspace" required></select>
-          </div>
-          <div class="field">
-            <label for="scheduleAgent">Agent settings</label>
+            <label for="scheduleAgent">Run with agent</label>
             <select id="scheduleAgent" required></select>
           </div>
           <div class="field permission-field">
@@ -1785,6 +1912,19 @@
         <img id="lightboxImg" alt="" />
       </div>
     </dialog>
+    <dialog id="installDialog" aria-labelledby="installTitle">
+      <img src="/icon.png" alt="" width="60" height="60" />
+      <h2 id="installTitle">Add ACE to your Home Screen</h2>
+      <p>Paired with <strong id="installHost"></strong>. Keep this computer running and stay on its private network or VPN.</p>
+      <ol>
+        <li>In Safari, tap <strong>Share</strong>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V2m-4 4 4-4 4 4M7 10H4v11h16V10h-3" /></svg>.
+          Check the More menu if needed.</li>
+        <li>Choose <strong>Add to Home Screen</strong>.</li>
+        <li>Leave <strong>Open as Web App</strong> on if shown. Tap <strong>Add</strong>, then open ACE from its icon.</li>
+      </ol>
+      <button type="button" class="btn primary" data-close>Continue in Safari</button>
+    </dialog>
     <dialog id="pairDialog">
       <form id="pasteInvite">
         <picture>
@@ -1792,10 +1932,10 @@
           <img width="112" height="112" src="/prism.jpg" class="prism-thumb" alt="" />
         </picture>
         <h2>Pair this device</h2>
-        <p>On your computer, open Settings → Hosts, select the current host and create a pairing link.</p>
+        <p id="pairHelp">On your computer, open Settings → Hosts, select the current host and create a pairing link.</p>
         <div class="field">
           <label for="pairInput">Pairing link</label
-          ><input id="pairInput" autocomplete="off" placeholder="Paste your link here" required />
+          ><input id="pairInput" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste your link here" required />
         </div>
         <p id="pairIssue" role="status"></p>
         <button class="btn primary">Pair device</button>

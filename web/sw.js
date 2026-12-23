@@ -1,19 +1,24 @@
-const CACHE = "ace-prism-" + (new URL(location.href).searchParams.get("ui") || "v68");
+const CACHE = "ace-prism-" + (self.ACE_UI_REVISION || "v78");
 const ASSETS = [
   "/",
   "/styles.css",
   "/prism.js",
   "/app.js",
   "/refresh.js",
+  "/pwa.js",
   "/hosts.js",
   "/loops.js",
   "/schedules.js",
   "/manifest.json",
   "/icon.png",
   "/icon.svg",
+  "/mark.svg",
   "/prism.jpg",
   "/prism-light.svg",
+  "/cache.js",
   "/chat.js",
+  "/browser-handoff.js",
+  "/browser-handoff.css",
   "/downloads.js",
   "/permissions.js",
   "/drawer.js",
@@ -30,14 +35,14 @@ const ASSETS = [
   "/vendor/xterm-links.js",
   "/vendor/xterm.css",
 ];
-self.addEventListener("install", (e) =>
-  e.waitUntil(
-    caches
-      .open(CACHE)
-      .then((c) => c.addAll(ASSETS))
-      .then(() => self.skipWaiting()),
-  ),
-);
+self.addEventListener("install", (e) => {
+  self.skipWaiting();
+  e.waitUntil(caches.open(CACHE).then((cache) => {
+    // The page can still be fetching these same files during a host update.
+    const signal = AbortSignal.timeout(30000);
+    return cache.addAll(ASSETS.map((path) => new Request(path, { cache: "no-store", signal })));
+  }));
+});
 self.addEventListener("activate", (e) =>
   e.waitUntil(
     caches
@@ -48,6 +53,6 @@ self.addEventListener("activate", (e) =>
 );
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
-  if (url.origin === location.origin && ASSETS.includes(url.pathname))
-    e.respondWith(fetch(e.request).catch(() => caches.match(url.pathname)));
+  if (e.request.method === "GET" && url.origin === location.origin && ASSETS.includes(url.pathname))
+    e.respondWith(fetch(e.request).catch(() => caches.match(url.pathname, { cacheName: CACHE })));
 });

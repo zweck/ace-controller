@@ -18,7 +18,7 @@ use std::{
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout, Command},
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::{Instant, sleep_until, timeout},
 };
 use uuid::Uuid;
@@ -50,9 +50,13 @@ impl Watchdog {
         }
     }
 
-    async fn silence(&mut self, running_command: bool) -> anyhow::Error {
+    async fn silence(
+        &mut self,
+        running_command: bool,
+        paused: &mut Option<watch::Receiver<bool>>,
+    ) -> anyhow::Error {
         let limit = self.silence_limit(running_command);
-        tokio::time::sleep(limit).await;
+        super::sleep_unless_paused(limit, paused).await;
         if let Some(alert) = self.on_stall.take()
             && !alert()
         {
@@ -98,6 +102,7 @@ pub(super) async fn run(
     review: Review,
     stop: impl Future<Output = Result<()>>,
     mut watchdog: Watchdog,
+    mut idle_paused: Option<watch::Receiver<bool>>,
     output: impl FnMut(Output<'_>) -> Result<()>,
 ) -> Result<ReplyStatus> {
     let dir = cmd
@@ -122,10 +127,10 @@ pub(super) async fn run(
         stopped = stop => stopped.map(|()| ReplyStatus::Stopped),
         res = async {
             let session = tokio::select! {
-                error = watchdog.silence(false) => return Err(error),
+                error = watchdog.silence(false, &mut idle_paused) => return Err(error),
                 result = rpc.open(cwd,target) => result?,
             };
-            rpc.turn(&session, cwd, prompt, review, watchdog, output).await
+            rpc.turn(&session, cwd, prompt, review, watchdog, idle_paused, output).await
         } => res,
     };
     terminate(&mut child).await;
@@ -536,6 +541,7 @@ impl Connection {
         prompt: &str,
         review: Review,
         mut watchdog: Watchdog,
+        mut idle_paused: Option<watch::Receiver<bool>>,
         mut output: impl FnMut(Output<'_>) -> Result<()>,
     ) -> Result<ReplyStatus> {
         self.id += 1;
@@ -560,7 +566,7 @@ impl Connection {
             let running_command = tools.values().any(Tool::running_command);
             let event = tokio::select! {
                 biased;
-                error = watchdog.silence(running_command), if deadline.is_none() => return Err(error),
+                error = watchdog.silence(running_command, &mut idle_paused), if deadline.is_none() => return Err(error),
                 _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                     bail!(ReviewClosed("Antigravity permission expired without approval."));
                 }
@@ -647,6 +653,12 @@ impl Connection {
                 let mut tool = tools.get(call_id).cloned().unwrap_or_default();
                 tool.update(call);
                 let deny = once(&params["options"], "reject_once");
+                if review.permissions.is_deny_all() {
+                    self.declined = true;
+                    denial = Some("Tool permissions are disabled during read-only consultation.");
+                    self.answer(id, deny.as_deref()).await?;
+                    continue;
+                }
                 let Some(allow) = once(&params["options"], "allow_once") else {
                     denial =
                         Some("Antigravity did not offer a unique Allow once option for this tool.");
@@ -968,6 +980,7 @@ mod tests {
                 limit: Duration::from_millis(250),
                 on_stall: None,
             },
+            None,
             |event| {
                 if let Output::Text(text) = event {
                     reply.push_str(text);
@@ -1030,10 +1043,60 @@ mod tests {
                 limit: Duration::from_millis(250),
                 on_stall: None,
             },
+            None,
             |_| Ok(()),
         );
         let (status, ()) = tokio::join!(task, simulate);
         assert_eq!(status.unwrap(), ReplyStatus::Completed);
+        assert!(permissions.list().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deny_all_rejects_acp_tool_permission_without_blocking() {
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(std::env::temp_dir()).args(["-c", r#"
+            read -r init
+            echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+            read -r new
+            echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ours"}}'
+            read -r prompt
+            echo '{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"ours","toolCall":{"kind":"read","toolCallId":"a","locations":[{"path":"/demo"}]},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}'
+            read -r decision
+            case "$decision" in *'"optionId":"no"'*) ;; *) exit 1;; esac
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"declined"}}}}'
+            echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+        "#]);
+        let permissions = Permissions::deny_all();
+        let review = Review {
+            permissions: permissions.clone(),
+            source: Source::Agent {
+                agent_id: Uuid::new_v4(),
+                title: "consult".into(),
+            },
+        };
+        let target: ChatTarget =
+            serde_json::from_value(json!({"provider":"antigravity"})).unwrap();
+        let err = run(
+            cmd,
+            &target,
+            "test",
+            review,
+            std::future::pending(),
+            Watchdog {
+                limit: Duration::from_secs(2),
+                on_stall: None,
+            },
+            None,
+            |_| Ok(()),
+        )
+        .await
+        .expect_err("deny_all should reject tool permissions and fail closed");
+        assert!(
+            err.to_string().contains("permission denied")
+                || err.to_string().contains("read-only consultation"),
+            "unexpected error: {err}"
+        );
         assert!(permissions.list().is_empty());
     }
 

@@ -37,6 +37,18 @@ enum Commands {
         /// Also listen on this private LAN or VPN address for pairing
         #[arg(long, env = "ACE_MESH_IP")]
         address: Option<std::net::IpAddr>,
+        /// Serve the web app over HTTPS on a specific private LAN or VPN IP:PORT
+        #[arg(long, env = "ACE_PWA_BIND", value_name = "IP:PORT", requires_all = ["pwa_host", "pwa_cert", "pwa_key"])]
+        pwa_bind: Option<std::net::SocketAddr>,
+        /// Private DNS name covered by the web app certificate
+        #[arg(long, env = "ACE_PWA_HOST", requires = "pwa_bind")]
+        pwa_host: Option<String>,
+        /// PEM certificate chain trusted by the phone, leaf first
+        #[arg(long, env = "ACE_PWA_CERT", requires = "pwa_bind")]
+        pwa_cert: Option<std::path::PathBuf>,
+        /// PEM private key for the web app certificate
+        #[arg(long, env = "ACE_PWA_KEY", requires = "pwa_bind")]
+        pwa_key: Option<std::path::PathBuf>,
         /// Enable direct Android TLS. Use auto for a temporary router mapping or give public DNS:port.
         #[arg(long, env = "ACE_INTERNET", value_name = "auto|HOST:PORT")]
         internet: Option<String>,
@@ -69,6 +81,9 @@ enum Commands {
         /// Make a direct, certificate-pinned Android invitation
         #[arg(long)]
         internet: bool,
+        /// Make a private HTTPS invitation for the iPhone web app
+        #[arg(long, conflicts_with = "internet")]
+        pwa: bool,
     },
     /// Send a spoken/text command directly to the Voice Conductor
     Say {
@@ -86,6 +101,9 @@ enum Commands {
         mode: Option<String>,
         #[arg(long)]
         verify: Option<String>,
+        /// Agent execution time per iteration (1–120 minutes, default 5 or 30 for Antigravity).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=i64::from(ace_protocol::MAX_ITERATION_TIMEOUT_MINUTES)))]
+        iteration_timeout_minutes: Option<u16>,
         #[arg(long, default_value_t = true)]
         infinite: bool,
     },
@@ -100,6 +118,10 @@ async fn main() -> Result<()> {
         Commands::Daemon {
             host,
             address,
+            pwa_bind,
+            pwa_host,
+            pwa_cert,
+            pwa_key,
             internet,
             internet_bind,
             port,
@@ -120,6 +142,12 @@ async fn main() -> Result<()> {
             run_daemon(DaemonOptions {
                 host,
                 address,
+                pwa: ace_daemon::PwaOptions {
+                    bind: pwa_bind,
+                    host: pwa_host,
+                    cert: pwa_cert,
+                    key: pwa_key,
+                },
                 internet,
                 internet_bind,
                 port,
@@ -202,9 +230,15 @@ async fn main() -> Result<()> {
             println!("  Voice Loaded   : {}", tel.voice_models_loaded);
             println!("  Uptime         : {}s", tel.uptime_secs);
         }
-        Commands::Pair { internet } => {
+        Commands::Pair { internet, pwa } => {
             let client = reqwest::Client::new();
-            let route = if internet { "internet/pair" } else { "pair" };
+            let route = if internet {
+                "internet/pair"
+            } else if pwa {
+                "pwa/pair"
+            } else {
+                "pair"
+            };
             let response = client
                 .get(format!("{}/api/{}", cli.url, route))
                 .send()
@@ -239,6 +273,7 @@ async fn main() -> Result<()> {
             provider,
             mode,
             verify,
+            iteration_timeout_minutes,
             infinite,
         } => {
             let prov = match provider.to_ascii_lowercase().as_str() {
@@ -275,6 +310,7 @@ async fn main() -> Result<()> {
                 verify_command: verify,
                 infinite,
                 max_iterations: if infinite { None } else { Some(5) },
+                iteration_timeout_minutes,
                 breaker_threshold: 3,
                 context_hygiene_pct: 65,
                 adversarial_review: true,
@@ -282,7 +318,7 @@ async fn main() -> Result<()> {
                 isolate_worktree: true,
             };
             let client = reqwest::Client::new();
-            if cfg.target.options.mode.is_some() {
+            if cfg.target.options.mode.is_some() || iteration_timeout_minutes.is_some() {
                 let catalog: serde_json::Value = client
                     .get(format!("{}/api/catalog", cli.url))
                     .send()
@@ -291,8 +327,13 @@ async fn main() -> Result<()> {
                     .json()
                     .await?;
                 anyhow::ensure!(
-                    catalog["loop_targets"] == true,
+                    cfg.target.options.mode.is_none() || catalog["loop_targets"] == true,
                     "Update the host before selecting a loop mode"
+                );
+                anyhow::ensure!(
+                    iteration_timeout_minutes.is_none()
+                        || catalog["loop_iteration_timeout"] == true,
+                    "Update the host before setting an iteration timeout"
                 );
             }
             let res: serde_json::Value = client
@@ -306,6 +347,11 @@ async fn main() -> Result<()> {
             anyhow::ensure!(
                 res["config"]["mode"].as_str() == cfg.target.options.mode.as_deref(),
                 "Host did not confirm the selected mode"
+            );
+            anyhow::ensure!(
+                res["config"]["iteration_timeout_minutes"].as_u64()
+                    == iteration_timeout_minutes.map(u64::from),
+                "Host did not confirm the selected iteration timeout"
             );
             println!(
                 "Started perpetual loop: {}",

@@ -17,6 +17,8 @@ module.exports = async function phoneSetup(browser, dir) {
     }
     if (url.pathname === "/prism.jpg")
       return route.fulfill({ path: dir + "/assets/ui" + url.pathname });
+    if (url.pathname === "/ui/prism-light.svg")
+      return route.fulfill({ path: dir + "/assets" + url.pathname });
     return route.abort();
   });
   await page.addInitScript(() => {

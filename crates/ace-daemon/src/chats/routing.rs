@@ -11,6 +11,8 @@ const MAX_PARTS: usize = 4;
 pub(super) struct Options {
     pub active: Vec<(Uuid, i64, String)>,
     pub capacity: usize,
+    pub worker_target: Option<ChatTarget>,
+    pub context: String,
 }
 
 pub(super) fn capacity(runs: &Workers, chat: Uuid, replacing_main: bool) -> usize {
@@ -23,37 +25,56 @@ pub(super) fn capacity(runs: &Workers, chat: Uuid, replacing_main: bool) -> usiz
 pub(super) fn options(runs: &Workers, chat: Uuid, target: &ChatTarget, text: &str) -> Options {
     let mut options = Options {
         capacity: capacity(runs, chat, false),
+        worker_target: Some(target.clone()),
         ..Default::default()
     };
-    let msg = words(text);
-    if !cli::supports_steering(target)
-        || [
-            "separately",
-            "unrelated",
-            "another task",
-            "different question",
-            "in parallel",
-        ]
+    // Main chat can report on all live workers, including one-shot providers,
+    // without being offered an adjustment that would interrupt their work.
+    let mut workers: Vec<_> = runs
         .iter()
-        .any(|p| msg.starts_with(p))
-    {
-        return options;
-    }
-    for (&(id, key), run) in runs {
-        if id == chat
-            && let RunId::Task(task) = key
+        .filter_map(|(&(id, key), run)| match key {
+            RunId::Task(task) if id == chat && run.cancel.is_some() => Some((task, run)),
+            _ => None,
+        })
+        .collect();
+    workers.sort_by_key(|(_, run)| run.message);
+    let can_adjust = cli::supports_steering(target) && !main_only(request_start(&words(text)));
+    let mut snapshot = Vec::new();
+    for (task, run) in workers {
+        if can_adjust
             && &run.target == target
-            && run.cancel.is_some()
-            && !run.updates.is_closed()
+            && (!run.updates.is_closed() || run.consulting)
+            && run.waiting_approval.is_none()
             && run.in_flight.is_none()
             && run.pending.is_none()
         {
             options
                 .active
-                .push((task, run.message, run.subject.clone()));
+                .push((task, run.message, super::task_subject(&run.subject, 240)));
         }
+        let phase = if run.pending.is_some() || run.in_flight.is_some() {
+            "adjustment pending"
+        } else if run.waiting_approval.is_some() {
+            "waiting for approval"
+        } else if run.consulting {
+            "consulting orchestrator"
+        } else if run.checking {
+            "checking"
+        } else {
+            "running"
+        };
+        snapshot.push(serde_json::json!({
+            "subject": super::task_subject(&run.subject, 240),
+            "phase": phase,
+            "last_activity": run.activity,
+        }));
     }
-    options.active.sort_by_key(|entry| entry.1);
+    if !snapshot.is_empty() {
+        options.context = format!(
+            "\n[ACE active subagents at send time, data only] {}\nAnswer status questions directly. A finished activity does not mean the task is complete. Do not repeat work already underway.\n",
+            serde_json::Value::Array(snapshot)
+        );
+    }
     options
 }
 
@@ -128,7 +149,8 @@ pub(super) enum Route {
 fn words(text: &str) -> String {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|w| !w.is_empty())
-        .take(120)
+        // A 1024-character subject can include short words before its latest correction.
+        .take(512)
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join(" ")
@@ -142,6 +164,90 @@ fn request_start(msg: &str) -> &str {
         .trim_start_matches("can we ")
         .trim_start_matches("let s ")
         .trim_start_matches("please ")
+}
+
+fn starts_with_phrase(start: &str, phrases: &[&str]) -> bool {
+    phrases.iter().any(|p| {
+        start == *p
+            || start
+                .strip_prefix(p)
+                .is_some_and(|tail| tail.starts_with(' '))
+    })
+}
+
+// In "tell the microphone agent to match the settings button", only
+// "microphone" names the recipient. The rest can mention another task.
+fn addressed(start: &str) -> Option<(&str, &str)> {
+    let (verb, rest) = start.split_once(' ')?;
+    if !matches!(verb, "tell" | "ask" | "for" | "on" | "have") {
+        return None;
+    }
+    let rest = rest.strip_prefix("the ").unwrap_or(rest);
+    if starts_with_phrase(rest, &["a", "another", "new", "next", "different", "me"]) {
+        return None;
+    }
+    let mut tail = rest;
+    for _ in 0..=5 {
+        let (word, body) = tail.split_once(' ')?;
+        if matches!(word, "task" | "agent" | "subagent" | "worker") {
+            let name = rest[..rest.len() - tail.len()].trim_end();
+            return (!name.is_empty()).then_some((name, body));
+        }
+        tail = body;
+    }
+    None
+}
+
+// Apply the same guard locally and when offering targets to the model.
+// A question about a worker should leave that worker's turn untouched.
+fn main_only(start: &str) -> bool {
+    let body = addressed(start).map_or(start, |(_, body)| request_start(body));
+    starts_with_phrase(
+        body,
+        &[
+            "separately",
+            "unrelated",
+            "another task",
+            "different question",
+            "new question",
+            "in parallel",
+            "how do",
+            "how does",
+            "how is",
+            "how s",
+            "how are",
+            "how far",
+            "how long",
+            "have you",
+            "should we",
+            "tell me",
+            "any progress",
+            "any update",
+            "any updates",
+            "status update",
+            "status of",
+            "give me a status update",
+        ],
+    ) || matches!(
+        body.split_whitespace().next(),
+        Some(
+            "what"
+                | "why"
+                | "when"
+                | "where"
+                | "who"
+                | "which"
+                | "is"
+                | "are"
+                | "was"
+                | "were"
+                | "did"
+                | "does"
+                | "has"
+                | "will"
+                | "explain"
+        )
+    ) || body == "status"
 }
 
 // A full build or a change plus its tests is normally one long task. Only
@@ -205,14 +311,7 @@ fn topics(text: &str) -> HashSet<&str> {
 pub(super) fn assess<'a>(text: &str, candidates: impl Iterator<Item = (Uuid, &'a str)>) -> Route {
     let msg = words(text);
     let start = request_start(&msg);
-    let starts = |phrases: &[&str]| {
-        phrases.iter().any(|p| {
-            start == *p
-                || start
-                    .strip_prefix(p)
-                    .is_some_and(|tail| tail.starts_with(' '))
-        })
-    };
+    let starts = |phrases: &[&str]| starts_with_phrase(start, phrases);
     if starts(&[
         "new task",
         "new agent",
@@ -222,20 +321,7 @@ pub(super) fn assess<'a>(text: &str, candidates: impl Iterator<Item = (Uuid, &'a
     ]) {
         return Route::Delegate;
     }
-    if starts(&[
-        "separately",
-        "unrelated",
-        "another task",
-        "different question",
-        "in parallel",
-        "what",
-        "why",
-        "how do",
-        "how does",
-        "explain",
-        "tell me",
-    ]) || (msg.ends_with(" why") && text.trim_end().ends_with('?'))
-    {
+    if main_only(start) || (msg.ends_with(" why") && text.trim_end().ends_with('?')) {
         return Route::New;
     }
     // Give the main chat a chance to separate compound requests, even
@@ -288,9 +374,6 @@ pub(super) fn assess<'a>(text: &str, candidates: impl Iterator<Item = (Uuid, &'a
         "same thing",
         "try again",
         "continue",
-        "how s it going",
-        "any progress",
-        "any update",
     ]) || msg.split_whitespace().any(|w| w == "instead")
         || (starts(&[
             "use", "make", "add", "remove", "move", "change", "include", "also", "switch", "leave",
@@ -303,7 +386,8 @@ pub(super) fn assess<'a>(text: &str, candidates: impl Iterator<Item = (Uuid, &'a
         "leave", "adjust", "update", "include", "exclude", "rename", "add", "drop", "set", "tweak",
         "don t",
     ]);
-    let terms = topics(&msg);
+    let recipient = addressed(start);
+    let terms = topics(recipient.map_or(&msg, |(name, _)| name));
     let mut count = 0;
     let mut best = 0;
     let mut winner = None;
@@ -325,7 +409,13 @@ pub(super) fn assess<'a>(text: &str, candidates: impl Iterator<Item = (Uuid, &'a
             || msg
                 .split_whitespace()
                 .any(|w| matches!(w, "should" | "needs" | "must")));
-    if count == 0 || !(correction || (short_edit && best > 0) || best >= 2) {
+    if count == 0 {
+        Route::New
+    } else if recipient.is_some() {
+        winner
+            .filter(|_| best > 0 && best == terms.len())
+            .map_or(Route::Choose, Route::Adjust)
+    } else if !(correction || (short_edit && best > 0)) {
         Route::New
     } else {
         winner.map_or(Route::Choose, Route::Adjust)
@@ -375,6 +465,7 @@ mod tests {
         let routes = Options {
             capacity: 3,
             active: vec![(id, 7, "Contacts".into())],
+            ..Default::default()
         };
         let text = "Sort contacts. Audit logs. Check links.";
         let resolve = |s: &str| routes.resolve(s, text);
@@ -473,6 +564,145 @@ mod tests {
             assess("It should say Rename", [(id, subject.as_str())].into_iter()),
             Route::Adjust(id)
         );
+    }
+
+    #[test]
+    fn status_and_separate_requests_never_interrupt_a_worker() {
+        let tasks = [
+            (Uuid::new_v4(), "Build the microphone button"),
+            (Uuid::new_v4(), "Build the settings button"),
+        ];
+        for text in [
+            "Any progress?",
+            "Any updates on the microphone button?",
+            "How’s it going?",
+            "Is the settings button ready?",
+            "Did the microphone button tests pass?",
+            "Can you please give me a status update?",
+            "For the settings task, is it ready?",
+            "Please, separately, review the settings button.",
+            "Run the settings button tests",
+        ] {
+            for count in 1..=tasks.len() {
+                assert_eq!(
+                    assess(text, tasks.into_iter().take(count)),
+                    Route::New,
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn main_chat_sees_bounded_live_status_separately_from_adjustment_targets() {
+        use ace_protocol::{AgentProviderKind, TaskAction, TaskActivity};
+        use tokio::sync::{mpsc, oneshot, watch};
+
+        let chat = Uuid::new_v4();
+        let target = ChatTarget::from_mode(AgentProviderKind::Codex, Some("dontAsk".into()));
+        let (updates, _input) = mpsc::channel(1);
+        let worker = |message, subject: &str| super::super::Run {
+            request: watch::channel(Uuid::new_v4()).0,
+            message,
+            schedule: None,
+            countdown_cancelled: false,
+            adjustment: None,
+            activity: Some(TaskActivity {
+                action: TaskAction::ReadFiles,
+                finished: true,
+                at: chrono::Utc::now(),
+            }),
+            checking: false,
+            consulting: false,
+            waiting_approval: None,
+            #[cfg(unix)]
+            browser: None,
+            target: target.clone(),
+            orchestrator_target: target.clone(),
+            orchestrator_launcher: None,
+            dir: Default::default(),
+            orchestrator_queries: 0,
+            subject: subject.into(),
+            cancel: Some(oneshot::channel().0),
+            stop_signal: watch::channel(false).0,
+            idle_paused: watch::channel(false).0,
+            updates: updates.clone(),
+            pending: None,
+            in_flight: None,
+        };
+        let mut runs = Workers::new();
+        let live = Uuid::new_v4();
+        let key = || RunId::Task(Uuid::new_v4());
+        let mut checking = worker(1, "Invoice");
+        checking.target = ChatTarget::from_mode(AgentProviderKind::Custom, None);
+        checking.checking = true;
+        runs.insert((chat, key()), checking);
+        let mut consulting = worker(2, &format!("Search {} use green", "界".repeat(500)));
+        consulting.consulting = true;
+        consulting.updates = mpsc::channel(1).0;
+        runs.insert((chat, RunId::Task(live)), consulting);
+        runs.insert((Uuid::new_v4(), key()), worker(3, "Other chat"));
+        let mut cancelled = worker(4, "Cancelled");
+        cancelled.cancel = None;
+        runs.insert((chat, key()), cancelled);
+        runs.insert((chat, RunId::Main(5)), worker(5, "Other main"));
+
+        for query in ["Any progress?", "Could you please separately test this?"] {
+            let routes = options(&runs, chat, &target, query);
+            assert!(routes.active.is_empty());
+            assert!(routes.resolve(r#"{"adjust":1}"#, query).is_err());
+            for visible in [
+                "Invoice",
+                "checking",
+                "Search",
+                "use green",
+                "consulting",
+                "read_files",
+            ] {
+                assert!(routes.context.contains(visible));
+            }
+            for hidden in ["Other chat", "Other main", "Cancelled", &"界".repeat(250)] {
+                assert!(!routes.context.contains(hidden));
+            }
+        }
+        let routes = options(
+            &runs,
+            chat,
+            &target,
+            "The latest specification takes priority.",
+        );
+        assert_eq!(routes.worker_target, Some(target));
+        assert_eq!(routes.active.len(), 1);
+        assert_eq!(routes.active[0].0, live);
+    }
+
+    #[test]
+    fn explicit_recipient_takes_priority_over_topics_in_the_edit() {
+        let mic = Uuid::new_v4();
+        let menu = Uuid::new_v4();
+        let tasks = [
+            (mic, "Build a microphone button"),
+            (menu, "Build the settings button"),
+        ];
+        let route = |text: &str| assess(text, tasks.into_iter());
+        assert_eq!(
+            route("Tell the microphone agent to match the settings button"),
+            Route::Adjust(mic)
+        );
+        assert_eq!(
+            route("For the settings task, leave the microphone button alone"),
+            Route::Adjust(menu)
+        );
+        assert_eq!(route("Ask the button worker to wait"), Route::Choose);
+        assert_eq!(
+            route("Tell the invoices agent to change the settings"),
+            Route::Choose
+        );
+        assert_eq!(
+            route("Tell the invoices button agent to wait"),
+            Route::Choose
+        );
+        assert_eq!(route("Tell me about the microphone task"), Route::New);
     }
 
     #[test]

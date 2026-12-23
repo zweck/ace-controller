@@ -1,4 +1,4 @@
-// Only HTTP desktops follow host UI updates. The document may have come from
+// Desktops and the HTTPS web app follow host updates. The document may have come from
 // the offline cache, so never use the first connection as its version.
 const validRevision = (v) => /^[a-f0-9]{64}$/.test(v);
 const stamp = document.querySelector('meta[name="ace-ui"]')?.content;
@@ -6,7 +6,20 @@ export const uiRevision = validRevision(stamp) ? stamp : null;
 const idleMs = 12000;
 const attemptKey = "ace.uiRefresh";
 
-export function desktopRefresh(canReload) {
+// A reload racing skipWaiting()/clients.claim() can leave a navigation
+// pending across two workers. Recheck on the next telemetry frame.
+async function workerChanging() {
+  if (!navigator.serviceWorker) return false;
+  try {
+    const registration = await navigator.serviceWorker.getRegistration();
+    return !!(registration?.installing || registration?.waiting ||
+      registration?.active?.state === "activating");
+  } catch {
+    return false;
+  }
+}
+
+export function hostRefresh(canReload) {
   if (!uiRevision) return;
   const draft = document.getElementById("draft");
   let pending = false, checking = false, composing = false, pickingFile = false, restore;
@@ -72,7 +85,7 @@ export function desktopRefresh(canReload) {
       if (checking) return;
       checking = true;
       try {
-        if (!idle()) return;
+        if (!idle() || await workerChanging()) return;
         const res = await fetch("/api/metrics", { cache: "no-store", signal: AbortSignal.timeout(5000) });
         const revision = res.headers.get("x-ace-ui");
         if (!res.ok || !validRevision(revision)) {
@@ -88,7 +101,7 @@ export function desktopRefresh(canReload) {
           return;
         }
         // A send, edit, disconnect or new job can race the request.
-        if (metrics.active_agents !== 0 || metrics.active_loops !== 0 || !idle()) return;
+        if (socket.readyState !== WebSocket.OPEN || metrics.active_agents !== 0 || metrics.active_loops !== 0 || !idle()) return;
         const selection = document.activeElement === draft ? {
           chat: localStorage.getItem("ace.active"), workspace: localStorage.getItem("ace.workspace"),
           start: draft.selectionStart, end: draft.selectionEnd, direction: draft.selectionDirection,

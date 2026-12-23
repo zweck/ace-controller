@@ -43,6 +43,10 @@ struct Plan {
     chat_id: Option<Uuid>,
     workspace_id: Option<i64>,
     target: Option<ChatTarget>,
+    // An omitted field preserves a saved choice on edits from older clients.
+    // An explicit null returns to the chat default.
+    #[serde(default, deserialize_with = "run_target_change")]
+    run_target: Option<Option<ChatTarget>>,
     kind: Option<ScheduleKind>,
     archive_on_finish: Option<bool>,
     isolate: Option<bool>,
@@ -53,6 +57,12 @@ struct Plan {
     clear_limits: bool,
     #[serde(default)]
     run_now: bool,
+}
+
+fn run_target_change<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<ChatTarget>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 fn next_cron(pattern: &str, timezone: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, Error> {
@@ -115,6 +125,10 @@ struct ScheduleSummary {
     #[serde(flatten)]
     job: Schedule,
     chat_title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_subagent_target: Option<ChatTarget>,
+    #[serde(default)]
+    chat_archived: bool,
     running: bool,
     // Older clients show the parent context's activity in this list.
     active_subagents: usize,
@@ -125,7 +139,7 @@ async fn list(State(s): App) -> Result<Json<Vec<ScheduleSummary>>, Error> {
     let mut counts = HashMap::new();
     let mut running = HashSet::new();
     for ((chat, key), run) in s.chat_runs.lock().iter() {
-        if let Some(id) = run.schedule_id {
+        if let Some(id) = run.schedule_id() {
             running.insert(id);
         }
         if matches!(key, super::RunId::Task(_)) {
@@ -134,13 +148,15 @@ async fn list(State(s): App) -> Result<Json<Vec<ScheduleSummary>>, Error> {
     }
     Ok(Json(
         jobs.into_iter()
-            .map(|(job, chat_title)| ScheduleSummary {
+            .map(|(job, chat_title, chat_archived, subagent)| ScheduleSummary {
                 active_subagents: job
                     .chat_id
                     .and_then(|id| counts.get(&id).copied())
                     .unwrap_or_default(),
                 running: running.contains(&job.id),
                 chat_title,
+                chat_subagent_target: subagent,
+                chat_archived,
                 job,
             })
             .collect(),
@@ -170,6 +186,9 @@ fn validate_workspace(
 }
 
 fn validate_context(s: &AppState, chat: &Chat, job: &Schedule) -> Result<(), Error> {
+    if chat.archived {
+        return Err(bad("Restore this context before scheduling or running messages."));
+    }
     check_workspace(s, chat, Some(job.workspace_id))?;
     if chat.target != job.target {
         return Err(bad(
@@ -285,6 +304,15 @@ fn save(s: &AppState, plan: Plan, editing: Option<(Uuid, u64)>) -> Result<Json<S
         )
     };
     let w = validate_workspace(s, workspace_id, &target)?;
+    let run_target = plan
+        .run_target
+        .unwrap_or_else(|| previous.and_then(|job| job.run_target.clone()));
+    if let Some(agent) = &run_target {
+        if fresh {
+            return Err(bad("Choose the agent on the fresh chat itself."));
+        }
+        installed(s, agent)?;
+    }
     let isolate = plan
         .isolate
         .unwrap_or_else(|| previous.is_some_and(|j| j.isolate));
@@ -323,6 +351,7 @@ fn save(s: &AppState, plan: Plan, editing: Option<(Uuid, u64)>) -> Result<Json<S
         chat_id: chat_id.or_else(|| new_chat.as_ref().map(|chat| chat.id)),
         workspace_id,
         target,
+        run_target,
         kind,
         isolate,
         archive_on_finish,
@@ -365,6 +394,7 @@ fn new_context(w: &ace_protocol::Workspace, id: Uuid, name: &str, target: &ChatT
         id,
         title: name.to_owned(),
         target: target.clone(),
+        subagent_target: None,
         worktree_path: (w.root != w.path).then(|| w.path.clone()),
         workspace_path: w.root.clone(),
         updated_at: Utc::now(),
@@ -377,9 +407,12 @@ fn new_context(w: &ace_protocol::Workspace, id: Uuid, name: &str, target: &ChatT
         assumed_intent: None,
         pending_clarification: None,
         pending_inputs: Vec::new(),
+        subagent_approvals: Vec::new(),
         attention: None,
         unread: false,
         unread_marker: None,
+        archived: false,
+        last_message_id: None,
     }
 }
 
@@ -407,6 +440,9 @@ struct Toggle {
 fn validate_destination(s: &AppState, job: &Schedule) -> Result<(), Error> {
     if let Some(id) = job.chat_id {
         validate_context(s, &find(s, id)?, job)?;
+        if let Some(agent) = &job.run_target {
+            installed(s, agent)?;
+        }
     } else {
         validate_workspace(s, job.workspace_id, &job.target)?;
     }
@@ -426,7 +462,7 @@ async fn run_once(
     if job.kind == ScheduleKind::Heartbeat || finished(&job, Utc::now()) {
         return Err(bad("This schedule cannot run manually."));
     }
-    if job.run_now || runs.values().any(|r| r.schedule_id == Some(id)) {
+    if job.run_now || runs.values().any(|r| r.schedule_id() == Some(id)) {
         return Err(bad("A run is already in progress."));
     }
     validate_destination(&s, &job)?;
@@ -567,7 +603,7 @@ fn submit(
         new_task: job.kind != ScheduleKind::Heartbeat,
         replace_message_id: None,
     };
-    dispatch_locked(s.clone(), id, req, Origin::Schedule(job.id), runs)?;
+    dispatch_locked(s.clone(), id, req, Origin::Schedule(job), runs)?;
     Ok(id)
 }
 
@@ -611,7 +647,7 @@ async fn dispatch_due(s: &Arc<AppState>, mut job: Schedule) -> Result<(), Error>
         job.run_now = false;
         job.paused = false;
     } else {
-        if runs.values().any(|r| r.schedule_id == Some(job.id)) {
+        if runs.values().any(|r| r.schedule_id() == Some(job.id)) {
             return Ok(());
         }
         if let Some(id) = job.chat_id
@@ -658,7 +694,7 @@ pub(crate) async fn tick(s: &Arc<AppState>) {
             && s.chat_runs
                 .lock()
                 .values()
-                .any(|r| r.schedule_id == Some(job.id))
+                .any(|r| r.schedule_id() == Some(job.id))
         {
             continue;
         }

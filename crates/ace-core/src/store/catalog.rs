@@ -6,7 +6,9 @@ use std::path::Path;
 
 const SPACES: &str = "SELECT w.id,w.path,w.root,w.name,w.branch,w.pinned,w.archived,
  (SELECT count(*) FROM chats WHERE coalesce(worktree_path,workspace_path)=w.path
-    AND id NOT IN (SELECT chat_id FROM archived_schedule_chats)),
+    AND archived=0 AND id NOT IN (SELECT chat_id FROM archived_schedule_chats)),
+ (SELECT count(*) FROM chats WHERE coalesce(worktree_path,workspace_path)=w.path
+    AND archived=1),
  w.branch IS NOT NULL AND EXISTS(
     SELECT 1 FROM chats c JOIN schedule_runs r ON c.id=r.chat_id
     JOIN schedules s ON s.id=r.schedule_id
@@ -28,7 +30,8 @@ fn workspace(r: &Row<'_>) -> rusqlite::Result<Workspace> {
         pinned: r.get(5)?,
         archived: r.get(6)?,
         chats: r.get(7)?,
-        archived_runs_only: r.get::<_, u32>(7)? == 0 && r.get(8)?,
+        archived_chats: r.get(8)?,
+        archived_runs_only: r.get::<_, u32>(7)? == 0 && r.get::<_, u32>(8)? == 0 && r.get(9)?,
     })
 }
 fn default_name(path: &str) -> String {
@@ -169,6 +172,7 @@ mod tests {
         let c = Chat {
             id: Uuid::new_v4(),
             target: target.clone(),
+            subagent_target: None,
             title: "old".into(),
             workspace_path: "/project".into(),
             worktree_path: Some("/project-branch".into()),
@@ -181,9 +185,12 @@ mod tests {
             assumed_intent: None,
             pending_clarification: None,
             pending_inputs: Vec::new(),
+            subagent_approvals: Vec::new(),
             attention: None,
             unread: false,
             unread_marker: None,
+            archived: false,
+            last_message_id: None,
             updated_at: chrono::Utc::now(),
         };
         db.create_chat(&c).unwrap();

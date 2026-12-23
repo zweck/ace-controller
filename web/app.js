@@ -1,9 +1,11 @@
-import { desktopRefresh, uiRevision } from "./refresh.js";
-import { internet, connectInternet, onReturn, request, hasPendingRequest } from "./internet.js";
-import { direct, openPeer, closePeer, hasPendingPeerCall } from "./peer.js";
+import { hostRefresh } from "./refresh.js";
+import { secureWeb } from "./pwa.js";
+import { internet, connectInternet, onReturn, request, hasPendingRequest, setDirectTransportControls } from "./internet.js";
+import { direct, openPeer, closePeer, hasPendingPeerCall, setPeerTransportControls } from "./peer.js";
 import {
   api,
   authorize,
+  canSetLoopTimeout,
   canRefreshChat,
   connected,
   disconnected,
@@ -15,6 +17,7 @@ import {
   setChatFocusListener,
   setVoiceBridge,
   setLoopBridge,
+  setLoopTimeout,
   syncContextLoops,
   handleThreadVoiceResult,
   handleVoicePrismTap,
@@ -120,7 +123,7 @@ setChatFocusListener(() => exitTerminalMode());
 onProviderReauth((provider, launcher, trigger) => startProviderReauth(provider, launcher, trigger));
 initTerminalUI({ onEnter: stopBackgroundDictation });
 
-const uiRefresh = IS_MOBILE_APP || internet ? null : desktopRefresh(() =>
+const uiRefresh = (IS_MOBILE_APP && !secureWeb) || internet ? null : hostRefresh(() =>
   !state.listening && !speakingSourceId && !activeQueue && !hasPendingRequest() && !hasPendingPeerCall() &&
   !isTerminalMode() && $("termActiveDot").hidden && !isPanelOpen() && !isComposerSheetOpen() &&
   $("loopForm").hidden && $("loopConfirm").hidden && ($("hostPage").hidden || $("hostEditor").hidden) &&
@@ -143,7 +146,6 @@ function connectWS() {
 
   ws.onopen = async () => {
     if (state.ws !== ws) return;
-    refreshAll();
     if (direct) {
       $("connLabel").textContent = "Linking";
       $("connection").dataset.state = "linking";
@@ -163,10 +165,12 @@ function connectWS() {
     $("connDot").classList.remove("offline");
     $("connLabel").textContent = direct ? "P2P" : "Live";
     $("connection").dataset.state = "live";
-    loadLoopConfigs();
     uiRefresh?.connected();
     await connected();
-    if (state.ws === ws) uiRefresh?.restored();
+    if (state.ws !== ws) return;
+    refreshAll();
+    loadLoopConfigs();
+    uiRefresh?.restored();
   };
 
   ws.onclose = () => dropWS(ws);
@@ -206,7 +210,10 @@ function handleServerEvent(evt) {
   if (evt.type?.startsWith("chat_")) return chatEvent(evt);
   if (evt.type?.startsWith("terminal_")) return terminalEvent(evt);
   switch (evt.type) {
-    case "hello":
+    case "hello": {
+      const controls = Boolean(evt.transport_controls);
+      setPeerTransportControls(controls);
+      setDirectTransportControls(controls);
       state.hardware = evt.hardware;
       state.voiceConfig = evt.voice;
       $("backendPill").textContent = evt.hardware.selected_backend.toUpperCase();
@@ -214,6 +221,7 @@ function handleServerEvent(evt) {
       syncVoiceForm();
       renderHardware();
       break;
+    }
     case "telemetry":
       $("rssPill").textContent = `${evt.rss_mb.toFixed(1)} MB`;
       updateLoopIndicators(evt.active_loops);
@@ -271,6 +279,63 @@ let speechPaused = false;
 let pauseResolvers = [];
 let nativePausedPending = false;
 const speechListeners = new Set();
+
+// Unlock audio on the Voice Mode tap. Keep the cue out of the speech queue
+// so it never interrupts a reply or triggers the next microphone turn.
+function createThinkingTone() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  let ctx;
+  try {
+    ctx = new AudioCtx();
+    ctx.resume().catch(() => {});
+  } catch {
+    return null;
+  }
+
+  let timer = null, output = null;
+  function playPair() {
+    if (ctx.state === "running") {
+      const now = ctx.currentTime;
+      output = ctx.createGain();
+      output.connect(ctx.destination);
+      for (const [delay, hz] of [[0, 523.25], [0.16, 659.25]]) {
+        const start = now + delay;
+        const note = ctx.createOscillator();
+        const envelope = ctx.createGain();
+        note.frequency.value = hz;
+        envelope.gain.setValueAtTime(0, start);
+        envelope.gain.linearRampToValueAtTime(0.045, start + 0.012);
+        envelope.gain.exponentialRampToValueAtTime(0.0001, start + 0.12);
+        note.connect(envelope).connect(output);
+        note.start(start);
+        note.stop(start + 0.12);
+      }
+    }
+    timer = setTimeout(playPair, 5000);
+  }
+
+  function setActive(active) {
+    if (active === (timer !== null)) return;
+    if (active) {
+      if (ctx.state !== "running") ctx.resume().catch(() => {});
+      timer = setTimeout(playPair, 900);
+    } else {
+      clearTimeout(timer);
+      timer = null;
+      // Fade a note in progress and silence the second even if already scheduled.
+      output?.gain.setTargetAtTime(0, ctx.currentTime, 0.003);
+      output = null;
+    }
+  }
+  return {
+    setActive,
+    close() {
+      setActive(false);
+      ctx.close().catch(() => {});
+    },
+  };
+}
 
 function emitSpeechChange() {
   const payload = { sourceId: speakingSourceId, paused: speechPaused };
@@ -1014,6 +1079,7 @@ async function sendVoiceCommand(transcript) {
 }
 
 setVoiceBridge({
+  createThinkingTone,
   speakText,
   beginSpeechStream,
   stopSpeaking,
@@ -1125,10 +1191,37 @@ function renderLoops() {
   $("loopHistoryCount").textContent = String(past.length);
   $("loopsList").innerHTML = active.map(runCard).join("");
   $("loopPast").innerHTML = past.map(runCard).join("");
+  for (const select of $("view-loops").querySelectorAll("[data-loop-timeout]")) {
+    const run = state.loops.find((lp) => lp.id === select.dataset.loopTimeout);
+    setLoopTimeout(select, run.config.iteration_timeout_minutes);
+    select.onchange = async () => {
+      const minutes = Number(select.value) || null;
+      const card = select.closest(".glass-card");
+      card.inert = true;
+      try {
+        if (!canSetLoopTimeout(minutes)) throw Error("Update the ACE host to change this time limit.");
+        const saved = await api(`loops/${run.id}/iteration-timeout`, { iteration_timeout_minutes: minutes }, "PUT");
+        if (saved?.id !== run.id || (saved.config.iteration_timeout_minutes ?? null) !== minutes) {
+          throw Error("The host did not confirm this time limit.");
+        }
+        // A newer loop event may already have arrived from another device.
+        if (state.loops.includes(run)) {
+          upsertById(state.loops, saved);
+          syncContextLoops(state.loops);
+        }
+        notice("Time limit saved.");
+      } catch (e) {
+        notice(e.message);
+      } finally {
+        renderLoops();
+      }
+    };
+  }
 }
 
 function runCard(lp) {
   const idx = Math.max(0, STAGES.indexOf(lp.stage));
+  const canEditLimit = ["paused", "tripped_breaker"].includes(lp.status) && lp.config.provider !== "conductor";
   const bars = STAGES.map(
     (s, i) =>
       `<div class="stage-seg ${i < idx ? "done" : i === idx ? "active" : ""}" title="${s}"></div>`,
@@ -1147,8 +1240,14 @@ function runCard(lp) {
       Iter <strong>#${lp.iteration}</strong> · Stage <strong>${lp.stage.replace("_", " ")}</strong> ·
       Method <strong>${lp.config.methodology.replace(/_/g, " ")}</strong> ·
       Provider <strong>${escapeHtml(display(lp.config))}</strong>
+      ${!canEditLimit && lp.config.provider !== "conductor" && lp.config.iteration_timeout_minutes
+        ? `· Agent limit <strong>${Number(lp.config.iteration_timeout_minutes)} min</strong>` : ""}
     </div>
     ${lp.last_summary ? `<div class="card-sub" style="margin-top:6px;color:var(--ink-primary)">${escapeHtml(lp.last_summary)}</div>` : ""}
+    ${canEditLimit ? `<div class="field">
+      <label for="runTimeout-${lp.id}">Agent time per iteration</label>
+      <select id="runTimeout-${lp.id}" data-loop-timeout="${lp.id}"></select>
+    </div>` : ""}
     <div class="btn-row" data-run="${lp.id}">
       ${lp.status === "running" ? '<button type="button" class="btn" data-action="pause">Pause</button>' : ""}
       ${["paused", "waiting_approval", "tripped_breaker"].includes(lp.status)
@@ -1539,7 +1638,9 @@ function escapeHtml(str) {
 }
 
 if (!internet && "serviceWorker" in navigator) {
-  navigator.serviceWorker.register(uiRevision ? "/sw.js?ui=" + uiRevision : "/sw.js").catch(() => {});
+  navigator.serviceWorker.register("/sw.js", {
+    updateViaCache: "none",
+  }).catch(() => {});
 }
 
 // Ignore results from a prior request, particularly when switching into auto-send.
@@ -1602,10 +1703,10 @@ window.__aceNativeSpeechDone = () => {
 if (internet)
   connectInternet(
     handleServerEvent,
-    () => {
+    async () => {
+      await connected();
       refreshAll();
       loadLoopConfigs();
-      connected();
     },
     disconnected,
   );

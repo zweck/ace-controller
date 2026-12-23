@@ -45,18 +45,9 @@ export const activeSpace = () =>
 export const inView = (c) => !!c && chatPath(c) === activeSpace()?.path;
 export const chatsQuery = (offset = 0, id = activeSpace().id) =>
   "chats?offset=" + offset + "&workspace_id=" + id;
-
-export function showSubagents(meta, count) {
-  meta.querySelector(".subagent-badge")?.remove();
-  if (!count) return;
-  const badge = document.createElement("b");
-  badge.className = "subagent-badge";
-  const label = count === 1 ? "subagent" : "subagents";
-  badge.title = `${count} active ${label}`;
-  badge.innerHTML = icon("agents");
-  badge.append(`${count} ${label}`);
-  meta.prepend(badge);
-}
+export const archivedChatsQuery = (offset = 0) => "chats?archived=true&offset=" + offset;
+export const totalArchivedChats = () =>
+  data?.items.filter((w) => !w.archived).reduce((sum, w) => sum + (w.archived_chats || 0), 0) || 0;
 
 export function sidebarRow(link, label, title, manage) {
   const row = document.createElement("div");
@@ -201,6 +192,8 @@ function render() {
   }
   const archived = data.items.filter((w) => w.archived);
   $("archive").hidden = !archived.length;
+  if (!archived.length) $("archive").open = false;
+  if ($("archivedSpaceCount")) $("archivedSpaceCount").textContent = archived.length ? `(${archived.length})` : "";
   const archivedSig = rowSignature(archived);
   if (archivedSig !== lastArchivedSig) {
     lastArchivedSig = archivedSig;

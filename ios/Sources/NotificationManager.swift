@@ -55,13 +55,28 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate, @un
     func maybeNotifyDirectEvent(_ payload: String, hostID: String) {
         let isFinished = payload.contains("\"chat_finished\"") && payload.contains("\"turn_done\":true")
         let isReminder = payload.contains("\"chat_assumed_intent_reminder\"")
-        guard isFinished || isReminder,
+        let isSubagentApproval = payload.contains("\"chat_subagent_approval_requested\"")
+        guard isFinished || isReminder || isSubagentApproval,
               let data = payload.data(using: .utf8),
               let evt = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = evt["type"] as? String else {
             return
         }
 
+        let taskId = evt["task_id"] as? String ?? ""
+        let chatId = evt["chat_id"] as? String ?? ""
+        let destination = taskId.isEmpty ? chatId : "\(chatId)#\(taskId)"
+        if type == "chat_subagent_approval_requested" {
+            let prefix = "ACE · Approval needed"
+            let chatTitle = (evt["chat_title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let heading = chatTitle.isEmpty ? prefix : "\(prefix) · \(chatTitle)"
+            let approvalTitle = (evt["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = approvalTitle.isEmpty
+                ? "A running subagent is waiting for your approval."
+                : "Subagent waiting: \(approvalTitle)"
+            postCompletionNotification(heading: heading, body: body, chatId: destination, failed: false, hostID: hostID)
+            return
+        }
         if type == "chat_assumed_intent_reminder" {
             let mins = max(1, (evt["minutes_left"] as? Int) ?? 5)
             let prefix = "ACE · Auto-proceeding in \(mins)m"
@@ -70,8 +85,7 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate, @un
             var summary = (evt["summary"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if summary.isEmpty { summary = "Agent's recommended option" }
             let body = "Recommended: \(summary) — open ACE to reply or cancel."
-            let chatId = evt["chat_id"] as? String ?? ""
-            postCompletionNotification(heading: heading, body: body, chatId: chatId, failed: false, hostID: hostID)
+            postCompletionNotification(heading: heading, body: body, chatId: destination, failed: false, hostID: hostID)
             return
         }
 
@@ -83,15 +97,23 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate, @un
         if status == "stopped" { return }
         let failed = status == "failed"
         let isCheck = evt["is_check"] as? Bool ?? false
-        let prefix = failed ? "ACE · Turn failed" : (isCheck ? "ACE · Verified" : "ACE · Reply ready")
+        let requiresApproval = evt["requires_approval"] as? Bool ?? false
+        let needsInput = evt["needs_input"] as? Bool ?? false
+        let prefix = failed
+            ? "ACE · Turn failed"
+            : requiresApproval
+                ? "ACE · Approval needed"
+                : needsInput
+                    ? "ACE · Input needed"
+                    : isCheck ? "ACE · Check finished"
+                    : (!taskId.isEmpty ? "ACE · Task finished" : "ACE · Reply ready")
         let title = (evt["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let heading = title.isEmpty ? prefix : "\(prefix) · \(title)"
         var summary = (evt["summary"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if summary.isEmpty {
             summary = failed ? "Turn failed — open ACE for details." : "Completion action finished."
         }
-        let chatId = evt["chat_id"] as? String ?? ""
-        postCompletionNotification(heading: heading, body: summary, chatId: chatId, failed: failed, hostID: hostID)
+        postCompletionNotification(heading: heading, body: summary, chatId: destination, failed: failed, hostID: hostID)
     }
 
     // Show completion banners even while ACE is in the foreground (e.g., looking at another chat).

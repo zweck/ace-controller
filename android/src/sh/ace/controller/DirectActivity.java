@@ -113,13 +113,28 @@ public final class DirectActivity extends AceActivity {
         boolean isFinished = payload.contains("\"chat_finished\"") && payload.contains("\"turn_done\":true");
         boolean isReminder = payload.contains("\"chat_assumed_intent_reminder\"");
         boolean isPermission = payload.contains("\"chat_permissions_changed\"");
-        if (!isFinished && !isReminder && !isPermission) return;
+        boolean isSubagentApproval = payload.contains("\"chat_subagent_approval_requested\"");
+        if (!isFinished && !isReminder && !isPermission && !isSubagentApproval) return;
         try {
             JSONObject evt = new JSONObject(payload);
             String type = evt.optString("type");
             if ("chat_permissions_changed".equals(type) && evt.optBoolean("requested", false)) {
                 postCompletionNotification("ACE · Permission needed",
                         "Open ACE to review an Antigravity request.", evt.optString("chat_id", ""), false);
+                return;
+            }
+            String chatId = evt.optString("chat_id", "");
+            String taskId = evt.optString("task_id", "");
+            String destination = taskId.isEmpty() ? chatId : chatId + "#" + taskId;
+            if ("chat_subagent_approval_requested".equals(type)) {
+                String prefix = "ACE · Approval needed";
+                String chatTitle = evt.optString("chat_title", "").trim();
+                String heading = chatTitle.isEmpty() ? prefix : (prefix + " · " + chatTitle);
+                String approvalTitle = evt.optString("title", "").trim();
+                String body = approvalTitle.isEmpty()
+                        ? "A running subagent is waiting for your approval."
+                        : ("Subagent waiting: " + approvalTitle);
+                postCompletionNotification(heading, body, destination, false);
                 return;
             }
             if ("chat_assumed_intent_reminder".equals(type)) {
@@ -130,7 +145,7 @@ public final class DirectActivity extends AceActivity {
                 String summary = evt.optString("summary", "").trim();
                 if (summary.isEmpty()) summary = "Agent's recommended option";
                 String body = "Recommended: " + summary + " — open ACE to reply or cancel.";
-                postCompletionNotification(heading, body, evt.optString("chat_id", ""), false);
+                postCompletionNotification(heading, body, destination, false);
                 return;
             }
             if (!"chat_finished".equals(type) || !evt.optBoolean("turn_done", false)) return;
@@ -138,13 +153,21 @@ public final class DirectActivity extends AceActivity {
             if ("stopped".equals(status)) return;
             boolean failed = "failed".equals(status);
             boolean isCheck = evt.optBoolean("is_check", false);
-            String prefix = failed ? "ACE · Turn failed" : (isCheck ? "ACE · Verified" : "ACE · Reply ready");
+            boolean requiresApproval = evt.optBoolean("requires_approval", false);
+            boolean needsInput = evt.optBoolean("needs_input", false);
+            String prefix = failed
+                    ? "ACE · Turn failed"
+                    : requiresApproval
+                            ? "ACE · Approval needed"
+                            : needsInput
+                                    ? "ACE · Input needed"
+                                    : isCheck ? "ACE · Check finished"
+                                    : (!taskId.isEmpty() ? "ACE · Task finished" : "ACE · Reply ready");
             String title = evt.optString("title", "").trim();
             String heading = title.isEmpty() ? prefix : (prefix + " · " + title);
             String summary = evt.optString("summary", "").trim();
             if (summary.isEmpty()) summary = failed ? "Turn failed — open ACE for details." : "Completion action finished.";
-            String chatId = evt.optString("chat_id", "");
-            postCompletionNotification(heading, summary, chatId, failed);
+            postCompletionNotification(heading, summary, destination, failed);
         } catch (Exception ignored) {}
     }
 

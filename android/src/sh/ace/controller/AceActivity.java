@@ -606,11 +606,15 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
 
     @Override
     public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) {
-            webView.goBack();
-        } else {
+        if (webView == null) {
             super.onBackPressed();
+            return;
         }
+        webView.evaluateJavascript("window.__aceTaskBack?.() === true", handled -> {
+            if ("true".equals(handled) || webView == null || isFinishing()) return;
+            if (webView.canGoBack()) webView.goBack();
+            else super.onBackPressed();
+        });
     }
 
     @Override

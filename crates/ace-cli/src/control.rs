@@ -245,6 +245,12 @@ pub enum Thread {
         workspace: Option<String>,
         #[arg(long, default_value_t = 0)]
         offset: u32,
+        /// List archived contexts instead of active ones
+        #[arg(long, conflicts_with = "all")]
+        archived: bool,
+        /// Include both active and archived contexts
+        #[arg(long)]
+        all: bool,
     },
     /// Create an empty context without starting an agent
     Create {
@@ -268,11 +274,25 @@ pub enum Thread {
         #[arg(long)]
         if_title: Option<String>,
     },
+    /// Archive an idle context, keeping its transcript and files
+    Archive { id: Uuid },
+    /// Restore an archived context back into its workspace
+    #[command(visible_alias = "unarchive")]
+    Restore { id: Uuid },
     /// Change the next turn without interrupting the active agent
     Set {
         id: Uuid,
         #[command(flatten)]
         selection: Selection,
+        /// Apply these settings to delegated subagents instead of the orchestrator
+        #[arg(long)]
+        subagent: bool,
+        /// Reset delegated subagents to inherit the orchestrator model
+        #[arg(
+            long,
+            conflicts_with_all = ["provider", "model", "mode", "thinking", "swarm"]
+        )]
+        same_as_orchestrator: bool,
     },
     /// Enable or disable the follow-up on this context
     AutoCheck {
@@ -280,11 +300,21 @@ pub enum Thread {
         #[arg(value_parser=["on","off"])]
         state: String,
     },
+    /// List this context's delegated goals, latest passes and outstanding decisions
+    Tasks {
+        id: Uuid,
+        /// Continue from the before cursor returned by the previous page
+        #[arg(long)]
+        before: Option<i64>,
+    },
     /// Read the latest 30 messages or a page ending before an earlier ID
     Messages {
         id: Uuid,
         #[arg(long)]
         before: Option<i64>,
+        /// Limit the transcript to a task in this context
+        #[arg(long)]
+        task: Option<Uuid>,
     },
     /// Send one message, using stdin when text is omitted
     Send {
@@ -439,10 +469,24 @@ impl Host<'_> {
     }
 
     async fn request(&self, method: Method, path: &str, data: Value) -> Result<Value> {
-        let mut req = self.client.request(
-            method,
-            format!("{}/api/{path}", self.url.trim_end_matches('/')),
-        );
+        self.request_with_timeout(method, path, data, Duration::from_secs(30))
+            .await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        data: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let mut req = self
+            .client
+            .request(
+                method,
+                format!("{}/api/{path}", self.url.trim_end_matches('/')),
+            )
+            .timeout(timeout);
         if !data.is_null() {
             req = req.json(&data);
         }
@@ -555,10 +599,20 @@ impl Host<'_> {
     }
     async fn thread(&self, action: Thread) -> Result<Value> {
         match action {
-            Thread::List { workspace, offset } => {
+            Thread::List {
+                workspace,
+                offset,
+                archived,
+                all,
+            } => {
                 let mut path = format!("chats?offset={offset}");
                 if let Some(key) = workspace {
                     path.push_str(&format!("&workspace_id={}", self.space(&key).await?["id"]));
+                }
+                if archived {
+                    path.push_str("&archived=true");
+                } else if all {
+                    path.push_str("&archived=all");
                 }
                 self.get(&path).await
             }
@@ -572,6 +626,22 @@ impl Host<'_> {
                     Method::PATCH,
                     &format!("chats/{id}/title"),
                     json!({"title": title, "expected_title": if_title}),
+                )
+                .await
+            }
+            Thread::Archive { id } => {
+                self.request(
+                    Method::PATCH,
+                    &format!("chats/{id}/archive"),
+                    json!({"archived": true}),
+                )
+                .await
+            }
+            Thread::Restore { id } => {
+                self.request(
+                    Method::PATCH,
+                    &format!("chats/{id}/archive"),
+                    json!({"archived": false}),
                 )
                 .await
             }
@@ -589,12 +659,39 @@ impl Host<'_> {
                 }
                 self.request(Method::POST, "chats", t).await
             }
-            Thread::Set { id, selection } => {
+            Thread::Set {
+                id,
+                selection,
+                subagent,
+                same_as_orchestrator,
+            } => {
                 let path = format!("chats/{id}");
-                let t = self
-                    .selection(selection, Some(&self.get(&path).await?))
-                    .await?;
-                self.request(Method::PATCH, &path, t).await
+                if same_as_orchestrator {
+                    self.request(
+                        Method::PATCH,
+                        &format!("{path}/subagent-target"),
+                        json!({"target": Value::Null}),
+                    )
+                    .await
+                } else if subagent {
+                    let chat = self.get(&path).await?;
+                    let base = chat
+                        .get("subagent_target")
+                        .filter(|v| v.is_object())
+                        .unwrap_or(&chat);
+                    let t = self.selection(selection, Some(base)).await?;
+                    self.request(
+                        Method::PATCH,
+                        &format!("{path}/subagent-target"),
+                        json!({"target": t}),
+                    )
+                    .await
+                } else {
+                    let t = self
+                        .selection(selection, Some(&self.get(&path).await?))
+                        .await?;
+                    self.request(Method::PATCH, &path, t).await
+                }
             }
             Thread::AutoCheck { id, state } => {
                 self.request(
@@ -604,8 +701,16 @@ impl Host<'_> {
                 )
                 .await
             }
-            Thread::Messages { id, before } => {
+            Thread::Tasks { id, before } => {
                 let query = before.map(|id| format!("?before={id}")).unwrap_or_default();
+                self.get(&format!("chats/{id}/tasks{query}")).await
+            }
+            Thread::Messages { id, before, task } => {
+                let mut query = before.map(|id| format!("?before={id}")).unwrap_or_default();
+                if let Some(task) = task {
+                    query.push(if query.is_empty() { '?' } else { '&' });
+                    query.push_str(&format!("task_id={task}"));
+                }
                 self.get(&format!("chats/{id}/messages{query}")).await
             }
             Thread::Stop {
@@ -704,11 +809,19 @@ impl Host<'_> {
                             .iter()
                             .all(|m| m["status"] != "running" && m["status"] != "queued")
                         {
+                            // A reviewer may send one worker back several times.
+                            // Preserve launch order even when split tasks interleave.
+                            let mut seen = std::collections::HashSet::new();
                             let tasks: Vec<_> = turn
                                 .iter()
                                 .filter(|m| m["role"] == "assistant")
                                 .filter_map(|m| m["task_id"].as_str())
+                                .filter(|task| seen.insert(*task))
                                 .collect();
+                            if let Some(fields) = response.as_object_mut() {
+                                fields.remove("task_id");
+                                fields.remove("task_ids");
+                            }
                             match tasks.as_slice() {
                                 [] => {}
                                 [task] => response["task_id"] = json!(task),

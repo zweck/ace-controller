@@ -19,7 +19,7 @@
         font:
           15px/1.5 system-ui,
           sans-serif;
-        color: #f2f2f8;
+        color: #f2f2f2;
       }
       @keyframes card-in {
         from {
@@ -66,7 +66,7 @@
         text-align: center;
         padding: 0 22px 24px;
         border-radius: 30px;
-        background: linear-gradient(165deg, #30313b99, #1d1f27);
+        background: linear-gradient(165deg, #30303099, #1e1e1e);
         box-shadow:
           0 28px 56px #0005,
           inset 0 1px 0 #ffffff16;
@@ -83,24 +83,20 @@
         right: 24px;
         height: 1px;
         pointer-events: none;
-        background: linear-gradient(
-          90deg,
-          transparent 0%,
-          rgba(255, 146, 51, 0.55) 22%,
-          rgba(255, 246, 138, 0.72) 50%,
-          rgba(84, 242, 245, 0.6) 78%,
-          transparent 100%
-        );
+        background: linear-gradient(90deg, transparent, #ffffff80, transparent);
         opacity: 0.85;
         z-index: 2;
       }
       .art {
         position: relative;
-        margin: 12px auto -8px;
-        width: min(194px, 48vw);
+        margin: 24px auto 14px;
+        width: min(144px, 38vw);
         aspect-ratio: 1;
+        border-radius: 50%;
         background: url(file:///android_res/drawable/prism.jpg) center/cover no-repeat;
-        mask-image: radial-gradient(ellipse, black 52%, transparent 72%);
+        box-shadow:
+          0 14px 32px #00000066,
+          inset 0 0 0 1px #ffffff1c;
         animation: art-breathe 6s ease-in-out infinite;
       }
       h1 {
@@ -111,7 +107,7 @@
         font-weight: 650;
       }
       p {
-        color: #b2b5c3;
+        color: #b8b8b8;
         margin: 0 auto;
         font-size: 14px;
         text-wrap: balance;
@@ -124,7 +120,7 @@
         display: block;
         font-size: 12px;
         font-weight: 600;
-        color: #c8cedd;
+        color: #c8c8c8;
         margin-bottom: 8px;
       }
       input,
@@ -138,7 +134,7 @@
       input {
         font-size: 16px;
         border: 1px solid #ffffff24;
-        background: #101217a6;
+        background: #101010a6;
         padding: 0 14px;
         outline: none;
         transition:
@@ -147,16 +143,16 @@
           background-color 180ms ease;
       }
       input:focus {
-        border-color: #8ee0e1;
-        background: #12151ce0;
-        box-shadow: 0 0 0 3px #8ee0e124;
+        border-color: #e6e6e6;
+        background: #141414e0;
+        box-shadow: 0 0 0 3px #e6e6e624;
       }
       button {
         margin-top: 12px;
         font-weight: 650;
-        border: 1px solid #9eeaea55;
-        background: linear-gradient(105deg, #77e1e3, #c2f6eb);
-        color: #122329;
+        border: 1px solid #ffffff55;
+        background: linear-gradient(105deg, #dedede, #f2f2f2);
+        color: #101010;
         cursor: pointer;
         transition:
           transform 120ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -191,7 +187,7 @@
         margin: 0;
         background: #ffffff09;
         border-color: #ffffff20;
-        color: #f2f2f8;
+        color: #f2f2f2;
         min-width: 0;
         text-align: left;
         padding: 9px 12px;
@@ -200,18 +196,18 @@
       .saved-row small {
         display: block;
         margin-top: 3px;
-        color: #b2b5c3;
+        color: #b8b8b8;
         font-weight: 400;
       }
       .saved-row button + button {
         width: auto;
         flex: none;
-        color: #b6ecec;
+        color: #e6e6e6;
         font-size: 13px;
       }
       #editSaved button {
         font-size: 14px;
-        color: #f2f2f8;
+        color: #f2f2f2;
         background: #ffffff09;
         border-color: #ffffff20;
       }
@@ -224,14 +220,14 @@
         font-size: 13px;
         text-align: left;
         display: block;
-        color: #a4a8b6;
+        color: #a8a8a8;
         margin-top: 18px;
         border-top: 1px solid #ffffff16;
         padding-top: 16px;
       }
       summary {
         cursor: pointer;
-        color: #b6ecec;
+        color: #e6e6e6;
         font-size: 14px;
         font-weight: 550;
         padding: 10px 0;
@@ -245,7 +241,7 @@
       }
       b,
       li::marker {
-        color: #e2e6f2;
+        color: #e6e6e6;
       }
       @media (max-height: 580px) {
         body {
@@ -308,12 +304,29 @@
         :root { color-scheme: light; }
         body { background: #f4f7fa; color: #152239; }
         main { background: white; border-color: #2037541c; box-shadow: 0 12px 38px #1a324816; }
+        main::after {
+          background: linear-gradient(
+            90deg,
+            transparent 0%,
+            rgba(34, 166, 230, 0.55) 22%,
+            rgba(132, 108, 242, 0.52) 50%,
+            rgba(251, 153, 73, 0.55) 78%,
+            transparent 100%
+          );
+        }
+        .art {
+          background-image: url(ui/prism-light.svg);
+          box-shadow:
+            0 12px 28px #15223916,
+            inset 0 0 0 1px #20375414;
+        }
         p, details, .saved-row small { color: #506078; }
         label, b, li::marker { color: #35445c; }
         input, .saved-row button, #editSaved button {
           background: #f4f7fa; color: #152239; border-color: #20375430;
         }
-        input:focus { background: white; border-color: #007881; }
+        input:focus { background: white; border-color: #007881; box-shadow: 0 0 0 3px #8ee0e124; }
+        button { border-color: #9eeaea55; background: linear-gradient(105deg, #77e1e3, #c2f6eb); color: #122329; }
         details { border-color: #2037541c; }
         summary, .saved-row button + button { color: #00646c; }
         #editSaved .remove, .error { color: #b02139; }

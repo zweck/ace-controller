@@ -1,13 +1,14 @@
 use crate::{
     chats::{Error, err, internal},
+    pwa::Origin,
     state::AppState,
 };
 use ace_core::auth::{generate_token, hash_token};
 use ace_protocol::PairedDevice;
 use axum::{
-    Json,
+    Extension, Json,
     extract::{ConnectInfo, Path, Request, State},
-    http::{StatusCode, header},
+    http::{Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -30,21 +31,48 @@ pub async fn authorize(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    if path == "/api/health" {
+    let https = req.extensions().get::<Origin>();
+    let headers = req.headers();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    if let Some(origin) = https {
+        let needs_origin = path == "/ws" || !matches!(*req.method(), Method::GET | Method::HEAD);
+        if origin.0.strip_prefix("https://") != Some(host)
+            || (needs_origin && !headers.contains_key(header::ORIGIN))
+            || headers
+                .get_all(header::ORIGIN)
+                .iter()
+                .any(|v| v != origin.0.as_str())
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    if https.is_none() && path == "/api/health" {
         let mut res = next.run(req).await;
         res.headers_mut()
             .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "null".parse().unwrap());
         return res;
     }
     if !path.starts_with("/api/") && path != "/ws" {
-        return next.run(req).await;
+        let secure = https.is_some();
+        let mut response = next.run(req).await;
+        if secure {
+            response.headers_mut().insert(
+                header::CONTENT_SECURITY_POLICY,
+                "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; script-src 'self'"
+                    .parse()
+                    .unwrap(),
+            );
+            response
+                .headers_mut()
+                .insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+        }
+        return response;
     }
-    let headers = req.headers();
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-    let local = peer.ip().is_loopback();
+    // Even a loopback HTTPS connection is a device, never the admin dashboard.
+    let local = https.is_none() && peer.ip().is_loopback();
     let local_host = host.parse::<axum::http::uri::Authority>().is_ok_and(|a| {
         a.host() == "localhost"
             || a.host()
@@ -53,14 +81,16 @@ pub async fn authorize(
                 .is_ok_and(|ip| ip.is_loopback())
     });
     if (local && !local_host)
-        || headers
-            .get(header::ORIGIN)
-            .is_some_and(|v| *v != format!("http://{host}"))
+        || (https.is_none()
+            && headers
+                .get(header::ORIGIN)
+                .is_some_and(|v| *v != format!("http://{host}")))
     {
         return StatusCode::FORBIDDEN.into_response();
     }
     if !local
         && (path == "/api/pair"
+            || path.starts_with("/api/pwa")
             || path.starts_with("/api/devices")
             || path.starts_with("/api/internet"))
     {
@@ -68,14 +98,16 @@ pub async fn authorize(
     }
     let mut credential = None;
     if !local && path != "/api/pair/redeem" {
+        let prefix = if https.is_some() {
+            "__Host-ace_device="
+        } else {
+            "ace_device="
+        };
         let hash = headers
             .get(header::COOKIE)
             .and_then(|h| h.to_str().ok())
-            .and_then(|v| {
-                v.split(';')
-                    .find_map(|c| c.trim().strip_prefix("ace_device="))
-            })
-            .map(hash_token);
+            .and_then(|v| v.split(';').find_map(|c| c.trim().strip_prefix(prefix)))
+            .map(|v| https.map_or_else(|| hash_token(v), |origin| origin.device(v)));
         let Some(hash) = hash.filter(|h| s.store.device_valid(h)) else {
             return err(
                 StatusCode::UNAUTHORIZED,
@@ -100,13 +132,26 @@ pub struct Invitation {
 }
 pub async fn redeem(
     State(s): State<Arc<AppState>>,
+    https: Option<Extension<Origin>>,
     Json(invite): Json<Invitation>,
 ) -> Result<impl IntoResponse, Error> {
     let token = generate_token();
     let label = invite.label.chars().take(64).collect::<String>();
+    let (invitation, device, cookie) = match https {
+        Some(Extension(origin)) => (
+            origin.invite(&invite.token),
+            origin.device(&token),
+            format!("__Host-ace_device={token}; Secure"),
+        ),
+        None => (
+            hash_token(&invite.token),
+            hash_token(&token),
+            format!("ace_device={token}"),
+        ),
+    };
     if !s
         .store
-        .redeem(&hash_token(&invite.token), &hash_token(&token), &label)
+        .redeem(&invitation, &device, &label)
         .map_err(internal)?
     {
         return Err(err(
@@ -118,7 +163,7 @@ pub async fn redeem(
         StatusCode::NO_CONTENT,
         [(
             header::SET_COOKIE,
-            format!("ace_device={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000"),
+            format!("{cookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000"),
         )],
     ))
 }

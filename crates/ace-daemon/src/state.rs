@@ -17,17 +17,110 @@ use ace_voice::VoiceEngine;
 use anyhow::Result;
 use chrono::Utc;
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
-use tokio::sync::broadcast;
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
+
+const MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct ModelCacheInner {
+    entries: HashMap<String, (Instant, Arc<ace_agents::chat::ModelCatalog>)>,
+    inflight: HashMap<String, watch::Sender<bool>>,
+}
+
+/// Bounded in-memory TTL + singleflight cache for provider model discovery so
+/// navigating between chats or tabs never repeatedly spawns slow CLI subprocesses.
+#[derive(Default)]
+pub struct ModelCache {
+    inner: Mutex<ModelCacheInner>,
+}
+
+struct InflightGuard<'a> {
+    cache: &'a ModelCache,
+    key: String,
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.cache.inner.lock();
+        if inner
+            .inflight
+            .get(&self.key)
+            .is_some_and(|existing| existing.same_channel(&self.tx))
+        {
+            inner.inflight.remove(&self.key);
+        }
+        let _ = self.tx.send(true);
+    }
+}
+
+impl ModelCache {
+    pub fn clear(&self) {
+        self.inner.lock().entries.clear();
+    }
+
+    pub async fn get_or_load<F, Fut>(
+        &self,
+        key: &str,
+        load: F,
+    ) -> Arc<ace_agents::chat::ModelCatalog>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ace_agents::chat::ModelCatalog>,
+    {
+        loop {
+            let role = {
+                let mut inner = self.inner.lock();
+                if let Some((saved_at, catalog)) = inner.entries.get(key) {
+                    if saved_at.elapsed() < MODEL_CACHE_TTL {
+                        return Arc::clone(catalog);
+                    }
+                    inner.entries.remove(key);
+                }
+                if let Some(tx) = inner.inflight.get(key) {
+                    Err(tx.subscribe())
+                } else {
+                    let (tx, _rx) = watch::channel(false);
+                    inner.inflight.insert(key.to_owned(), tx.clone());
+                    Ok(tx)
+                }
+            };
+            match role {
+                Err(mut rx) => {
+                    let _ = rx.wait_for(|done| *done).await;
+                }
+                Ok(tx) => {
+                    let guard = InflightGuard {
+                        cache: self,
+                        key: key.to_owned(),
+                        tx,
+                    };
+                    let catalog = Arc::new(load().await);
+                    if !catalog.models.is_empty() {
+                        self.inner
+                            .lock()
+                            .entries
+                            .insert(key.to_owned(), (Instant::now(), Arc::clone(&catalog)));
+                    }
+                    drop(guard);
+                    return catalog;
+                }
+            }
+        }
+    }
+}
 
 pub struct AppState {
     pub hardware: HardwareProfile,
     pub launchers: Mutex<ace_agents::chat::Launchers>,
     pub providers: Mutex<Vec<ProviderDiagnostic>>,
+    pub model_cache: ModelCache,
     pub store: Arc<AceStore>,
     pub voice: Arc<VoiceEngine>,
     pub agents: Arc<AgentManager>,
@@ -38,6 +131,7 @@ pub struct AppState {
     pub events: broadcast::Sender<ServerEvent>,
     pub prism_state: Mutex<PrismState>,
     pub permissions: Arc<ace_agents::chat::permissions::Permissions>,
+    pub subagent_approvals: Arc<crate::chats::subagent_approvals::SubagentApprovals>,
     pub chat_runs: crate::chats::Runs,
     pub device_changes: tokio::sync::watch::Sender<u64>,
     pub started_at: Instant,
@@ -71,8 +165,9 @@ impl AppState {
         let existing_agents = store.list_agents().unwrap_or_default();
         let existing_loops = store.list_loops().unwrap_or_default();
 
-        let (events, _) = broadcast::channel(256);
+        let (events, _) = broadcast::channel(1024);
         let permissions = ace_agents::chat::permissions::Permissions::new(events.clone());
+        let subagent_approvals = Arc::new(crate::chats::subagent_approvals::SubagentApprovals::new());
         let agents = Arc::new(AgentManager::new(existing_agents, permissions.clone()));
         let terminals = Arc::new(TerminalManager::new());
         store.recover_chats()?;
@@ -132,6 +227,7 @@ impl AppState {
                 hardware,
                 providers,
                 launchers,
+                model_cache: ModelCache::default(),
                 store,
                 voice,
                 agents,
@@ -142,6 +238,7 @@ impl AppState {
                 events,
                 prism_state: Mutex::new(PrismState::Idle),
                 permissions,
+                subagent_approvals,
                 chat_runs: Default::default(),
                 device_changes: tokio::sync::watch::channel(0).0,
                 started_at: Instant::now(),
@@ -206,13 +303,19 @@ impl AppState {
 
     pub fn telemetry(&self) -> ResourceTelemetry {
         let rss_bytes = current_rss_bytes();
-        let ring = self.logs.lock();
+        // Chat continuations log while holding chat_runs. Never wait for
+        // that lock with the log ring held by a telemetry tick.
+        let (ring_bytes_used, ring_bytes_cap) = {
+            let ring = self.logs.lock();
+            (ring.used_bytes(), ring.max_bytes())
+        };
+        let active_agents = self.agents.active_count() + self.chat_runs.lock().len();
         ResourceTelemetry {
             rss_bytes,
             rss_mb: (rss_bytes as f64) / (1024.0 * 1024.0),
-            ring_bytes_used: ring.used_bytes(),
-            ring_bytes_cap: ring.max_bytes(),
-            active_agents: self.agents.active_count() + self.chat_runs.lock().len(),
+            ring_bytes_used,
+            ring_bytes_cap,
+            active_agents,
             active_loops: self.loops.active_count(),
             voice_models_loaded: self.voice.models_loaded(),
             uptime_secs: self.started_at.elapsed().as_secs(),
@@ -436,6 +539,7 @@ impl AppState {
                     verify_command: verify_command.clone(),
                     infinite,
                     max_iterations: if infinite { None } else { Some(5) },
+                    iteration_timeout_minutes: None,
                     breaker_threshold: 3,
                     context_hygiene_pct: 65,
                     adversarial_review: true,
@@ -546,4 +650,79 @@ fn encode_base64(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn model_cache_deduplicates_inflight_hits_ttl_and_clears() {
+        let cache = ModelCache::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = Arc::clone(&calls);
+        let s1 = Arc::clone(&started);
+        let g1 = Arc::clone(&gate);
+        let fut1 = cache.get_or_load("antigravity", || async move {
+            c1.fetch_add(1, Ordering::SeqCst);
+            s1.notify_one();
+            g1.notified().await;
+            ace_agents::chat::ModelCatalog {
+                models: vec!["gemini-pro".into()],
+                ..Default::default()
+            }
+        });
+
+        let c2 = Arc::clone(&calls);
+        let s2 = Arc::clone(&started);
+        let g2 = Arc::clone(&gate);
+        let fut2 = async {
+            s2.notified().await;
+            let waiter = cache.get_or_load("antigravity", || async move {
+                c2.fetch_add(1, Ordering::SeqCst);
+                ace_agents::chat::ModelCatalog {
+                    models: vec!["should-not-run".into()],
+                    ..Default::default()
+                }
+            });
+            tokio::pin!(waiter);
+            // Poll waiter once so it subscribes to inflight before releasing fut1.
+            let _ = tokio::time::timeout(Duration::from_millis(10), &mut waiter).await;
+            g2.notify_one();
+            waiter.await
+        };
+
+        let (r1, r2) = tokio::join!(fut1, fut2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.models, vec!["gemini-pro"]);
+        assert_eq!(r2.models, vec!["gemini-pro"]);
+
+        // Subsequent call hits warm cache without calling loader.
+        let r3 = cache
+            .get_or_load("antigravity", || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                ace_agents::chat::ModelCatalog::default()
+            })
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r3.models, vec!["gemini-pro"]);
+
+        // Clear invalidates cache cleanly.
+        cache.clear();
+        let r4 = cache
+            .get_or_load("antigravity", || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                ace_agents::chat::ModelCatalog {
+                    models: vec!["gemini-next".into()],
+                    ..Default::default()
+                }
+            })
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(r4.models, vec!["gemini-next"]);
+    }
 }

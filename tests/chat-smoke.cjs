@@ -32,8 +32,10 @@ if(argv[0]==="app-server"){
     const {id,method,params}=JSON.parse(line);
     if(method==="initialize")log({id,result:{}});
     if(method==="thread/start"){
-      if(params.sandbox!=="workspace-write"||params.approvalPolicy!=="never"||!params.ephemeral)throw Error("unsafe thread settings");
-      log({id,result:{thread:{id:threadId},approvalPolicy:"never",sandbox:{type:"workspaceWrite"}}});
+      const validSandbox=params.sandbox==="danger-full-access"||params.sandbox==="workspace-write";
+      if(!validSandbox||params.approvalPolicy!=="never"||!params.ephemeral)throw Error("unsafe thread settings");
+      const sandboxType=params.sandbox==="danger-full-access"?"dangerFullAccess":"workspaceWrite";
+      log({id,result:{thread:{id:threadId},approvalPolicy:"never",sandbox:{type:sandboxType}}});
     }
     if(method==="turn/start"){
       if(!threadId||params.threadId!==threadId)throw Error("Wrong thread");
@@ -60,8 +62,8 @@ if(argv[0]==="app-server"){
         log({method:"item/started",params:{threadId,turnId,item:{type:"reasoning",id:"check",content:["private-thinking"]}}});
       if(prompt.endsWith("status of this project")&&params.effort!=="high")throw Error("Missing effort");
       if(process.env.ACE_TASK_ID && prompt.includes("[ACE parallel work]")){
-        const scope=prompt.split("[ACE parallel work]")[0];
-        const part=scope.includes("Current user message:\nReview the invoice") ? "invoice" : "locales";
+        const current=prompt.split(/(?:Current user|User) message:\n/).at(-1);
+        const part=current.includes("Review the invoice") ? "invoice" : "locales";
         log({method:"item/completed",params:{threadId,turnId,item:{type:"mcpToolCall",
           id:"same-id",tool:"read_"+part,result:"private-result"}}});
         log({method:"item/completed",params:{threadId,turnId,item:{type:"agentMessage",text:"Checking "+part}}});
@@ -128,9 +130,9 @@ if(prompt.includes("[ACE UI]")){
     throw Error("Missing guidance for the opening of a reply");
   if(/use the ace[- ]controller skill/i.test(prompt))throw Error("Replayed a skill announcement");
   if(process.env.ACE_TASK_ID){
-    if(!prompt.startsWith("You are the ACE task subagent"))throw Error("Missing task identity");
+    if(!prompt.includes("You are the ACE task subagent"))throw Error("Missing task identity");
   }else{
-    if(!prompt.startsWith("You are the main ACE chat"))throw Error("Missing main chat identity");
+    if(!prompt.includes("You are the main ACE chat"))throw Error("Missing main chat identity");
     if(name==="opencode" && prompt.includes("Snooze check migration"))
       return log({type:"text",part:{text:prompt.match(/\[\[ACE_DELEGATE_[a-f0-9]+\]\]/)[0]}});
     if(name==="codex"){
@@ -167,7 +169,7 @@ if(name==="codex"){
   }
 }else if(name==="claude"){
   if(prompt.includes("[ACE dictation]"))throw Error("Typed message labeled as speech");
-  if(!prompt.includes("Verified Codex summary")||!argv.includes("acceptEdits")||!argv.includes("sonnet")||!argv.includes("medium"))throw Error("context or settings missing");
+  if(!prompt.includes("Verified Codex summary")||!argv.includes("bypassPermissions")||!argv.includes("sonnet")||!argv.includes("medium"))throw Error("context or settings missing");
   log({type:"stream_event",event:{delta:{type:"text_delta",text:"Shared "}}});
   setTimeout(()=>{log({type:"stream_event",event:{delta:{type:"text_delta",text:"context"}}});log({type:"result",result:"Shared context"})},300);
 }else{
@@ -219,9 +221,13 @@ if(name==="codex"){
   else if(prompt.includes("Voice follow up")){
     if(!prompt.includes("[ACE dictation]"))throw Error("Missing speech hint");
     const tick=String.fromCharCode(96).repeat(3);
-    log({type:"text",part:{text:"I’ll use the ace-controller skill."}});
-    log({type:"text",part:{text:"First streaming sentence is ready. "}});
-    setTimeout(()=>{log({type:"text",part:{text:"\n"+tick+"js\nconst skipped = true;\n"+tick+"\nSecond sentence completes the reply."}})},650);
+    const gate=setInterval(()=>{
+      if(!fs.existsSync(__dirname+"/voice-next"))return;
+      clearInterval(gate);
+      log({type:"text",part:{text:"I’ll use the ace-controller skill."}});
+      log({type:"text",part:{text:"First streaming sentence is ready. "}});
+      setTimeout(()=>{log({type:"text",part:{text:"\n"+tick+"js\nconst skipped = true;\n"+tick+"\nSecond sentence completes the reply."}})},650);
+    },30);
   }
   else log({type:"text",part:{text:"I'll use the ACE Controller skill to check. Both earlier replies are present.\n\n![Demo shot](./demo.png)\n\nSee [file shot](file://"+process.cwd()+"/demo.png) and ![Blocked remote](https://example.invalid/pixel.png)."}});
 }
@@ -456,6 +462,7 @@ async function test() {
   };
   const openHost = async () => {
     if (!(await pg.evaluate(() => document.querySelector("#panelRoot").classList.contains("open")))) {
+      if (await pg.locator("#history").evaluate((el) => el.inert)) await pg.click("#historyButton");
       await pg.click("#panelButton");
       await pg.waitForFunction(() => document.querySelector("#panelRoot").classList.contains("open"));
     }
@@ -473,39 +480,56 @@ async function test() {
   assert.ok(await pg.evaluate(() => {
     const bg = getComputedStyle(document.body).backgroundColor;
     const aura = getComputedStyle(document.body, "::before").backgroundImage;
-    return bg === "rgb(8, 10, 15)" && aura.includes("radial-gradient");
+    return bg === "rgb(0, 0, 0)" && aura === "none";
   }));
-  const checkChatGlass = async () => {
+  const checkNeutralDarkMode = async () => {
+    const colours = await pg.evaluate(() =>
+      ["body", "#history", "#controlPanel", ".top-bar", "#composer", "#draft", "#send"].map(selector => {
+        const { backgroundColor, color } = getComputedStyle(document.querySelector(selector));
+        return { selector, backgroundColor, color };
+      }),
+    );
+    for (const { selector, backgroundColor, color } of colours) {
+      for (const value of [backgroundColor, color]) {
+        const [r, g, b] = value.match(/\d+/g);
+        assert.ok(r === g && g === b, `${selector} has a dark mode tint: ${value}`);
+      }
+    }
+  };
+  await checkNeutralDarkMode();
+  const checkFlatSurfaces = async () => {
     const ok = await pg.evaluate(() => {
-      const desktop = innerWidth >= 640;
-      const bordered = desktop ? [".top-bar-brand", ".telemetry-pills"] : [".top-bar"];
-      const barOk = bordered.every((selector) => {
+      const bodyBg = getComputedStyle(document.body).backgroundColor;
+      const flatSelectors = [".top-bar-brand", ".telemetry-pills", "#history", "#controlPanel"];
+      const chromeFlat = flatSelectors.every((selector) => {
         const style = getComputedStyle(document.querySelector(selector));
+        const blur = style.backdropFilter || style.webkitBackdropFilter || "none";
+        return blur === "none" && style.boxShadow === "none" && parseFloat(style.borderTopWidth) === 0;
+      });
+      const checkFrosted = (selector, minRadius) => {
+        const style = getComputedStyle(document.querySelector(selector));
+        const blur = style.backdropFilter || style.webkitBackdropFilter || "none";
         const tint = style.backgroundColor.match(/^rgba\((.+), ([\d.]+)\)$/);
-        return (
+        return Boolean(
           tint &&
           Number(tint[2]) > 0 &&
           Number(tint[2]) < 1 &&
-          style.backdropFilter.includes("blur(") &&
-          parseFloat(style.borderTopWidth) >= 1
+          blur.includes("blur(") &&
+          style.boxShadow === "none" &&
+          parseFloat(style.borderTopWidth) === 0 &&
+          parseFloat(style.borderRadius) >= minRadius &&
+          style.backgroundColor !== bodyBg &&
+          style.backgroundImage === "none"
         );
-      });
-      const composer = getComputedStyle(document.querySelector("#composer"));
-      const composerTint = composer.backgroundColor.match(/^rgba\((.+), ([\d.]+)\)$/);
-      const composerOk =
-        composerTint &&
-        Number(composerTint[2]) > 0 &&
-        Number(composerTint[2]) <= 0.45 &&
-        composer.backdropFilter.includes("blur(") &&
-        parseFloat(composer.borderTopWidth) === 0;
-      return barOk && composerOk;
+      };
+      return chromeFlat && checkFrosted(".top-bar", 18) && checkFrosted("#composer", 14);
     });
     assert.ok(
       ok,
-      "Spatial Frosted Glass surfaces should render translucent blurred glass (bordered top bar, borderless lighter composer)",
+      "Flat UI surfaces should stay shadowless/unblurred while .top-bar and #composer render borderless rounded frosted blur",
     );
   };
-  await checkChatGlass();
+  await checkFlatSurfaces();
   await pickProvider("@fixed");
   await pg.waitForFunction(
     () =>
@@ -529,7 +553,7 @@ async function test() {
   await pg.click("#chooseWorkspace .primary");
   await pg.waitForFunction(() => document.querySelector("#folderName").textContent.includes("Isolated"));
   await openControls();
-  assert.equal(await pg.inputValue("#chatMode"), "dontAsk");
+  assert.equal(await pg.inputValue("#chatMode"), "danger-full-access");
   assert.equal(await pg.getAttribute("#chatSwarm", "aria-checked"), "false");
   pg.once("dialog", (dialog) => dialog.accept());
   await pg.click("#chatSwarm");
@@ -537,7 +561,7 @@ async function test() {
     () => document.querySelector("#chatSwarm").getAttribute("aria-checked") === "true",
   );
   assert.ok((await pg.textContent("#composerSummary")).includes("Swarm"));
-  await checkChatGlass();
+  await checkFlatSurfaces();
   await pg.click("#tune");
   assert.equal(await pg.isChecked("#profileSwarm"), true);
   await pg.keyboard.press("Escape");
@@ -710,28 +734,28 @@ async function test() {
   assert.ok(await pg.isEnabled("#send"));
   assert.equal((await (await fetch(host + "/api/chats")).json()).length, 0);
   await pg.click("#send");
-  await pg.waitForSelector(".top-bar #tasksButton:visible");
+  await pg.waitForSelector('.top-bar #tasksButton[data-running="1"]');
   assert.ok(await pg.isHidden(".thread-header"));
-  assert.ok(await pg.isVisible(".top-bar #prismStage"));
+  assert.equal(await pg.locator(".top-bar :is(#prismStage, img, picture)").count(), 0);
+  assert.ok(await pg.isHidden("#prismStage"));
   await pg.waitForFunction(() => {
     const bar = document.querySelector(".top-bar").getBoundingClientRect();
     const scroll = document.querySelector("#scrollback");
-    return Math.abs(scroll.getBoundingClientRect().top - bar.top) < 1 &&
-      Math.abs(parseFloat(getComputedStyle(scroll).scrollPaddingTop) - bar.height) < 1 &&
+    return scroll.getBoundingClientRect().top <= bar.top + 1 &&
       document.querySelector("#messages").getBoundingClientRect().top >= bar.bottom - 1;
   });
   await pickProvider("claude_code");
   await pickModel("sonnet");
   await openControls();
   await pg.selectOption("#chatEffort", "medium");
-  assert.equal(await pg.inputValue("#chatMode"), "acceptEdits");
+  assert.equal(await pg.inputValue("#chatMode"), "bypassPermissions");
   await pg.waitForFunction(() =>
     document.querySelector("article.check.is-green")?.innerText.includes("Verified Codex summary"),
   );
-  // Completion action triggers a single push notification with Verified title & summary
+  // Completion action triggers a single push notification with neutral check title & summary
   await pg.waitForFunction(() =>
     window.__notifs.some(
-      (n) => n.heading.includes("Verified") && n.body.includes("Verified Codex summary") && !n.failed,
+      (n) => n.heading.includes("Check finished") && n.body.includes("Verified Codex summary") && !n.failed,
     ),
   );
   assert.equal(await pg.evaluate(() => window.__notifs.length), 1);
@@ -740,8 +764,9 @@ async function test() {
   assert.equal(await pg.innerText("article.user .msg-meta strong"), "You · Dictated");
   assert.ok(await pg.locator("article.user .message-body").evaluate((el) => {
     const bubble = getComputedStyle(el);
-    return bubble.backgroundColor.startsWith("rgba(") && parseFloat(bubble.borderTopWidth) >= 1 &&
-      parseFloat(bubble.borderTopLeftRadius) >= 16;
+    const bodyBg = getComputedStyle(document.body).backgroundColor;
+    return bubble.backgroundColor !== bodyBg && bubble.boxShadow === "none" &&
+      parseFloat(bubble.borderTopWidth) === 0 && parseFloat(bubble.borderTopLeftRadius) >= 16;
   }));
   const activeChat = await pg.evaluate(() => localStorage.getItem("ace.active"));
   const history = async () => (await fetch(host + "/api/chats/" + activeChat + "/messages")).json();
@@ -908,6 +933,15 @@ async function test() {
   await pg.click("#voiceConfigForm button[type=submit]");
   await pg.waitForFunction(() => document.querySelector("#voiceMeta").textContent.includes("Emma"));
   await closeHost();
+  // Observe the real Web Audio notes independently of native speech playback.
+  await pg.evaluate(() => {
+    window.__notes = [];
+    const start = OscillatorNode.prototype.start;
+    OscillatorNode.prototype.start = function (when) {
+      window.__notes.push({ when, phase: document.querySelector("#voiceModeBar").dataset.phase, ctx: this.context });
+      return start.call(this, when);
+    };
+  });
   await readBtn.click();
   await pg.waitForFunction(() => window.__spoken.length === 1);
   const manualSpoken = await pg.evaluate(() => window.__spoken[0]);
@@ -943,6 +977,7 @@ async function test() {
   // Turn on in-thread Voice Mode: auto-send -> SPEAK LIVE WHILE STREAMING -> Pause/Resume -> skip code -> auto-relisten
   await pg.click("#voiceToggleBtn");
   const draftRequest = await pg.evaluate(() => window.__request.id);
+  assert.equal(await pg.evaluate(() => window.__notes.length), 0);
   await pg.evaluate(() => {
     window.__nextUtterance = "Voice follow up";
   });
@@ -956,6 +991,11 @@ async function test() {
       !document.querySelector("#voiceModeBar").hidden &&
       document.querySelector("#voiceModeBtn").getAttribute("aria-pressed") === "true",
   );
+  await pg.waitForSelector('#voiceModeBar[data-phase="thinking"]');
+  await pg.waitForFunction(() => window.__notes.length >= 2);
+  assert.deepEqual(await pg.evaluate(() => window.__notes.map(n => n.phase)), ["thinking", "thinking"]);
+  assert.ok(await pg.evaluate(() => window.__notes[1].when > window.__notes[0].when));
+  writeFileSync(dir + "/voice-next", "");
   // First sentence must start speaking WHILE the agent is STILL streaming (#stop is visible)
   await pg.waitForFunction(
     () =>
@@ -1031,7 +1071,37 @@ async function test() {
       document.querySelector("#voiceModeBar").hidden &&
       document.querySelector("#voiceModeBtn").getAttribute("aria-pressed") === "false",
   );
+  await pg.waitForFunction(() => window.__notes[0].ctx.state === "closed");
+  assert.equal(await pg.evaluate(() => window.__notes.length), 2);
   await require("./loop-configs.cjs")(pg);
+  // A run that hit its failure limit can be retimed without restarting it.
+  const failedRun = await (await fetch(host + "/api/loops", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: "Retain history", goal: "Exercise timeout controls", workspace_path: dir,
+      provider: "open_code", methodology: "plan_execute_review", verify_command: "false",
+      infinite: false, max_iterations: 8, breaker_threshold: 1, cooldown_secs: 3,
+      context_hygiene_pct: 65, adversarial_review: false, isolate_worktree: false,
+    }),
+  })).json();
+  assert.ok(failedRun.id);
+  if (await pg.locator("#history").evaluate((el) => el.inert)) await pg.click("#historyButton");
+  await pg.click("#panelButton");
+  await pg.click('#panelTabs [data-view="loops"]');
+  if (!(await pg.locator("#loopHistory").evaluate((el) => el.open))) await pg.click("#loopHistory summary");
+  const runTimeout = pg.locator(`#loopPast [data-loop-timeout="${failedRun.id}"]`);
+  await runTimeout.waitFor();
+  assert.equal(await runTimeout.inputValue(), "");
+  await runTimeout.selectOption("30");
+  await pg.waitForFunction(() => document.querySelector("#notice").textContent.includes("Time limit saved"));
+  const savedRun = (await (await fetch(host + "/api/loops")).json()).find((lp) => lp.id === failedRun.id);
+  assert.equal(savedRun.status, "tripped_breaker");
+  assert.equal(savedRun.consecutive_failures, 1);
+  assert.equal(savedRun.iteration, 1);
+  assert.deepEqual(savedRun.config, { ...failedRun.config, iteration_timeout_minutes: 30 });
+  await pg.click("#closePanel");
+  await pg.waitForSelector("#panelRoot.settling", { state: "detached" });
   // Per-context Loop picker + GenUI clarifying questions -> GenUI loop launch -> live loop banner & stop
   await pg.click("#composerLoopBtn");
   await pg.waitForSelector("#loopQuickMenu:not([hidden])");
@@ -1046,6 +1116,8 @@ async function test() {
   await openControls();
   assert.equal(await pg.isVisible("#chatLoopOptions"), true);
   assert.equal(await pg.getAttribute("#chatLoopClarify", "aria-checked"), "true");
+  assert.equal(await pg.inputValue("#chatLoopTimeout"), "");
+  await pg.selectOption("#chatLoopTimeout", "15");
   await closeControls();
   await pg.fill("#draft", "Run a test loop");
   await pg.click("#send");
@@ -1054,8 +1126,12 @@ async function test() {
   await pg.locator(".genui-clarify .genui-input").last().fill("keep minimal");
   await pg.click(".genui-clarify .genui-primary");
   await pg.waitForSelector(".genui-loop-launch");
+  // The fixture omits the timeout, so the launch card must inherit the chat choice.
+  assert.equal(await pg.inputValue(".genui-loop-timeout"), "15");
+  await pg.selectOption(".genui-loop-timeout", "30");
   await pg.click(".genui-loop-launch .genui-primary");
   await pg.waitForSelector(".genui-loop-live");
+  assert.match(await pg.textContent(".genui-loop-live .genui-live-meta"), /Agent limit 30 min/);
   await pg.waitForFunction(() => !document.querySelector("#contextLoopBanner").hidden);
   if (await pg.isVisible("#contextLoopStop")) {
     await pg.click("#contextLoopStop").catch(() => {});
@@ -1067,6 +1143,9 @@ async function test() {
   const chat = (await (await fetch(host + "/api/chats")).json())[0];
   assert.equal(chat.loop_config?.methodology, "ralph_perpetual");
   assert.equal(chat.loop_config?.verify_command, "true");
+  assert.equal(chat.loop_config?.iteration_timeout_minutes, 30);
+  const runs = await (await fetch(host + "/api/loops")).json();
+  assert.equal(runs.find((run) => run.id === chat.loop_config.active_loop_id)?.config.iteration_timeout_minutes, 30);
   assert.equal(chat.completion_check, false);
   assert.equal(chat.mode, "plan");
   assert.equal(chat.effort, "high");
@@ -1137,6 +1216,7 @@ async function test() {
   await pg.waitForFunction(() => document.body.innerText.includes("Both earlier replies"));
   assert.equal(await pg.evaluate(() => localStorage.getItem("ace.active")), activeChat);
   await pg.setViewportSize({ width: 802, height: 822 });
+  if (await pg.locator("#history").evaluate((el) => el.inert)) await pg.click("#historyButton");
   await pg.waitForSelector("#history:not([inert])");
   assert.equal(await activeSpaceLink.count(), 0);
   assert.equal(await scratchLink.count(), 0);
@@ -1157,6 +1237,8 @@ async function test() {
   assert.ok(await selectedGroup.locator(".history-row.selected").isVisible());
   assert.equal(await selectedGroup.locator(".history-row.selected span").textContent(), "Review <code> 🌿");
   assert.ok(await pg.isHidden("#newButton"));
+  await pg.click("#sidebarCloseBtn");
+  await pg.waitForSelector("#history[inert]");
   await pg.setViewportSize({ width: 384, height: 822 });
   const persistedVoice = await (await fetch(host + "/api/voice/config")).json();
   assert.equal(persistedVoice.tts_voice, "bf_lily");
@@ -1167,6 +1249,7 @@ async function test() {
   assert.equal(await pg.inputValue("#chatEffort"), "high");
   assert.equal(await pg.getAttribute("#autoCheck", "aria-checked"), "false");
   assert.equal(await pg.textContent("#composerLoopLabel"), "Ralph");
+  assert.equal(await pg.inputValue("#chatLoopTimeout"), "30");
   // Turn loop off for this context, then verify general coding GenUI cards (findings, plan, decision, card)
   await pg.click("#composerLoopBtn");
   await pg.click('#loopQuickMenu [data-loop-preset=""]');
@@ -1236,7 +1319,7 @@ async function test() {
     () =>
       document.body.innerText.includes("Auto-proceed executed with PostgreSQL.") &&
       document.querySelector("#assumedIntentBanner").hidden &&
-      document.querySelector("#tasksButton").hidden,
+      document.querySelector("#tasksButton").dataset.running === "0",
     null,
     { timeout: 14000 },
   );
@@ -1263,44 +1346,46 @@ async function test() {
   await pg.waitForFunction(() => document.querySelector("#chatAssumedSlider").value === "0");
   await closeControls();
   await pg.fill("#draft", "keep this draft");
-  const checkGlass = async () => {
+  const checkLayout = async () => {
     const scrollback = pg.locator("#scrollback");
-    await checkChatGlass();
-    // Both sidebars keep their original textured glass.
+    await checkFlatSurfaces();
+    // Both sidebars share the same flat tonal surface with no blur or grain overlay.
     assert.ok(await pg.evaluate(() => {
       const history = document.querySelector("#history");
       const controls = document.querySelector("#controlPanel");
-      const glass = getComputedStyle(history);
-      const style = getComputedStyle(controls);
-      const texture = getComputedStyle(history, "::before");
-      const tile = getComputedStyle(controls, "::before");
-      return glass.backdropFilter.includes("blur(") && style.backdropFilter === glass.backdropFilter &&
-        style.backgroundColor === glass.backgroundColor && style.backgroundImage === glass.backgroundImage &&
-        texture.backgroundImage !== "none" && tile.backgroundImage === texture.backgroundImage &&
-        tile.opacity === texture.opacity && tile.pointerEvents === "none" && texture.pointerEvents === "none";
+      const left = getComputedStyle(history);
+      const right = getComputedStyle(controls);
+      return left.backdropFilter === "none" && right.backdropFilter === "none" &&
+        right.backgroundColor === left.backgroundColor &&
+        left.backgroundImage === "none" && right.backgroundImage === "none" &&
+        left.boxShadow === "none" && right.boxShadow === "none";
     }));
-    // The rounded bar stays inset and tappable as messages pass behind it.
+    // The rounded floating header stays inset and lets transcript messages scroll behind its blur.
     assert.ok(await scrollback.evaluate((el) => {
       el.scrollTop = 0;
       const bar = document.querySelector(".top-bar");
       const first = document.querySelector("#messages article");
       const rect = bar.getBoundingClientRect();
-      if (rect.left <= 0 || rect.left > 12 || rect.top !== rect.left || innerWidth - rect.right !== rect.left ||
-          !parseFloat(getComputedStyle(bar).borderRadius)) return false;
+      const scrollerRect = el.getBoundingClientRect();
+      const barStyle = getComputedStyle(bar);
+      const blur = barStyle.backdropFilter || barStyle.webkitBackdropFilter || "";
+      if (rect.left < 5 || rect.top < 5 || innerWidth - rect.right < 5 ||
+          parseFloat(barStyle.borderRadius) < 18 || !blur.includes("blur(")) return false;
       if (first.getBoundingClientRect().top < rect.bottom - 1) return false;
-      el.scrollTop = first.getBoundingClientRect().top - (rect.top + rect.height / 2);
-      const { left, top } = first.getBoundingClientRect();
-      return top < rect.bottom && bar.getBoundingClientRect().top === rect.top &&
-        bar.contains(document.elementFromPoint(left + 4, top + 2));
+      if (scrollerRect.top > rect.top + 1) return false;
+      el.scrollTop = 120;
+      return Math.abs(bar.getBoundingClientRect().top - rect.top) < 1 &&
+        first.getBoundingClientRect().top < rect.bottom &&
+        bar.contains(document.elementFromPoint(Math.round(rect.left + 20), Math.round(rect.top + rect.height / 2)));
     }));
     await scrollback.evaluate((el) => { el.scrollTop = el.scrollHeight; });
     await pg.waitForFunction(() => {
       const area = document.querySelector(".compose-area");
+      const composer = document.querySelector("#composer");
       const scroller = document.querySelector("#scrollback");
-      return Math.abs(scroller.getBoundingClientRect().bottom - area.getBoundingClientRect().bottom) < 1 &&
-        parseFloat(getComputedStyle(scroller).scrollPaddingBottom) === area.offsetHeight &&
-        document.querySelector("#messages article:last-child").getBoundingClientRect().bottom <
-          area.getBoundingClientRect().top;
+      return scroller.getBoundingClientRect().bottom >= composer.getBoundingClientRect().bottom - 1 &&
+        document.querySelector("#messages article:last-child").getBoundingClientRect().bottom <=
+          area.getBoundingClientRect().top + 1;
     });
     const top = (await pg.locator("#composer").boundingBox()).y;
     const reading = await scrollback.evaluate((el) => {
@@ -1311,17 +1396,18 @@ async function test() {
       const glass = document.querySelector("#composer");
       const last = document.querySelector("#messages article:last-child");
       const { top, left } = glass.getBoundingClientRect();
-      return last.getBoundingClientRect().bottom > top && getComputedStyle(glass).backdropFilter.includes("blur") &&
+      const blur = getComputedStyle(glass).backdropFilter || getComputedStyle(glass).webkitBackdropFilter || "";
+      return last.getBoundingClientRect().bottom > top && blur.includes("blur") &&
         glass.contains(document.elementFromPoint(left + 36, top + 16));
     }));
     if (process.env.ACE_CONTROL_SHOTS)
-      await pg.screenshot({ path: process.env.ACE_CONTROL_SHOTS + "/glass-" + pg.viewportSize().width + ".png" });
+      await pg.screenshot({ path: process.env.ACE_CONTROL_SHOTS + "/flat-" + pg.viewportSize().width + ".png" });
     await pg.fill("#draft", "keep this draft\nline two\nline three");
     await pg.waitForFunction((y) => document.querySelector("#composer").getBoundingClientRect().top < y, top);
     assert.equal(await scrollback.evaluate((el) => el.scrollTop), reading);
     await scrollback.evaluate((el) => { el.scrollTop = el.scrollHeight; });
-    await pg.waitForFunction(() => document.querySelector("#messages article:last-child").getBoundingClientRect().bottom <
-      document.querySelector(".compose-area").getBoundingClientRect().top);
+    await pg.waitForFunction(() => document.querySelector("#messages article:last-child").getBoundingClientRect().bottom <=
+      document.querySelector(".compose-area").getBoundingClientRect().top + 1);
     await pg.fill("#draft", "keep this draft");
     await pg.waitForFunction(() => {
       const el = document.querySelector("#scrollback");
@@ -1359,7 +1445,7 @@ async function test() {
     await pause(200);
     const rect = await pg.locator("#send").boundingBox();
     assert.ok(rect.y + rect.height <= height && rect.x + rect.width <= width);
-    await checkGlass();
+    await checkLayout();
     if (width <= 384) await checkPhoneTools();
     if (width === 1320) {
       const model = await pg.locator("#composerOptionsBtn").boundingBox();
@@ -1375,7 +1461,7 @@ async function test() {
   }
   await pickProvider("codex");
   await openControls();
-  await pg.waitForFunction(() => document.querySelector("#chatMode").value === "dontAsk");
+  await pg.waitForFunction(() => document.querySelector("#chatMode").value === "danger-full-access");
   assert.equal(await pg.inputValue("#chatEffort"), "high");
   await pg.click("#autoCheck");
   await pg.waitForFunction(
@@ -1384,7 +1470,7 @@ async function test() {
   await closeControls();
   await pg.fill("#draft", "check delay");
   await pg.click("#send");
-  await pg.waitForFunction(() => document.querySelector("#taskCount").textContent === "1" &&
+  await pg.waitForFunction(() => document.querySelector("#tasksButton").dataset.running === "1" &&
     document.querySelector("article.assistant:last-child pre"));
   assert.equal(await pg.locator("#messages .thinking, #messages .is-streaming").count(), 0);
   await pg.waitForSelector(".delegation-link:has-text('Subagent checking work')");
@@ -1396,13 +1482,13 @@ async function test() {
   assert.match(await checking.locator(".progress-pass").last().innerText(), /Thinking[\s\S]*Running/);
   assert.doesNotMatch(await checking.locator(".progress-pass").last().innerText(), /Tool calls|private/);
   await checking.locator(".delegation-link").tap();
-  const sidebarBadge = pg.locator(`#spaces [data-chat-id="${activeChat}"] .subagent-badge`);
-  assert.equal(await sidebarBadge.textContent(), "1 subagent");
+  const sidebarBadge = pg.locator(`#spaces [data-chat-id="${activeChat}"] .chat-status-label:text-is('Working')`);
+  assert.equal(await sidebarBadge.textContent(), "Working");
   await pg.click("#tasksButton");
-  assert.equal(await pg.textContent("#taskCount"), "1");
-  assert.equal(await pg.locator("#taskList .task-item").count(), 1);
+  assert.equal(await pg.getAttribute("#tasksButton", "data-running"), "1");
+  assert.equal(await pg.locator('#taskList [data-status="running"]').count(), 1);
   await pg.waitForFunction(() => document.querySelector("#taskList").innerText.includes("Checking"));
-  await pg.click("#taskList .task-link");
+  await pg.click('#taskList [data-status="running"] .task-link');
   assert.equal(await pg.innerText("#taskStatus"), "Checking");
   assert.match(await pg.innerText("#taskTranscript"), /check delay/);
   assert.match(await pg.innerText("#taskTranscript"), /Completion check/);
@@ -1411,7 +1497,7 @@ async function test() {
   await pg.keyboard.press("Escape");
   await pg.waitForSelector("#taskList:visible");
   await pg.click("#taskList .task-stop");
-  await pg.waitForFunction(() => document.querySelector("#tasksButton").hidden);
+  await pg.waitForFunction(() => document.querySelector("#tasksButton").dataset.running === "0");
   await sidebarBadge.waitFor({ state: "detached" });
   await pg.click("#taskDialog [data-close]");
   await openControls();
@@ -1422,7 +1508,7 @@ async function test() {
   const idleOptions = await pg.locator("#composerOptionsBtn").boundingBox();
   const idlePlaceholder = await pg.getAttribute("#draft", "placeholder");
   await pg.click("#send");
-  await pg.waitForSelector("#tasksButton:visible");
+  await pg.waitForSelector('#tasksButton[data-running="1"]');
   await checkPhoneTools();
   const delegatedLink = pg.locator("#messages .delegation-link", { hasText: "Sent to subagent" });
   await delegatedLink.tap();
@@ -1473,15 +1559,15 @@ async function test() {
   assert.ok(await pg.isHidden("#taskDialog"));
   await pg.click(".delegation[open] .task-jump");
   await pg.waitForSelector("#taskDetail:visible");
-  assert.match(await pg.textContent("#taskTitle"), /menu wait/);
+  assert.match(await pg.textContent("#taskGoal"), /menu wait/);
   await pg.click("#taskDialog [data-close]");
   await delegatedLink.tap();
   await inline.waitFor({ state: "hidden" });
   await pg.fill("#draft", "What is the menu for?");
   await pg.click("#send");
   await pg.waitForSelector("#stop:visible");
-  assert.equal(await pg.textContent("#taskCount"), "1");
-  assert.equal(await sidebarBadge.textContent(), "1 subagent");
+  assert.equal(await pg.getAttribute("#tasksButton", "data-running"), "1");
+  assert.equal(await sidebarBadge.textContent(), "Working");
   // The provider withholds the final item until both the page and the
   // persisted transcript contain only the live parent thread's deltas.
   await pg.waitForSelector("#messages .is-streaming:has-text('Direct menu 🧭')");
@@ -1506,8 +1592,8 @@ async function test() {
   assert.equal(await pg.inputValue("#draft"), "test microphone\n\nwhile work");
   await pg.click("#send");
   await pg.evaluate(() => window.__aceNativeResult("while working", window.__stopped, 0));
-  await pg.waitForFunction(() => document.querySelector("#taskCount").textContent === "2");
-  assert.equal(await sidebarBadge.textContent(), "2 subagents");
+  await pg.waitForFunction(() => document.querySelector("#tasksButton").dataset.running === "2");
+  assert.equal(await sidebarBadge.textContent(), "Working");
   // A second device should see background tasks without loading this conversation.
   const sidebar = await browser.newPage({
     storageState: await pg.context().storageState(),
@@ -1517,17 +1603,18 @@ async function test() {
   sidebar.setDefaultTimeout(7500);
   await sidebar.addInitScript(() => localStorage.removeItem("ace.active"));
   await sidebar.goto(pg.url().split("#")[0]);
-  const background = sidebar.locator(`#spaces .history-row:not(.selected)[data-chat-id="${activeChat}"] .subagent-badge`);
+  if (await sidebar.locator("#history").evaluate((el) => el.inert)) await sidebar.click("#historyButton");
+  const background = sidebar.locator(`#spaces .history-row:not(.selected)[data-chat-id="${activeChat}"] .chat-status-label:text-is('Working')`);
   await background.waitFor();
-  assert.equal(await background.innerText(), "2 subagents");
-  assert.equal(await sidebar.locator("#spaces .subagent-badge").count(), 1);
+  assert.equal(await background.innerText(), "Working");
+  assert.equal(await sidebar.locator("#spaces .chat-status-label:text-is('Working')").count(), 1);
   assert.ok(await background.evaluate(el => el.getBoundingClientRect().right <= el.parentElement.getBoundingClientRect().right));
   const otherManage = sidebar.locator(`#spaces [data-chat-id="${activeChat}"] + .icon-button`);
   await otherManage.click();
   await sidebar.fill("#contextName", "Two live tasks");
   await sidebar.click("#renameContext");
   await pg.waitForFunction(() => document.querySelector("#spaces .history-row.selected span")?.textContent === "Two live tasks");
-  assert.equal(await background.innerText(), "2 subagents");
+  assert.equal(await background.innerText(), "Working");
   assert.equal(await sidebar.evaluate(() => localStorage.getItem("ace.active")), "");
   if (process.env.ACE_DRAWER_SHOTS)
     await sidebar.screenshot({path: process.env.ACE_DRAWER_SHOTS + "/subagents.png"});
@@ -1550,16 +1637,16 @@ async function test() {
   assert.notEqual(parallel[3].task_id, parallel[1].task_id);
   assert.ok(parallel.every(m => !m.text.includes("foreign answer")));
   await pg.click("#tasksButton");
-  assert.equal(await pg.textContent("#taskCount"), "2");
-  assert.equal(await pg.locator("#taskList .task-item").count(), 2);
-  assert.ok(!(await pg.innerText("#taskList")).includes("Snooze check migration"));
+  assert.equal(await pg.getAttribute("#tasksButton", "data-running"), "2");
+  assert.equal(await pg.locator('#taskList [data-status="running"]').count(), 2);
+  assert.match(await pg.innerText("#taskList"), /Snooze check migration/);
   assert.equal(await pg.locator("#taskList .task-adjust").count(), 2);
   assert.equal(parallel[1].activity.action, "command");
   assert.equal(parallel[1].activity.finished, false);
   assert.ok(!JSON.stringify(parallel).includes("private-"));
   if (process.env.ACE_CONTROL_SHOTS)
     await pg.screenshot({path: process.env.ACE_CONTROL_SHOTS + "/tasks.png"});
-  await pg.locator("#taskList .task-link").first().tap();
+  await pg.locator('#taskList [data-status="running"] .task-link').first().tap();
   assert.equal(await pg.innerText("#taskStatus"), "Running");
   assert.match(await pg.innerText("#taskActivity"), /Running a command/);
   assert.match(await pg.innerText("#taskTranscript"), /menu wait/);
@@ -1569,8 +1656,12 @@ async function test() {
   await pg.locator("#taskTranscript .progress-tools summary").first().tap();
   await pg.locator("#taskTranscript pre.progress-result").filter({hasText:"Connection refused"}).waitFor();
   assert.ok(await pg.isHidden("#taskList"));
-  for (const [width, height] of [[320, 640], [384, 822], [1280, 820], [360, 405]]) {
+  for (const [width, height] of [[320, 640], [384, 822], [802, 822], [1280, 820], [360, 405]]) {
     await pg.setViewportSize({width,height});
+    await pg.waitForFunction(() => {
+      const panel = document.querySelector("#taskDialog");
+      return panel.matches(":modal") === (innerWidth < 1080) && !panel.getAnimations().length;
+    });
     assert.ok(await pg.locator("#taskActions").evaluate(el => {
       const rect = el.getBoundingClientRect();
       return rect.x >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight &&
@@ -1582,8 +1673,9 @@ async function test() {
   await pg.evaluate(() => new Promise(resolve =>
     requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await pg.waitForFunction(() => {
-    const style = getComputedStyle(document.querySelector("#scrollback"));
-    return parseFloat(style.scrollPaddingTop) === document.querySelector(".top-bar").offsetHeight &&
+    const scroller = document.querySelector("#scrollback");
+    const style = getComputedStyle(scroller);
+    return scroller.style.getPropertyValue("--bar-height") === document.querySelector(".top-bar").offsetHeight + "px" &&
       parseFloat(style.scrollPaddingBottom) === document.querySelector(".compose-area").offsetHeight;
   });
   const readingPosition = await pg.locator("#scrollback").evaluate(el => {
@@ -1601,7 +1693,7 @@ async function test() {
   if (process.env.ACE_CONTROL_SHOTS)
     await pg.screenshot({path: process.env.ACE_CONTROL_SHOTS + "/activity.png"});
   await pg.click("#taskBack");
-  await pg.locator("#taskList .task-link").last().tap();
+  await pg.locator('#taskList [data-status="running"] .task-link').last().tap();
   assert.match(await pg.innerText("#taskTranscript"), /test microphone\n\nwhile working/);
   assert.doesNotMatch(await pg.innerText("#taskTranscript"), /menu wait|Menu preview/);
   assert.ok(await pg.isHidden("#taskActivity"));
@@ -1616,7 +1708,7 @@ async function test() {
   await pg.click("#send");
   await pg.waitForSelector("#taskDialog[open]");
   assert.match(await pg.innerText("#taskHint"), /Choose which/);
-  await pg.locator("#taskList .task-link").first().click();
+  await pg.locator('#taskList [data-status="running"] .task-link').first().click();
   await pg.click("#taskActions .task-adjust");
   assert.equal(await pg.inputValue("#draft"), "Actually use blue instead");
   assert.match(await pg.innerText("#taskRecipient"), /menu wait/);
@@ -1630,22 +1722,22 @@ async function test() {
   assert.equal(adjusted[3].status, "adjusted");
   assert.equal(await pg.locator('article[data-id="'+adjusted[3].id+'"]').count(), 0);
   assert.equal(adjusted[5].task_id, parallel[3].task_id);
-  await background.filter({ hasText: /^1 subagent$/ }).waitFor();
+  await background.waitFor();
   assert.equal(adjusted[5].text, "Adjusted in "+parallel[3].text.split(" ")[1]+" Actually change the microphone instead");
-  await pg.waitForFunction(() => document.querySelector("#taskCount").textContent === "1");
+  await pg.waitForFunction(() => document.querySelector("#tasksButton").dataset.running === "1");
   await pg.click("#tasksButton");
   await pg.click("#newTask");
   await pg.fill("#draft", "Actually make it wait");
   await pg.click("#send");
-  await pg.waitForFunction(() => document.querySelector("#taskCount").textContent === "2");
+  await pg.waitForFunction(() => document.querySelector("#tasksButton").dataset.running === "2");
   await pg.click("#tasksButton");
-  await pg.locator("#taskList .task-link").last().click();
+  await pg.locator('#taskList [data-status="running"] .task-link').last().click();
   await pg.click("#taskActions .task-stop");
-  await pg.waitForFunction(() => document.querySelector("#taskCount").textContent === "1");
+  await pg.waitForFunction(() => document.querySelector("#tasksButton").dataset.running === "1");
   assert.equal(await pg.innerText("#taskStatus"), "Stopped");
   assert.ok(await pg.isHidden("#taskActions .task-stop"));
   await pg.click("#taskBack");
-  assert.equal(await pg.locator("#taskList .task-link").count(), 1);
+  assert.equal(await pg.locator('#taskList [data-status="running"] .task-link').count(), 1);
   await pg.click("#taskDialog [data-close]");
   assert.equal((await history()).at(-1).status,"stopped");
   const earlier = (await history()).find((m) => m.text === "Snooze check migration");
@@ -1653,16 +1745,16 @@ async function test() {
   await followEarlier.click();
   await pg.fill("#draft", "resume the earlier task");
   await pg.click("#send");
-  await pg.waitForFunction(() => document.querySelector("#taskCount").textContent === "2");
+  await pg.waitForFunction(() => document.querySelector("#tasksButton").dataset.running === "2");
   assert.ok(await pg.isHidden("#taskRecipient"));
-  await pg.waitForFunction(() => document.querySelector("#taskCount").textContent === "1");
+  await pg.waitForFunction(() => document.querySelector("#tasksButton").dataset.running === "1");
   const completed = await history();
   assert.equal(completed.at(-1).status, "completed");
   assert.equal(completed.at(-1).task_id, earlier.task_id);
   assert.ok(completed.find(m=>m.id===parallel[1].id).status==="running");
   // Another client adjusts the task while this client is inspecting it.
   await pg.click("#tasksButton");
-  await pg.click("#taskList .task-link");
+  await pg.click('#taskList [data-status="running"] .task-link');
   const {provider, model, mode, effort, swarm, task_id} = parallel[1];
   const change = await fetch(host + "/api/chats/" + activeChat + "/messages", {
     method: "POST",
@@ -1671,7 +1763,7 @@ async function test() {
       request_id: randomUUID(), text:"Update the menu" }),
   });
   assert.ok(change.ok, await change.text());
-  await pg.waitForSelector("#tasksButton", { state: "hidden" });
+  await pg.waitForSelector('#tasksButton[data-running="0"]');
   await pg.waitForFunction(() => document.querySelector("#taskStatus").textContent === "Completed");
   assert.match(await pg.innerText("#taskTranscript"), /Menu preview/);
   assert.match(await pg.innerText("#taskTranscript"), /Adjusted in .* Update the menu/);
@@ -1679,7 +1771,7 @@ async function test() {
   assert.ok(await pg.isHidden("#taskActivity"));
   assert.ok((await history()).every(m => !m.activity));
   await pg.click("#taskDialog [data-close]");
-  assert.equal(await pg.textContent("#taskCount"), "0");
+  assert.equal(await pg.getAttribute("#tasksButton", "data-running"), "0");
   await background.waitFor({ state: "detached" });
   await sidebar.close();
   assert.equal(await delegatedLink.count(), 0);
@@ -1746,7 +1838,7 @@ async function test() {
   assert.ok(await pg.isHidden("#assumedIntentBanner"));
   await pg.fill("#draft", "Review the invoice. Audit translations.");
   await pg.click("#send");
-  await pg.waitForFunction(() => document.querySelector("#taskCount").textContent === "2");
+  await pg.waitForFunction(() => document.querySelector("#tasksButton").dataset.running === "2");
   const group = pg.locator("article.user", {hasText:"Review the invoice. Audit translations."});
   await group.locator(".delegation-link").nth(1).waitFor();
   assert.equal(await group.count(), 1);
@@ -1767,12 +1859,17 @@ async function test() {
   await pg.waitForFunction(() => getComputedStyle(document.documentElement).colorScheme === "light");
   assert.equal(await pg.inputValue("#draft"), "The French copy takes priority.");
   assert.equal(await group.locator(".delegation[open]").count(), 2);
-  assert.equal(await pg.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(227, 231, 238)");
-  assert.match(
-    await pg.evaluate(() => getComputedStyle(document.querySelector(".voice-prism-btn .voice-orb")).backgroundImage),
-    /\/prism-light\.svg/,
-  );
-  await checkChatGlass();
+  assert.equal(await pg.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(255, 255, 255)");
+  assert.ok(await pg.evaluate(() => {
+    const btn = document.querySelector("#voiceModeBtn");
+    const svg = btn?.querySelector("svg path");
+    const headerHasLogo = !!document.querySelector(".top-bar :is(img, picture, #prismStage)");
+    const lightSidebar = document.querySelector('.sidebar-brand source[srcset="/prism-light.svg"]');
+    const lightPair = document.querySelector('#pairDialog source[srcset="/prism-light.svg"]');
+    return btn && btn.dataset.icon === "waveform" && !btn.querySelector(".voice-orb") &&
+      !!svg && svg.getAttribute("d").includes("M4 10v4") && !headerHasLogo && !!lightSidebar && !!lightPair;
+  }));
+  await checkFlatSurfaces();
   if (process.env.ACE_CONTROL_SHOTS) {
     const size = pg.viewportSize();
     for (const width of [384, 802, 1280]) {
@@ -1783,17 +1880,20 @@ async function test() {
     await pg.setViewportSize(size);
   }
   await pg.click("#send");
-  await pg.waitForFunction(() => document.querySelector("#taskCount").textContent === "1");
+  await pg.waitForFunction(() => document.querySelector("#tasksButton").dataset.running === "1");
   await pg.waitForSelector("article.assistant[data-status=completed]:has-text('The French copy takes priority.')");
   assert.equal((await history()).at(-1).task_id,split[2].task_id);
   await pg.click("#tasksButton");
   assert.match(await pg.innerText("#taskList"), /Review the invoice/);
-  assert.doesNotMatch(await pg.innerText("#taskList"), /translations/);
+  assert.doesNotMatch(await pg.innerText('#taskList [data-status="running"]'), /translations/);
+  assert.match(await pg.innerText("#taskList"), /translations/);
   await pg.click("#taskList .task-stop");
-  await pg.waitForFunction(() => document.querySelector("#tasksButton").hidden);
+  await pg.waitForFunction(() => document.querySelector("#tasksButton").dataset.running === "0");
   await pg.click("#taskDialog [data-close]");
   await pg.emulateMedia({ colorScheme: "dark" });
-  await pg.waitForFunction(() => getComputedStyle(document.body).backgroundColor === "rgb(8, 10, 15)");
+  await pg.waitForFunction(() => getComputedStyle(document.body).backgroundColor === "rgb(0, 0, 0)");
+  await pg.waitForFunction(() => !document.querySelector("#composer").getAnimations().length);
+  await checkNeutralDarkMode();
   // For a one-shot CLI, cancellation of the prompt leaves both the agent and draft intact.
   await openControls();
   await pg.click("#turnOptions .permission-advanced");
@@ -1801,7 +1901,7 @@ async function test() {
   await closeControls();
   await pg.fill("#draft", "review the report and wait");
   await pg.click("#send");
-  await pg.waitForSelector("#tasksButton:visible");
+  await pg.waitForSelector('#tasksButton[data-running="1"]');
   const oneShot = (await history()).at(-1);
   await pg.fill("#draft", "Actually only review the first page");
   await pg.click("#send");
@@ -1810,13 +1910,14 @@ async function test() {
   assert.equal((await history()).at(-1).id, oneShot.id);
   await pg.click("#send");
   await pg.click('#adjustDialog [value="restart"]');
-  await pg.waitForSelector("#tasksButton", {state:"hidden"});
+  await pg.waitForSelector('#tasksButton[data-running="0"]');
   const restarted = (await history()).slice(-3);
   assert.equal(restarted[0].status,"adjusted");
   await pg.waitForSelector('article[data-id="'+oneShot.id+'"]', {state:"detached"});
   assert.equal(restarted[2].task_id,oneShot.task_id);
   assert.equal(restarted[2].status,"completed");
   assert.equal(await pg.inputValue("#draft"),"");
+  if (await pg.locator("#history").evaluate((el) => el.inert)) await pg.click("#historyButton");
   await pg.click("#newButton");
   await pg.waitForSelector("#view-prism:not(.thread)");
   await require("./drawer.cjs")(pg);
@@ -1841,7 +1942,7 @@ async function test() {
   await pg.fill("#draft", "check profile " + "🌐".repeat(6400));
   await pg.click("#send");
   await pg.waitForFunction(
-    () => document.querySelector("pre code") && document.querySelector("#tasksButton").hidden,
+    () => document.querySelector("pre code") && document.querySelector("#tasksButton").dataset.running === "0",
   );
   const threadList = await (await fetch(host + "/api/chats")).json();
   assert.equal(threadList.length, 2);
@@ -2091,6 +2192,8 @@ async function test() {
   assert.equal(await pg.textContent("#folderName"), "New idea");
   assert.equal(await pg.inputValue("#draft"), "keep this idea\n\n");
   assert.equal((await (await fetch(host + "/api/chats?workspace_id=" + scratch.id)).json()).length, 0);
+  // The scheduled Reviewer fixture checks that it starts in this workspace.
+  writeFileSync(dir + "/projects/New idea/marker.txt", "schedule fixture");
   const ace = (...args) => JSON.parse(execFileSync(process.env.ACE_TEST_BIN || "./target/release/ace",
     ["--url", host, ...args], {encoding:"utf8"}));
   await require("./schedules.cjs")(pg, { pickProvider, pickModel, openControls, closeControls, ace,

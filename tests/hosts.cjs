@@ -46,6 +46,7 @@ async function test() {
   await page.goto(first);
   await live(page);
   await page.fill("#draft", "Computer A draft");
+  await click("#historyButton");
   await click("#panelButton");
   assert(await page.isHidden("#hostSettings"));
   await click(current);
@@ -65,6 +66,7 @@ async function test() {
   await click("#hostSave");
   await page.reload();
   await live(page);
+  await click("#historyButton");
   await click("#panelButton");
   assert.equal(await page.locator("#hostList button").count(), 2);
   assert.match(await page.innerText(other), /Studio/);
@@ -96,6 +98,7 @@ async function test() {
   assert.equal(await tab.evaluate(() => window.opener), null);
   assert.equal(await tab.inputValue("#draft"), "");
   await tab.fill("#draft", "Computer B draft");
+  await tab.click("#historyButton");
   await tab.click("#panelButton");
   assert.equal(await tab.locator("#hostList button").count(), 1);
   assert.equal(await tab.evaluate(() => localStorage.getItem("ace.hosts.v1")), null);

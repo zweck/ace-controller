@@ -23,6 +23,15 @@ async fn main() -> Result<()> {
 
     run_daemon(DaemonOptions {
         host,
+        pwa: ace_daemon::PwaOptions {
+            bind: std::env::var("ACE_PWA_BIND")
+                .ok()
+                .map(|s| s.parse())
+                .transpose()?,
+            host: std::env::var("ACE_PWA_HOST").ok(),
+            cert: std::env::var_os("ACE_PWA_CERT").map(Into::into),
+            key: std::env::var_os("ACE_PWA_KEY").map(Into::into),
+        },
         internet: std::env::var("ACE_INTERNET").ok(),
         internet_bind: std::env::var("ACE_INTERNET_BIND")
             .ok()

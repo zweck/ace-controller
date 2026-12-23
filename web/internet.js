@@ -1,5 +1,6 @@
 import { openPanel, closePanel, isHostActive } from "./panel.js";
 import { openCurrentHost } from "./hosts.js";
+import { localDashboard as localHost } from "./pwa.js";
 
 // Only the dedicated Android activity installs this bridge. The UI and device
 // credential never need a web origin on the public internet.
@@ -7,10 +8,47 @@ export const internet = window.AceDirect;
 const $ = (id) => document.getElementById(id);
 const calls = new Map();
 let online = false,
-  sequence = 0;
+  sequence = 0,
+  transportControls = false;
+const focusState = { chat_id: null, terminal_id: null };
+let hasFocusState = false;
 
 let pendingRequests = 0;
 export const hasPendingRequest = () => pendingRequests > 0;
+const abortError = () => Object.assign(Error("Request cancelled"), { name: "AbortError" });
+
+function pushDirectFocus() {
+  if (!internet || !online || !transportControls || !hasFocusState) return;
+  try {
+    internet.send(JSON.stringify({ focus: { ...focusState } }));
+  } catch {}
+}
+
+export function setDirectTransportControls(supported) {
+  transportControls = Boolean(supported);
+  if (transportControls) pushDirectFocus();
+}
+
+export function setDirectFocus({ chatId, terminalId } = {}) {
+  let changed = false;
+  if (chatId !== undefined) {
+    const next = chatId || null;
+    if (focusState.chat_id !== next) {
+      focusState.chat_id = next;
+      changed = true;
+    }
+  }
+  if (terminalId !== undefined) {
+    const next = terminalId || null;
+    if (focusState.terminal_id !== next) {
+      focusState.terminal_id = next;
+      changed = true;
+    }
+  }
+  const first = !hasFocusState;
+  hasFocusState = true;
+  if (changed || first) pushDirectFocus();
+}
 
 export async function request(url, init = {}, timeout = 30000) {
   if (!internet) {
@@ -22,6 +60,8 @@ export async function request(url, init = {}, timeout = 30000) {
     }
   }
   if (!online || !url.startsWith("/api/")) throw Error("Your computer is offline. Draft saved.");
+  const signal = init.signal;
+  if (signal?.aborted) throw abortError();
   const id = ++sequence;
   const call = JSON.stringify({
     id,
@@ -30,16 +70,40 @@ export async function request(url, init = {}, timeout = 30000) {
     body: init.body ? JSON.parse(init.body) : undefined,
   });
   const packet = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      calls.delete(id);
-      reject(Error("The host took too long. Check the chat before retrying."));
-    }, timeout);
+    let settled = false;
     const finish = (result, error) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
       calls.delete(id);
       if (error) reject(error);
       else resolve(result);
     };
+    const onAbort = () => {
+      if (transportControls && online) {
+        try {
+          internet.send(JSON.stringify({ cancel: id }));
+        } catch {}
+      }
+      finish(null, abortError());
+    };
+    const timer = setTimeout(() => {
+      if (transportControls && online && (!init.method || init.method === "GET")) {
+        try {
+          internet.send(JSON.stringify({ cancel: id }));
+        } catch {}
+      }
+      finish(
+        null,
+        Error(
+          !init.method || init.method === "GET"
+            ? "Refresh timed out. Some updates may be delayed."
+            : "The host took too long. Check the chat before retrying.",
+        ),
+      );
+    }, timeout);
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
     calls.set(id, finish);
     if (!internet.send(call)) finish(null, Error("The connection is busy. Retry when ready."));
   });
@@ -126,6 +190,7 @@ export function connectInternet(event, open, close) {
         ? "Connected over a private route. Switch off Wi-Fi and VPN to test with mobile data."
         : "Computer identity verified. Chats and controls travel directly over this encrypted connection.";
       $("connDot").classList.remove("offline");
+      transportControls = false;
       open();
     } else if (["denied", "identity", "offline"].includes(raw)) {
       probe = null;
@@ -169,14 +234,13 @@ export function connectInternet(event, open, close) {
 
 // All setup actions use the loopback dashboard. A remote client can never
 // issue setup invitations or request firewall changes through this screen.
-const localHost = !internet && ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
 if (localHost) {
   $("phoneSetup").hidden = false;
   $("phoneSetup").onclick = () => {
     openPanel("host", { trigger: $("phoneSetup"), scrollTop: true });
     openCurrentHost();
   };
-  if (new URLSearchParams(location.search).get("setup") === "phone") {
+  if (["phone", "iphone"].includes(new URLSearchParams(location.search).get("setup"))) {
     window.addEventListener("DOMContentLoaded", () => $("phoneSetup").click(), { once: true });
   }
 }
