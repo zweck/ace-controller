@@ -125,9 +125,7 @@ fn chunk(
         && let Ok(rel) = path.strip_prefix(cu)
     {
         (cu, rel)
-    } else if !upload_only
-        && let Ok(rel) = path.strip_prefix(workspace)
-    {
+    } else if !upload_only && let Ok(rel) = path.strip_prefix(workspace) {
         (canon_workspace.as_deref().unwrap_or(workspace), rel)
     } else if !upload_only
         && let Some(cw) = canon_workspace.as_deref()

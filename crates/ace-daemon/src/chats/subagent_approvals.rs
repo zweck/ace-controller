@@ -81,10 +81,14 @@ impl SubagentApprovals {
             }
         }
         let cutoff = now - Duration::seconds(RESOLVED_TTL_SECS);
-        entries.retain(|e| {
-            e.state.borrow().is_pending() || e.resolved_at.is_none_or(|t| t > cutoff)
-        });
-        while entries.iter().filter(|e| !e.state.borrow().is_pending()).count() > MAX_RESOLVED {
+        entries
+            .retain(|e| e.state.borrow().is_pending() || e.resolved_at.is_none_or(|t| t > cutoff));
+        while entries
+            .iter()
+            .filter(|e| !e.state.borrow().is_pending())
+            .count()
+            > MAX_RESOLVED
+        {
             if let Some(pos) = entries.iter().position(|e| !e.state.borrow().is_pending()) {
                 entries.remove(pos);
             } else {
@@ -121,7 +125,12 @@ impl SubagentApprovals {
         }) {
             return Err(CreateError::AlreadyPendingForTask);
         }
-        if entries.iter().filter(|e| e.state.borrow().is_pending()).count() >= MAX_PENDING {
+        if entries
+            .iter()
+            .filter(|e| e.state.borrow().is_pending())
+            .count()
+            >= MAX_PENDING
+        {
             return Err(CreateError::QueueFull);
         }
         let ttl = if browser_handoff {

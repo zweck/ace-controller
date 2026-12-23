@@ -510,9 +510,8 @@ pub struct PromptContext<'a> {
 }
 
 fn assemble_prompt(ctx: &PromptContext<'_>, role: Option<&str>) -> String {
-    let mut out = format!(
-        "{REPLY_HINT}\n{ACE_UI_HINT}\n{APPROVAL_HINT}\n{TOOL_HINT}\n{SCHEDULE_HINT}"
-    );
+    let mut out =
+        format!("{REPLY_HINT}\n{ACE_UI_HINT}\n{APPROVAL_HINT}\n{TOOL_HINT}\n{SCHEDULE_HINT}");
     let chat_inst = ctx.chat_instructions.trim();
     if !chat_inst.is_empty() {
         out.push_str("\n\n");
@@ -1096,11 +1095,13 @@ pub async fn run(
         return acp::run(
             cmd,
             target,
-            &prompt,
-            review,
+            acp::Turn {
+                prompt: &prompt,
+                review,
+                watchdog: Watchdog::default(),
+                idle_paused,
+            },
             stop,
-            Watchdog::default(),
-            idle_paused,
             output,
         )
         .await;
@@ -1133,7 +1134,19 @@ pub async fn run_iteration(
         cmd.env_remove("ACE_TASK_ID")
             .env_remove("ACE_UPDATE_TICKET")
             .current_dir(dir);
-        acp::run(cmd, target, &prompt, review, stop, watchdog, None, collect).await?
+        acp::run(
+            cmd,
+            target,
+            acp::Turn {
+                prompt: &prompt,
+                review,
+                watchdog,
+                idle_paused: None,
+            },
+            stop,
+            collect,
+        )
+        .await?
     } else {
         let mut cmd = command(target, prompt, launcher)?;
         cmd.stdin(Stdio::null())
@@ -1797,18 +1810,48 @@ mod tests {
 
         // Static always-on hints stay compact (< 1400 bytes total).
         let bare = prompt("", "hi");
-        assert!(bare.len() < 1400, "bare prompt unexpectedly large: {}", bare.len());
+        assert!(
+            bare.len() < 1400,
+            "bare prompt unexpectedly large: {}",
+            bare.len()
+        );
 
         // Orchestrator query & answer prompts keep static role + Main thread history
         // before per-call UUID markers and sibling lists.
-        let q1 = orchestrator_query_prompt(history, &["sib1".into()], "task", "q?", "[[ACE_ORCH_ESCALATE_1111]]");
-        let q2 = orchestrator_query_prompt(history, &["sib2".into()], "task", "q2?", "[[ACE_ORCH_ESCALATE_2222]]");
+        let q1 = orchestrator_query_prompt(
+            history,
+            &["sib1".into()],
+            "task",
+            "q?",
+            "[[ACE_ORCH_ESCALATE_1111]]",
+        );
+        let q2 = orchestrator_query_prompt(
+            history,
+            &["sib2".into()],
+            "task",
+            "q2?",
+            "[[ACE_ORCH_ESCALATE_2222]]",
+        );
         let q_end = q1.find(history.trim_end()).unwrap() + history.trim_end().len();
         assert_eq!(&q1[..q_end], &q2[..q_end]);
         assert!(q1.find("[[ACE_ORCH_ESCALATE_1111]]").unwrap() > q_end);
 
-        let a1 = orchestrator_answer_prompt(history, &[], "req", "reply", "[[ACE_ORCH_ANSWER_1]]", "[[ACE_ORCH_ESCALATE_1]]");
-        let a2 = orchestrator_answer_prompt(history, &["sib".into()], "req2", "reply2", "[[ACE_ORCH_ANSWER_2]]", "[[ACE_ORCH_ESCALATE_2]]");
+        let a1 = orchestrator_answer_prompt(
+            history,
+            &[],
+            "req",
+            "reply",
+            "[[ACE_ORCH_ANSWER_1]]",
+            "[[ACE_ORCH_ESCALATE_1]]",
+        );
+        let a2 = orchestrator_answer_prompt(
+            history,
+            &["sib".into()],
+            "req2",
+            "reply2",
+            "[[ACE_ORCH_ANSWER_2]]",
+            "[[ACE_ORCH_ESCALATE_2]]",
+        );
         let a_end = a1.find(history.trim_end()).unwrap() + history.trim_end().len();
         assert_eq!(&a1[..a_end], &a2[..a_end]);
         assert!(a1.find("[[ACE_ORCH_ANSWER_1]]").unwrap() > a_end);
@@ -1827,6 +1870,10 @@ mod tests {
         assert!(!check.contains("[ACE tools]"));
         assert!(!check.contains("[ACE scheduling]"));
         assert!(check.contains("Previous response (possibly truncated):\nPatched parser and ran tests.\n\nACE completion check:"));
-        assert!(check.len() < 1200, "check prompt too large: {}", check.len());
+        assert!(
+            check.len() < 1200,
+            "check prompt too large: {}",
+            check.len()
+        );
     }
 }

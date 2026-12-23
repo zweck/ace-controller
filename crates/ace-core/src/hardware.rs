@@ -272,29 +272,29 @@ fn probe_metal_gpus(total_ram_mb: u64) -> Vec<GpuDevice> {
 }
 
 fn probe_vulkan_gpus() -> Vec<GpuDevice> {
-    if let Ok(out) = Command::new("vulkaninfo").arg("--summary").output() {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut found = Vec::new();
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("deviceName") {
-                    if let Some((_, val)) = rest.split_once('=') {
-                        let name = val.trim().to_string();
-                        if !name.to_ascii_lowercase().contains("llvmpipe") && !name.is_empty() {
-                            found.push(GpuDevice {
-                                name,
-                                backend: ComputeBackend::Vulkan,
-                                vram_mb: None,
-                                driver: Some("Vulkan".into()),
-                            });
-                        }
-                    }
+    if let Ok(out) = Command::new("vulkaninfo").arg("--summary").output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut found = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("deviceName")
+                && let Some((_, val)) = rest.split_once('=')
+            {
+                let name = val.trim().to_string();
+                if !name.to_ascii_lowercase().contains("llvmpipe") && !name.is_empty() {
+                    found.push(GpuDevice {
+                        name,
+                        backend: ComputeBackend::Vulkan,
+                        vram_mb: None,
+                        driver: Some("Vulkan".into()),
+                    });
                 }
             }
-            if !found.is_empty() {
-                return found;
-            }
+        }
+        if !found.is_empty() {
+            return found;
         }
     }
 
@@ -331,7 +331,7 @@ fn probe_vulkan_gpus() -> Vec<GpuDevice> {
                 }
             }
         }
-        return found;
+        found
     }
 
     #[cfg(not(target_os = "linux"))]

@@ -22,14 +22,13 @@ pub fn hash_token(token: &str) -> String {
 pub fn discover_endpoints(port: u16) -> (Vec<String>, Option<String>) {
     let mut lan_urls = Vec::new();
 
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("8.8.8.8:80").is_ok() {
-            if let Ok(addr) = sock.local_addr() {
-                let ip = addr.ip();
-                if !ip.is_loopback() {
-                    lan_urls.push(format!("http://{}:{}", ip, port));
-                }
-            }
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("8.8.8.8:80").is_ok()
+        && let Ok(addr) = sock.local_addr()
+    {
+        let ip = addr.ip();
+        if !ip.is_loopback() {
+            lan_urls.push(format!("http://{}:{}", ip, port));
         }
     }
 
@@ -49,7 +48,7 @@ fn detect_tailscale_ipv4() -> Option<String> {
         if !std::path::Path::new("/sys/class/net/tailscale0").exists() {
             return None;
         }
-        return Command::new("ip")
+        Command::new("ip")
             .args(["-4", "-o", "addr", "show", "tailscale0"])
             .output()
             .ok()
@@ -60,7 +59,7 @@ fn detect_tailscale_ipv4() -> Option<String> {
                     .nth(3)
                     .and_then(|cidr| cidr.split('/').next())
                     .map(|s| s.to_string())
-            });
+            })
     }
 
     #[cfg(not(target_os = "linux"))]

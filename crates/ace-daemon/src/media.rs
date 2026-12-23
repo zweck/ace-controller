@@ -608,13 +608,17 @@ mod tests {
         let dir = TempDir::new();
         let ok = dir.0.join("ok.png");
         fs::write(&ok, TINY_PNG).unwrap();
-        assert!(is_allowed_scope(&ok, &[dir.0.clone()], None));
+        assert!(is_allowed_scope(&ok, std::slice::from_ref(&dir.0), None));
 
         let git_dir = dir.0.join(".git");
         fs::create_dir_all(&git_dir).unwrap();
         let in_git = git_dir.join("leak.png");
         fs::write(&in_git, TINY_PNG).unwrap();
-        assert!(!is_allowed_scope(&in_git, &[dir.0.clone()], None));
+        assert!(!is_allowed_scope(
+            &in_git,
+            std::slice::from_ref(&dir.0),
+            None
+        ));
 
         let fake_home = dir.0.join("home");
         let ssh = fake_home.join(".ssh");
@@ -623,7 +627,7 @@ mod tests {
         fs::write(&in_ssh, TINY_PNG).unwrap();
         assert!(!is_allowed_scope(
             &in_ssh,
-            &[fake_home.clone()],
+            std::slice::from_ref(&fake_home),
             Some(&fake_home)
         ));
 
@@ -633,7 +637,7 @@ mod tests {
         fs::write(&in_cfg, TINY_PNG).unwrap();
         assert!(!is_allowed_scope(
             &in_cfg,
-            &[fake_home.clone()],
+            std::slice::from_ref(&fake_home),
             Some(&fake_home)
         ));
 
@@ -643,7 +647,7 @@ mod tests {
         fs::write(&pic, TINY_PNG).unwrap();
         assert!(is_allowed_scope(
             &pic,
-            &[fake_home.clone()],
+            std::slice::from_ref(&fake_home),
             Some(&fake_home)
         ));
     }
@@ -664,8 +668,15 @@ mod tests {
         let file = dir.0.join("demo.png");
         fs::write(&file, TINY_PNG).unwrap();
 
-        let resp_raw =
-            load_media_response("./demo.png", &dir.0, &[dir.0.clone()], None, false, None).unwrap();
+        let resp_raw = load_media_response(
+            "./demo.png",
+            &dir.0,
+            std::slice::from_ref(&dir.0),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
         assert_eq!(resp_raw.status(), StatusCode::OK);
         assert_eq!(
             resp_raw.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -675,7 +686,7 @@ mod tests {
         let resp_range = load_media_response(
             "./demo.png",
             &dir.0,
-            &[dir.0.clone()],
+            std::slice::from_ref(&dir.0),
             None,
             false,
             Some("bytes=0-7"),
@@ -687,8 +698,15 @@ mod tests {
             "bytes 0-7/16"
         );
 
-        let resp_b64 =
-            load_media_response("./demo.png", &dir.0, &[dir.0.clone()], None, true, None).unwrap();
+        let resp_b64 = load_media_response(
+            "./demo.png",
+            &dir.0,
+            std::slice::from_ref(&dir.0),
+            None,
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(resp_b64.status(), StatusCode::OK);
     }
 }

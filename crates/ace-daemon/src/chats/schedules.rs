@@ -148,17 +148,19 @@ async fn list(State(s): App) -> Result<Json<Vec<ScheduleSummary>>, Error> {
     }
     Ok(Json(
         jobs.into_iter()
-            .map(|(job, chat_title, chat_archived, subagent)| ScheduleSummary {
-                active_subagents: job
-                    .chat_id
-                    .and_then(|id| counts.get(&id).copied())
-                    .unwrap_or_default(),
-                running: running.contains(&job.id),
-                chat_title,
-                chat_subagent_target: subagent,
-                chat_archived,
-                job,
-            })
+            .map(
+                |(job, chat_title, chat_archived, subagent)| ScheduleSummary {
+                    active_subagents: job
+                        .chat_id
+                        .and_then(|id| counts.get(&id).copied())
+                        .unwrap_or_default(),
+                    running: running.contains(&job.id),
+                    chat_title,
+                    chat_subagent_target: subagent,
+                    chat_archived,
+                    job,
+                },
+            )
             .collect(),
     ))
 }
@@ -187,7 +189,9 @@ fn validate_workspace(
 
 fn validate_context(s: &AppState, chat: &Chat, job: &Schedule) -> Result<(), Error> {
     if chat.archived {
-        return Err(bad("Restore this context before scheduling or running messages."));
+        return Err(bad(
+            "Restore this context before scheduling or running messages.",
+        ));
     }
     check_workspace(s, chat, Some(job.workspace_id))?;
     if chat.target != job.target {

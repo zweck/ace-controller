@@ -92,7 +92,7 @@ impl LoopEngine {
 
     pub fn list(&self) -> Vec<PerpetualLoop> {
         let mut out: Vec<_> = self.loops.lock().values().cloned().collect();
-        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        out.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
         out
     }
 
@@ -604,9 +604,10 @@ impl LoopEngine {
                     "pitfall"
                 };
                 let normalized = lesson.trim();
-                let duplicate = memories.iter().take(5).any(|m| {
-                    m.category == category && m.lesson.trim() == normalized
-                });
+                let duplicate = memories
+                    .iter()
+                    .take(5)
+                    .any(|m| m.category == category && m.lesson.trim() == normalized);
                 if !duplicate {
                     self.update_loop(
                         loop_id,
@@ -1095,7 +1096,10 @@ mod tests {
         let iter1 = compose_fresh_prompt(&lp, 1, &[]);
         assert!(!iter1.contains("First iteration"));
         assert!(!iter1.contains("(none yet)"));
-        assert!(iter1.find("GOAL: Keep parser tests green").unwrap() < iter1.find("ITERATION: #1").unwrap());
+        assert!(
+            iter1.find("GOAL: Keep parser tests green").unwrap()
+                < iter1.find("ITERATION: #1").unwrap()
+        );
 
         lp.handoff_digest = Some(
             "Last cycle #1 (RETRY) -> Verify `cargo test` failed: timeout. Keep changes minimal."
@@ -1111,7 +1115,11 @@ mod tests {
             created_at: Utc::now(),
         };
         let memories = vec![
-            mk("Nightly #1", "pitfall", "Verify `cargo test` failed: timeout"),
+            mk(
+                "Nightly #1",
+                "pitfall",
+                "Verify `cargo test` failed: timeout",
+            ),
             mk("Old #2", "pitfall", "Avoid blocking stdout"),
             mk("Old #1", "pitfall", "Avoid blocking stdout"),
         ];
@@ -1120,7 +1128,10 @@ mod tests {
         let prefix_end = iter1.find("\nITERATION:").unwrap();
         assert_eq!(&iter1[..prefix_end], &iter2[..prefix_end]);
         // Handoff lesson is NOT duplicated in COMPOUNDING REPO MEMORY.
-        assert_eq!(iter2.matches("Verify `cargo test` failed: timeout").count(), 1);
+        assert_eq!(
+            iter2.matches("Verify `cargo test` failed: timeout").count(),
+            1
+        );
         // Duplicate repo memory entries appear only once.
         assert_eq!(iter2.matches("Avoid blocking stdout").count(), 1);
     }

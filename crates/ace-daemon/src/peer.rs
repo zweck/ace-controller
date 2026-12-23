@@ -790,7 +790,10 @@ mod tests {
             make_call(3, "chats/abc/messages"),
         ]);
         let first = pop_next_read(&mut waiting, 0).unwrap();
-        assert_eq!(first.id, 3, "chat messages should jump ahead of media/models");
+        assert_eq!(
+            first.id, 3,
+            "chat messages should jump ahead of media/models"
+        );
         let second = pop_next_read(&mut waiting, 0).unwrap();
         assert_eq!(second.id, 1);
         let third = pop_next_read(&mut waiting, 1).unwrap();

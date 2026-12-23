@@ -381,11 +381,14 @@ impl Host<'_> {
                         buf
                     }
                 };
-                ensure!(!q.trim().is_empty(), "Provide a question for the orchestrator");
-                let chat_id =
-                    context.context("Specify --context or run inside an ACE context (ACE_CONTEXT_ID)")?;
-                let task_id =
-                    task.context("Specify --task or run inside a delegated subagent (ACE_TASK_ID)")?;
+                ensure!(
+                    !q.trim().is_empty(),
+                    "Provide a question for the orchestrator"
+                );
+                let chat_id = context
+                    .context("Specify --context or run inside an ACE context (ACE_CONTEXT_ID)")?;
+                let task_id = task
+                    .context("Specify --task or run inside a delegated subagent (ACE_TASK_ID)")?;
                 let mut payload = json!({
                     "question": q.trim(),
                     "task_id": task_id,
@@ -414,8 +417,8 @@ impl Host<'_> {
                 let approval_id = initial["approval_id"]
                     .as_str()
                     .context("Missing approval_id in pending_user response")?;
-                let deadline = std::time::Instant::now()
-                    + Duration::from_secs(timeout.clamp(1, 3600));
+                let deadline =
+                    std::time::Instant::now() + Duration::from_secs(timeout.clamp(1, 3600));
                 loop {
                     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                     if remaining.is_zero() {

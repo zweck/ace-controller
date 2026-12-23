@@ -54,7 +54,7 @@ impl AgentManager {
 
     pub fn list(&self) -> Vec<AgentSession> {
         let mut items: Vec<_> = self.sessions.lock().values().cloned().collect();
-        items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        items.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
         items
     }
 
@@ -396,14 +396,14 @@ impl AgentManager {
 
     fn mark_stalled(&self, id: Uuid, on_update: &UpdateCallback) {
         let mut sessions = self.sessions.lock();
-        if let Some(s) = sessions.get_mut(&id) {
-            if s.status == AgentStatus::Running {
-                s.status = AgentStatus::Stalled;
-                s.updated_at = Utc::now();
-                let cloned = s.clone();
-                drop(sessions);
-                on_update(cloned);
-            }
+        if let Some(s) = sessions.get_mut(&id)
+            && s.status == AgentStatus::Running
+        {
+            s.status = AgentStatus::Stalled;
+            s.updated_at = Utc::now();
+            let cloned = s.clone();
+            drop(sessions);
+            on_update(cloned);
         }
     }
 

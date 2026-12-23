@@ -95,14 +95,18 @@ pub(super) fn command(target: &ChatTarget) -> Command {
     cmd
 }
 
+pub(super) struct Turn<'a> {
+    pub prompt: &'a str,
+    pub review: Review,
+    pub watchdog: Watchdog,
+    pub idle_paused: Option<watch::Receiver<bool>>,
+}
+
 pub(super) async fn run(
     mut cmd: Command,
     target: &ChatTarget,
-    prompt: &str,
-    review: Review,
+    mut turn: Turn<'_>,
     stop: impl Future<Output = Result<()>>,
-    mut watchdog: Watchdog,
-    mut idle_paused: Option<watch::Receiver<bool>>,
     output: impl FnMut(Output<'_>) -> Result<()>,
 ) -> Result<ReplyStatus> {
     let dir = cmd
@@ -127,10 +131,10 @@ pub(super) async fn run(
         stopped = stop => stopped.map(|()| ReplyStatus::Stopped),
         res = async {
             let session = tokio::select! {
-                error = watchdog.silence(false, &mut idle_paused) => return Err(error),
+                error = turn.watchdog.silence(false, &mut turn.idle_paused) => return Err(error),
                 result = rpc.open(cwd,target) => result?,
             };
-            rpc.turn(&session, cwd, prompt, review, watchdog, idle_paused, output).await
+            rpc.turn(&session, cwd, turn, output).await
         } => res,
     };
     terminate(&mut child).await;
@@ -538,12 +542,15 @@ impl Connection {
         &mut self,
         session: &str,
         cwd: &str,
-        prompt: &str,
-        review: Review,
-        mut watchdog: Watchdog,
-        mut idle_paused: Option<watch::Receiver<bool>>,
+        turn: Turn<'_>,
         mut output: impl FnMut(Output<'_>) -> Result<()>,
     ) -> Result<ReplyStatus> {
+        let Turn {
+            prompt,
+            review,
+            mut watchdog,
+            mut idle_paused,
+        } = turn;
         self.id += 1;
         self.send(
             json!({"jsonrpc":"2.0","id":self.id,"method":"session/prompt","params":{
@@ -973,14 +980,16 @@ mod tests {
         let status = run(
             cmd,
             &target,
-            "test",
-            review,
-            std::future::pending(),
-            Watchdog {
-                limit: Duration::from_millis(250),
-                on_stall: None,
+            Turn {
+                prompt: "test",
+                review,
+                watchdog: Watchdog {
+                    limit: Duration::from_millis(250),
+                    on_stall: None,
+                },
+                idle_paused: None,
             },
-            None,
+            std::future::pending(),
             |event| {
                 if let Output::Text(text) = event {
                     reply.push_str(text);
@@ -1036,14 +1045,16 @@ mod tests {
         let task = run(
             cmd,
             &target,
-            "test",
-            review,
-            std::future::pending(),
-            Watchdog {
-                limit: Duration::from_millis(250),
-                on_stall: None,
+            Turn {
+                prompt: "test",
+                review,
+                watchdog: Watchdog {
+                    limit: Duration::from_millis(250),
+                    on_stall: None,
+                },
+                idle_paused: None,
             },
-            None,
+            std::future::pending(),
             |_| Ok(()),
         );
         let (status, ()) = tokio::join!(task, simulate);
@@ -1075,19 +1086,20 @@ mod tests {
                 title: "consult".into(),
             },
         };
-        let target: ChatTarget =
-            serde_json::from_value(json!({"provider":"antigravity"})).unwrap();
+        let target: ChatTarget = serde_json::from_value(json!({"provider":"antigravity"})).unwrap();
         let err = run(
             cmd,
             &target,
-            "test",
-            review,
-            std::future::pending(),
-            Watchdog {
-                limit: Duration::from_secs(2),
-                on_stall: None,
+            Turn {
+                prompt: "test",
+                review,
+                watchdog: Watchdog {
+                    limit: Duration::from_secs(2),
+                    on_stall: None,
+                },
+                idle_paused: None,
             },
-            None,
+            std::future::pending(),
             |_| Ok(()),
         )
         .await

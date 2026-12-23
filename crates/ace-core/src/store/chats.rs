@@ -1,7 +1,7 @@
 use super::AceStore;
 use ace_protocol::{
-    AssumedIntentConfig, Chat, ChatAttention, ChatLoopConfig, ChatMessage, ChatTarget,
-    ContextTask, PairedDevice, PendingClarification, PendingInput, ReplyStatus, TaskProgress,
+    AssumedIntentConfig, Chat, ChatAttention, ChatLoopConfig, ChatMessage, ChatTarget, ContextTask,
+    PairedDevice, PendingClarification, PendingInput, ReplyStatus, TaskProgress,
 };
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
@@ -253,7 +253,9 @@ fn clean_tail(text: &str, max_bytes: usize, truncated_in_sql: bool) -> Cow<'_, s
     const ELLIPSIS: &str = "… ";
     if max_bytes <= ELLIPSIS.len() {
         let slice = text.as_ref();
-        return Cow::Owned(slice[slice.ceil_char_boundary(slice.len().saturating_sub(max_bytes))..].to_string());
+        return Cow::Owned(
+            slice[slice.ceil_char_boundary(slice.len().saturating_sub(max_bytes))..].to_string(),
+        );
     }
     let slice = text.as_ref();
     let cap = max_bytes - ELLIPSIS.len();
@@ -552,9 +554,7 @@ fn value_requires_approval(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Array(items) => items.iter().any(value_requires_approval),
         serde_json::Value::Object(fields) => {
-            fields
-                .get("requires_approval")
-                .is_some_and(|v| v != false)
+            fields.get("requires_approval").is_some_and(|v| v != false)
                 || fields.values().any(value_requires_approval)
         }
         _ => false,
@@ -563,32 +563,29 @@ fn value_requires_approval(value: &serde_json::Value) -> bool {
 
 fn plaintext_requires_approval(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
-    if lower
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|word| {
-            matches!(
-                word,
-                "install"
-                    | "reinstall"
-                    | "uninstall"
-                    | "installation"
-                    | "deploy"
-                    | "deployment"
-                    | "publish"
-                    | "approval"
-                    | "approve"
-                    | "permission"
-                    | "permissions"
-                    | "authorize"
-                    | "authorise"
-                    | "delete"
-                    | "push"
-                    | "commit"
-                    | "erase"
-                    | "overwrite"
-            )
-        })
-    {
+    if lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        matches!(
+            word,
+            "install"
+                | "reinstall"
+                | "uninstall"
+                | "installation"
+                | "deploy"
+                | "deployment"
+                | "publish"
+                | "approval"
+                | "approve"
+                | "permission"
+                | "permissions"
+                | "authorize"
+                | "authorise"
+                | "delete"
+                | "push"
+                | "commit"
+                | "erase"
+                | "overwrite"
+        )
+    }) {
         return true;
     }
     [
@@ -629,12 +626,15 @@ fn extract_pending_input_meta(head: Option<&str>, body: &str) -> (Option<String>
     }
     let requires_approval = blocks.iter().any(value_requires_approval)
         || (blocks.is_empty() && plaintext_requires_approval(body));
-    let interactive = blocks.iter().rev().find(|card| match card["kind"].as_str() {
-        Some("decision") => card["options"].as_array().is_some_and(|o| !o.is_empty()),
-        Some("clarify") => card["questions"].as_array().is_some_and(|q| !q.is_empty()),
-        Some("plan") => true,
-        _ => false,
-    });
+    let interactive = blocks
+        .iter()
+        .rev()
+        .find(|card| match card["kind"].as_str() {
+            Some("decision") => card["options"].as_array().is_some_and(|o| !o.is_empty()),
+            Some("clarify") => card["questions"].as_array().is_some_and(|q| !q.is_empty()),
+            Some("plan") => true,
+            _ => false,
+        });
     if let Some(card) = interactive {
         let title = card["title"]
             .as_str()
@@ -691,10 +691,7 @@ fn parse_pending_inputs(raw: Option<String>) -> rusqlite::Result<Vec<PendingInpu
     let rows: Vec<PendingInputRow> = serde_json::from_str(&raw).map_err(decode)?;
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
-        let task_id = row
-            .task_id
-            .map(|t| t.parse().map_err(decode))
-            .transpose()?;
+        let task_id = row.task_id.map(|t| t.parse().map_err(decode)).transpose()?;
         let (title, requires_approval) = extract_pending_input_meta(row.head.as_deref(), &row.tail);
         items.push(PendingInput {
             message_id: row.message_id,
@@ -704,7 +701,7 @@ fn parse_pending_inputs(raw: Option<String>) -> rusqlite::Result<Vec<PendingInpu
             superseded: row.superseded != 0,
         });
     }
-    items.sort_by(|a, b| b.message_id.cmp(&a.message_id));
+    items.sort_by_key(|item| std::cmp::Reverse(item.message_id));
     Ok(items)
 }
 
@@ -1558,8 +1555,10 @@ impl AceStore {
                 !running,
                 "Finish or stop running tasks before archiving this context."
             );
-            let changed =
-                tx.execute("UPDATE chats SET archived=1 WHERE id=? AND archived=0", [&key])? == 1;
+            let changed = tx.execute(
+                "UPDATE chats SET archived=1 WHERE id=? AND archived=0",
+                [&key],
+            )? == 1;
             tx.execute(
                 "UPDATE chat_assumed_intent
                  SET pending_message_id=NULL, pending_answer=NULL, pending_summary=NULL,
@@ -1607,8 +1606,10 @@ impl AceStore {
                 schedule_run_restored: false,
             })
         } else {
-            let changed =
-                tx.execute("UPDATE chats SET archived=0 WHERE id=? AND archived=1", [&key])? == 1;
+            let changed = tx.execute(
+                "UPDATE chats SET archived=0 WHERE id=? AND archived=1",
+                [&key],
+            )? == 1;
             let schedule_run_restored = tx.execute(
                 "UPDATE schedule_runs SET archive=0 WHERE chat_id=? AND archive=1",
                 [&key],
@@ -1754,7 +1755,8 @@ impl AceStore {
                     goal_message_id: r.get(2)?,
                     id: r.get(3)?,
                     role: r.get(4)?,
-                    status: serde_json::from_value(r.get::<_, String>(5)?.into()).map_err(decode)?,
+                    status: serde_json::from_value(r.get::<_, String>(5)?.into())
+                        .map_err(decode)?,
                     created_at: r.get::<_, String>(6)?.parse().map_err(decode)?,
                     target: serde_json::from_str(&r.get::<_, String>(7)?).map_err(decode)?,
                     needs_input: r.get(8)?,
@@ -1921,16 +1923,19 @@ impl AceStore {
             db.query_row(
                 &format!(
                     "SELECT u.id,coalesce(NULLIF(p.scope,''),u.body)
-                     {} AND t.task_id=?2 ORDER BY a.id LIMIT 1", Self::VISIBLE_EXCHANGES
+                     {} AND t.task_id=?2 ORDER BY a.id LIMIT 1",
+                    Self::VISIBLE_EXCHANGES
                 ),
                 params![chat, task, before],
                 |r| {
                     let scope = history_excerpt(r.get_ref(1)?.as_str()?, goal_cap);
-                    Ok((r.get::<_, i64>(0)?, format!(
-                        "[Original task, subject to later corrections] {scope}\n"
-                    )))
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        format!("[Original task, subject to later corrections] {scope}\n"),
+                    ))
                 },
-            ).optional()?
+            )
+            .optional()?
         } else {
             None
         };
@@ -2004,7 +2009,12 @@ impl AceStore {
             }
             let is_goal =
                 row.worker == task && goal.as_ref().is_some_and(|(id, _)| *id == row.user_id);
-            let budget = left + if is_goal { goal.as_ref().unwrap().1.len() } else { 0 };
+            let budget = left
+                + if is_goal {
+                    goal.as_ref().unwrap().1.len()
+                } else {
+                    0
+                };
             if history.is_empty() {
                 // Oversized multibyte check or orchestrator notes must never
                 // evict the most recent instruction altogether.
@@ -2229,7 +2239,14 @@ impl AceStore {
         tx.execute(
             "INSERT INTO messages(chat_id,role,target,body,status,created_at,request_id) VALUES
             (?1,'user',?2,?3,'completed',?4,?5),(?1,'assistant',?6,'','running',?4,?5)",
-            params![key, chat_target_json, text, now, request.to_string(), reply_target_json],
+            params![
+                key,
+                chat_target_json,
+                text,
+                now,
+                request.to_string(),
+                reply_target_json
+            ],
         )?;
         let reply = tx.last_insert_rowid();
         tx.execute(
@@ -2755,7 +2772,8 @@ mod tests {
 "#,
         )
         .unwrap();
-        db.append_reply(reply, &"long report\n".repeat(4000)).unwrap();
+        db.append_reply(reply, &"long report\n".repeat(4000))
+            .unwrap();
         db.finish_reply_with_input(reply, ReplyStatus::Completed, None, true)
             .unwrap();
         let check = || {
@@ -3027,7 +3045,10 @@ mod tests {
             }),
         )
         .unwrap();
-        assert!(db.dismiss_needs_input(c.id, Some(&[armed_approval])).unwrap());
+        assert!(
+            db.dismiss_needs_input(c.id, Some(&[armed_approval]))
+                .unwrap()
+        );
         let cleared = db.chat(c.id).unwrap().unwrap();
         assert!(cleared.pending_inputs.is_empty());
         assert!(cleared.pending_clarification.is_none());
@@ -3403,7 +3424,12 @@ mod tests {
         let db = AceStore::open_in_memory().unwrap();
         let c = thread(&db);
         let first = db
-            .start_turn(c.id, &c.target, Uuid::new_v4(), "Audit logs. Sort contacts.")
+            .start_turn(
+                c.id,
+                &c.target,
+                Uuid::new_v4(),
+                "Audit logs. Sort contacts.",
+            )
             .unwrap();
         let task = Uuid::new_v4();
         let replies = db
@@ -3451,8 +3477,16 @@ mod tests {
         assert!(history.iter().all(|m| m.task_id == Some(task)));
         assert!(history.iter().all(|m| !m.text.contains("Audit logs.")));
         let other = thread(&db);
-        assert!(db.context_tasks(other.id, None, Some(task), 10).unwrap().is_empty());
-        assert!(db.filtered_messages(other.id, None, None, Some(task)).unwrap().is_empty());
+        assert!(
+            db.context_tasks(other.id, None, Some(task), 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.filtered_messages(other.id, None, None, Some(task))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3460,13 +3494,21 @@ mod tests {
         let db = AceStore::open_in_memory().unwrap();
         let c = thread(&db);
         let start = |goal| {
-            db.save_turn(c.id, &c.target, Uuid::new_v4(), goal, Assignment {
-                task_id: Some(Uuid::new_v4()),
-                ..Default::default()
-            }).unwrap()
+            db.save_turn(
+                c.id,
+                &c.target,
+                Uuid::new_v4(),
+                goal,
+                Assignment {
+                    task_id: Some(Uuid::new_v4()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
         };
         let question = start("Which colour?");
-        db.finish_reply_with_input(question, ReplyStatus::Completed, None, true).unwrap();
+        db.finish_reply_with_input(question, ReplyStatus::Completed, None, true)
+            .unwrap();
         let running = start("Deploy");
         for _ in 0..42 {
             let last = start("Check");
@@ -3477,7 +3519,9 @@ mod tests {
         assert_eq!(tasks[40].id, running);
         assert_eq!(tasks[41].id, question);
         assert!(tasks[41].needs_input);
-        let older = db.context_tasks(c.id, Some(tasks[39].id), None, 40).unwrap();
+        let older = db
+            .context_tasks(c.id, Some(tasks[39].id), None, 40)
+            .unwrap();
         assert_eq!(older.len(), 4);
         assert!(older.iter().all(|t| t.id < tasks[39].id));
     }
@@ -3503,7 +3547,8 @@ mod tests {
             .start_turn(c.id, &c.target, Uuid::new_v4(), "Do not publish")
             .unwrap();
         db.append_reply(newer, &"x".repeat(17000)).unwrap();
-        db.finish_reply(newer, ReplyStatus::Completed, None).unwrap();
+        db.finish_reply(newer, ReplyStatus::Completed, None)
+            .unwrap();
         let (check, _) = db.begin_completion_check(first).unwrap();
         let last = db
             .continue_task_after_check(c.id, check, task, &c.target, "Test first")
@@ -3545,8 +3590,16 @@ mod tests {
         db.append_reply(check, "Choose a layout?").unwrap();
         db.finish_reply_with_input(check, ReplyStatus::Completed, None, true)
             .unwrap();
-        assert!(!db.task_context(c.id, Some(b)).unwrap().contains("Choose a layout?"));
-        assert!(db.intent_history(c.id, Some(b), i64::MAX).unwrap().is_empty());
+        assert!(
+            !db.task_context(c.id, Some(b))
+                .unwrap()
+                .contains("Choose a layout?")
+        );
+        assert!(
+            db.intent_history(c.id, Some(b), i64::MAX)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(db.task_for_reply(c.id, check).unwrap(), Some(a));
         assert!(db.card_reply(c.id, check, Some(a)).unwrap().unwrap().1);
         start(a);
@@ -3569,7 +3622,8 @@ mod tests {
                     .unwrap();
             }
             let (check, _) = db.begin_completion_check(reply).unwrap();
-            db.finish_reply(check, ReplyStatus::Completed, None).unwrap();
+            db.finish_reply(check, ReplyStatus::Completed, None)
+                .unwrap();
         }
         let page = db.message_page(c.id, None, Some(request)).unwrap();
         assert_eq!(page.len(), 33);
@@ -3851,7 +3905,7 @@ mod tests {
         )
         .unwrap();
         let disabled = db.chat(c.id).unwrap().unwrap();
-        assert_eq!(disabled.assumed_intent.unwrap().enabled, false);
+        assert!(!disabled.assumed_intent.unwrap().enabled);
         assert!(disabled.pending_clarification.is_none());
     }
 
@@ -3993,7 +4047,8 @@ mod tests {
                 },
             )
             .unwrap();
-        db.append_reply(r1, "Should I use SQLite WAL mode?").unwrap();
+        db.append_reply(r1, "Should I use SQLite WAL mode?")
+            .unwrap();
         let (orch_id, r2) = db
             .continue_task_with_orchestrator(
                 c.id,
@@ -4073,7 +4128,8 @@ mod tests {
         assert!(db.set_chat_archived(c1.id, true).is_err());
 
         db.append_reply(reply, "preserved answer").unwrap();
-        db.finish_reply(reply, ReplyStatus::Completed, None).unwrap();
+        db.finish_reply(reply, ReplyStatus::Completed, None)
+            .unwrap();
         db.set_assumed_intent(
             c1.id,
             &AssumedIntentConfig {
@@ -4144,7 +4200,10 @@ mod tests {
         assert!(!paused_job.run_now);
         assert_eq!(paused_job.revision, 2);
         let scheduled = db.scheduled_contexts().unwrap();
-        assert!(scheduled[0].2, "scheduled_contexts must report chat_archived=true");
+        assert!(
+            scheduled[0].2,
+            "scheduled_contexts must report chat_archived=true"
+        );
 
         // Archiving again is a clean no-op.
         let repeat = db.set_chat_archived(c1.id, true).unwrap();
@@ -4182,12 +4241,16 @@ mod tests {
                 .start_turn(c.id, &target, Uuid::new_v4(), &format!("turn {i}"))
                 .unwrap();
             db.append_reply(reply, &format!("answer {i}")).unwrap();
-            db.finish_reply(reply, ReplyStatus::Completed, None).unwrap();
+            db.finish_reply(reply, ReplyStatus::Completed, None)
+                .unwrap();
             reply_ids.push(reply);
         }
 
         let latest = *reply_ids.last().unwrap();
-        assert_eq!(db.chat(c.id).unwrap().unwrap().last_message_id, Some(latest));
+        assert_eq!(
+            db.chat(c.id).unwrap().unwrap().last_message_id,
+            Some(latest)
+        );
 
         // Asking strictly after the newest message yields empty delta.
         let empty = db
@@ -4228,7 +4291,8 @@ mod tests {
             "checking item ".repeat(90)
         );
         db.append_reply(check1, &long_check).unwrap();
-        db.finish_reply(check1, ReplyStatus::Completed, None).unwrap();
+        db.finish_reply(check1, ReplyStatus::Completed, None)
+            .unwrap();
 
         // Turn 2: newest exchange with a decision card the user may answer next.
         let r2 = db
@@ -4247,7 +4311,11 @@ mod tests {
         assert!(!ctx.contains("Dense view"));
         assert!(!ctx.contains("SECRET_OLD_PROMPT"));
         // Newest ace-ui card retains compact visible options without hidden prompt or raw JSON.
-        assert!(ctx.contains("[UI decision: Install on Fold? — options: Install now (Fold only); Skip]"));
+        assert!(
+            ctx.contains(
+                "[UI decision: Install on Fold? — options: Install now (Fold only); Skip]"
+            )
+        );
         assert!(!ctx.contains("SECRET_NEW_PROMPT"));
         assert!(!ctx.contains("```ace-ui"));
         // Stored transcript remains 100% verbatim.
@@ -4266,7 +4334,9 @@ mod tests {
             "sliced mid-word: {after_ellipsis}"
         );
         // Budgeted context stays strictly within requested cap.
-        let small = db.context_before_budget(c.id, None, i64::MAX, 4096).unwrap();
+        let small = db
+            .context_before_budget(c.id, None, i64::MAX, 4096)
+            .unwrap();
         assert!(small.len() <= 4096);
         // Temporal bound excludes check1 when `before == check1`.
         let before_check = db.context_before(c.id, None, check1).unwrap();

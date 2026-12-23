@@ -139,7 +139,10 @@ impl Run {
         self.checking = false;
         self.invalidate_consultations();
         self.orchestrator_queries = 0;
-        self.subject = task_subject(&format!("{}\nAdjustment: {}", self.subject, task.text), 1024);
+        self.subject = task_subject(
+            &format!("{}\nAdjustment: {}", self.subject, task.text),
+            1024,
+        );
         if let Some(pending) = &mut self.pending {
             pending.combine(task);
         } else {
@@ -280,7 +283,10 @@ pub fn routes() -> Router<Arc<AppState>> {
             get(poll_subagent_approval).post(decide_subagent_approval),
         )
         .route("/api/chats/{id}/title", axum::routing::patch(rename))
-        .route("/api/chats/{id}/archive", axum::routing::patch(archive_setting))
+        .route(
+            "/api/chats/{id}/archive",
+            axum::routing::patch(archive_setting),
+        )
         .route("/api/chats/{id}/move", post(move_scratch))
         .route("/api/chats/{id}/messages", get(history).post(send))
         .route("/api/chats/{id}/tasks", get(context_tasks))
@@ -842,7 +848,10 @@ async fn archive_setting(
         }
         cancel_future_countdowns(&mut runs, id);
     } else {
-        let path = chat.worktree_path.as_deref().unwrap_or(&chat.workspace_path);
+        let path = chat
+            .worktree_path
+            .as_deref()
+            .unwrap_or(&chat.workspace_path);
         if !s.store.workspace_active(path).map_err(internal)? {
             return Err(bad("Restore this workspace before restoring this context."));
         }
@@ -1019,8 +1028,8 @@ fn escalate_live_query(
     queries_remaining: u8,
 ) -> Result<Json<Value>, Error> {
     if !req.escalate_to_user {
-        let answer = orchestrator_note
-            .unwrap_or_else(|| "Escalate this question to the user.".to_string());
+        let answer =
+            orchestrator_note.unwrap_or_else(|| "Escalate this question to the user.".to_string());
         return Ok(Json(json!({
             "action": "escalate",
             "answer": answer,
@@ -1099,11 +1108,7 @@ fn escalate_live_query(
         title: approval.title.clone(),
         summary,
     });
-    notify_desktop_subagent_approval(
-        task_id,
-        clean_chat_title.as_deref(),
-        &approval.title,
-    );
+    notify_desktop_subagent_approval(task_id, clean_chat_title.as_deref(), &approval.title);
     s.push_log(
         "orchestrator",
         "info",
@@ -1139,10 +1144,7 @@ struct PollSubagentApprovalQuery {
     wait_ms: u64,
 }
 
-fn resolution_json(
-    approval_id: Uuid,
-    res: &subagent_approvals::Resolution,
-) -> Option<Value> {
+fn resolution_json(approval_id: Uuid, res: &subagent_approvals::Resolution) -> Option<Value> {
     match res {
         subagent_approvals::Resolution::Pending => None,
         subagent_approvals::Resolution::Returned => Some(json!({
@@ -1199,7 +1201,10 @@ async fn poll_subagent_approval(
     Query(query): Query<PollSubagentApprovalQuery>,
 ) -> Result<Response, Error> {
     find(&s, id)?;
-    let Some((_, mut rx)) = s.subagent_approvals.subscribe(id, approval_id, query.task_id) else {
+    let Some((_, mut rx)) = s
+        .subagent_approvals
+        .subscribe(id, approval_id, query.task_id)
+    else {
         return Err(err(
             StatusCode::NOT_FOUND,
             "Subagent approval request not found.",
@@ -1250,7 +1255,9 @@ async fn decide_subagent_approval(
     let mut runs = s.chat_runs.lock();
     let chat = find(&s, id)?;
     if chat.archived {
-        return Err(bad("Restore this context before deciding on subagent approvals."));
+        return Err(bad(
+            "Restore this context before deciding on subagent approvals.",
+        ));
     }
     let Some(pending) = s.subagent_approvals.peek_pending(id, approval_id) else {
         return Err(err(
@@ -1268,9 +1275,11 @@ async fn decide_subagent_approval(
         .get_mut(&(id, RunId::Task(pending.task_id)))
         .filter(|run| run.cancel.is_some() && run.message == pending.message_id);
     let Some(run) = active_match else {
-        if s.subagent_approvals
-            .cancel_for_task(id, pending.task_id, "Subagent task is no longer running.")
-            && let Ok(updated) = find(&s, id)
+        if s.subagent_approvals.cancel_for_task(
+            id,
+            pending.task_id,
+            "Subagent task is no longer running.",
+        ) && let Ok(updated) = find(&s, id)
         {
             announce(&s, &updated);
         }
@@ -1279,10 +1288,7 @@ async fn decide_subagent_approval(
             "This subagent task is no longer running.",
         ));
     };
-    let Some(resolved) = s
-        .subagent_approvals
-        .decide(id, approval_id, approve, note)
-    else {
+    let Some(resolved) = s.subagent_approvals.decide(id, approval_id, approve, note) else {
         return Err(err(
             StatusCode::CONFLICT,
             "This approval request is no longer pending.",
@@ -1402,7 +1408,10 @@ async fn run_orchestrator_consultation(
         if let Some(run) = runs.get_mut(&(ctx.chat_id, key))
             && run.message == ctx.message_id
             && run.cancel.is_some()
-            && (!finished || run.activity.is_some_and(|a| a.action == ace_protocol::TaskAction::ConsultParent))
+            && (!finished
+                || run
+                    .activity
+                    .is_some_and(|a| a.action == ace_protocol::TaskAction::ConsultParent))
         {
             let activity = TaskActivity {
                 action: ace_protocol::TaskAction::ConsultParent,
@@ -1463,7 +1472,9 @@ async fn orchestrator_query(
         let chat = find(&s, id)?;
         let active_tasks: Vec<String> = runs
             .iter()
-            .filter(|((cid, key), r)| *cid == id && *key != RunId::Task(task_id) && r.cancel.is_some())
+            .filter(|((cid, key), r)| {
+                *cid == id && *key != RunId::Task(task_id) && r.cancel.is_some()
+            })
             .map(|(_, r)| task_subject(&r.subject, 240))
             .collect();
         let run = runs
@@ -1561,11 +1572,22 @@ async fn orchestrator_query(
         &mut stop_rx,
     )
     .await
-    .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("Orchestrator query failed: {e}")))?;
+    .map_err(|e| {
+        err(
+            StatusCode::BAD_GATEWAY,
+            format!("Orchestrator query failed: {e}"),
+        )
+    })?;
     let Some(raw) = reply.filter(|_| {
-        s.chat_runs.lock().get(&(id, RunId::Task(task_id))).is_some_and(|run| {
-            run.cancel.is_some() && run.message == message_id && !run.checking && !run.consulting
-        })
+        s.chat_runs
+            .lock()
+            .get(&(id, RunId::Task(task_id)))
+            .is_some_and(|run| {
+                run.cancel.is_some()
+                    && run.message == message_id
+                    && !run.checking
+                    && !run.consulting
+            })
     }) else {
         return Err(err(
             StatusCode::CONFLICT,
@@ -1835,7 +1857,11 @@ pub async fn process_due_clarifications(s: &Arc<AppState>) {
             let rem_secs = (pending.proceed_at - now).num_seconds().max(1);
             let minutes_left = ((rem_secs + unit - 1) / unit).clamp(1, 5) as u16;
             let title = Some(chat.title.trim().to_string()).filter(|t| !t.is_empty());
-            let task_id = s.store.task_for_reply(chat_id, pending.message_id).ok().flatten();
+            let task_id = s
+                .store
+                .task_for_reply(chat_id, pending.message_id)
+                .ok()
+                .flatten();
             let _ = s.events.send(ServerEvent::ChatAssumedIntentReminder {
                 chat_id,
                 message_id: pending.message_id,
@@ -1845,7 +1871,12 @@ pub async fn process_due_clarifications(s: &Arc<AppState>) {
                 minutes_left,
                 proceed_at: pending.proceed_at,
             });
-            notify_desktop_reminder(task_id.unwrap_or(chat_id), title.as_deref(), &pending.summary, minutes_left);
+            notify_desktop_reminder(
+                task_id.unwrap_or(chat_id),
+                title.as_deref(),
+                &pending.summary,
+                minutes_left,
+            );
         }
     }
 
@@ -1863,7 +1894,11 @@ pub async fn process_due_clarifications(s: &Arc<AppState>) {
         }
         let pending_msg_id = pending.message_id;
         if !chat.assumed_intent.as_ref().is_some_and(|ai| ai.enabled) {
-            if !s.store.timed_approval(chat_id, pending_msg_id).unwrap_or(false) {
+            if !s
+                .store
+                .timed_approval(chat_id, pending_msg_id)
+                .unwrap_or(false)
+            {
                 let _ = s.store.mark_needs_input(chat_id, pending_msg_id);
             }
             if let Ok(updated) = find(s, chat_id) {
@@ -1884,7 +1919,11 @@ pub async fn process_due_clarifications(s: &Arc<AppState>) {
                 "Assumed intent auto-proceed skipped for chat {chat_id}: {}",
                 err_json.0
             );
-            if !s.store.timed_approval(chat_id, pending_msg_id).unwrap_or(false) {
+            if !s
+                .store
+                .timed_approval(chat_id, pending_msg_id)
+                .unwrap_or(false)
+            {
                 let _ = s.store.mark_needs_input(chat_id, pending_msg_id);
             }
             if let Ok(updated) = find(s, chat_id) {
@@ -2163,7 +2202,8 @@ fn needs_credentials_or_secret(raw: &str) -> bool {
 
 fn mentions_destructive_action(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
-    if lower.split(|c: char| !c.is_alphanumeric())
+    if lower
+        .split(|c: char| !c.is_alphanumeric())
         .any(|word| matches!(word, "delete" | "push" | "commit" | "erase" | "overwrite"))
     {
         return true;
@@ -2186,9 +2226,10 @@ fn looks_like_subagent_blocker(raw: &str) -> bool {
         return true;
     }
     let lower = raw.to_ascii_lowercase();
-    if lower.match_indices("blocked:").any(|(pos, _)| {
-        !lower[..pos].ends_with(char::is_alphanumeric)
-    }) {
+    if lower
+        .match_indices("blocked:")
+        .any(|(pos, _)| !lower[..pos].ends_with(char::is_alphanumeric))
+    {
         return true;
     }
     [
@@ -2708,9 +2749,14 @@ async fn context_tasks(
 ) -> Result<Json<Value>, Error> {
     find(&s, id)?;
     const LIMIT: usize = 40;
-    let tasks = s.store.context_tasks(id, page.before, page.task_id, LIMIT + 1).map_err(internal)?;
+    let tasks = s
+        .store
+        .context_tasks(id, page.before, page.task_id, LIMIT + 1)
+        .map_err(internal)?;
     let next = (tasks.len() > LIMIT).then(|| tasks[LIMIT - 1].id);
-    let items: Vec<_> = tasks.into_iter().enumerate()
+    let items: Vec<_> = tasks
+        .into_iter()
+        .enumerate()
         .filter(|(i, t)| *i < LIMIT || t.status == ReplyStatus::Running || t.needs_input)
         .map(|(_, t)| t)
         .collect();
@@ -3318,7 +3364,10 @@ fn route_reply(
     let chat = find(s, id).map_err(|(_, err)| {
         anyhow::anyhow!("{}", err.0["error"].as_str().unwrap_or("Chat not found"))
     })?;
-    let worker_target = task.routes.worker_target.take()
+    let worker_target = task
+        .routes
+        .worker_target
+        .take()
         .ok_or_else(|| anyhow::anyhow!("Missing subagent settings."))?;
     // A pinned heartbeat must delegate to the same reviewed agent.
     let valid_worker = if main_run.pinned_agent() {
@@ -3471,16 +3520,18 @@ fn spawn_task(
             adjustment,
         } = task;
         let key = (id, RunId::for_reply(task_id, reply));
-        let preferences_for = |enabled, before| if enabled {
-            match s.store.intent_history(id, task_id, before) {
-                Ok(turns) => intent::patterns(&turns),
-                Err(e) => {
-                    tracing::warn!("Could not load Assumed Intent choices: {e}");
-                    intent::Choices::default()
+        let preferences_for = |enabled, before| {
+            if enabled {
+                match s.store.intent_history(id, task_id, before) {
+                    Ok(turns) => intent::patterns(&turns),
+                    Err(e) => {
+                        tracing::warn!("Could not load Assumed Intent choices: {e}");
+                        intent::Choices::default()
+                    }
                 }
+            } else {
+                intent::Choices::default()
             }
-        } else {
-            intent::Choices::default()
         };
         let mut preferences = preferences_for(assume_intent, history_before);
         let mut latest_request_text = text.clone();
@@ -3508,11 +3559,7 @@ fn spawn_task(
                 } => send_back_marker.clone(),
                 _ => None,
             };
-            let pass_target = if is_check {
-                &review_target
-            } else {
-                &target
-            };
+            let pass_target = if is_check { &review_target } else { &target };
             let pass_launcher = if is_check {
                 orchestrator_launcher.as_ref()
             } else {
@@ -3837,7 +3884,8 @@ fn spawn_task(
                     // A one-shot CLI has been cancelled and reaped, or a native
                     // turn ended before it could acknowledge the new input.
                     if run.cancel.is_some()
-                        && (!cli::supports_steering(pass_target) || status == ReplyStatus::Completed)
+                        && (!cli::supports_steering(pass_target)
+                            || status == ReplyStatus::Completed)
                     {
                         let (schedule, cancelled) = (run.schedule, run.countdown_cancelled);
                         start_task(&s, id, dir, replacement, &mut runs, schedule, cancelled);
@@ -3891,10 +3939,13 @@ fn spawn_task(
                         let review_note = format!(
                             "Orchestrator sent subagent back to continue:\n\n{followup_instructions}"
                         );
-                        match s
-                            .store
-                            .continue_task_after_check(id, message, tid, &target, &review_note)
-                        {
+                        match s.store.continue_task_after_check(
+                            id,
+                            message,
+                            tid,
+                            &target,
+                            &review_note,
+                        ) {
                             Ok(next_reply) => {
                                 orchestrator_hops += 1;
                                 let (tx, rx) = oneshot::channel();
@@ -4029,40 +4080,39 @@ fn spawn_task(
                 }
             };
 
-            let consult_outcome = if let Some((tid, chat_title, active_tasks, request, mut stop_rx)) =
-                consult_plan
-            {
-                let answer_marker = format!("[[ACE_ORCH_ANSWER_{}]]", Uuid::new_v4().simple());
-                let escalate_marker =
-                    format!("[[ACE_ORCH_ESCALATE_{}]]", Uuid::new_v4().simple());
-                let main_history = s.store.context(id).unwrap_or_default();
-                let orch_prompt = cli::orchestrator_answer_prompt(
-                    &main_history,
-                    &active_tasks,
-                    &request,
-                    &reply_buf,
-                    &answer_marker,
-                    &escalate_marker,
-                );
-                let decision = run_orchestrator_consultation(
-                    &s,
-                    OrchestratorContext {
-                        chat_id: id,
-                        task_id: Some(tid),
-                        message_id: message,
-                        chat_title: &chat_title,
-                        dir: &dir,
-                        target: &orchestrator_target,
-                        launcher: orchestrator_launcher.as_ref(),
-                    },
-                    &orch_prompt,
-                    &mut stop_rx,
-                )
-                .await;
-                Some((tid, answer_marker, decision))
-            } else {
-                None
-            };
+            let consult_outcome =
+                if let Some((tid, chat_title, active_tasks, request, mut stop_rx)) = consult_plan {
+                    let answer_marker = format!("[[ACE_ORCH_ANSWER_{}]]", Uuid::new_v4().simple());
+                    let escalate_marker =
+                        format!("[[ACE_ORCH_ESCALATE_{}]]", Uuid::new_v4().simple());
+                    let main_history = s.store.context(id).unwrap_or_default();
+                    let orch_prompt = cli::orchestrator_answer_prompt(
+                        &main_history,
+                        &active_tasks,
+                        &request,
+                        &reply_buf,
+                        &answer_marker,
+                        &escalate_marker,
+                    );
+                    let decision = run_orchestrator_consultation(
+                        &s,
+                        OrchestratorContext {
+                            chat_id: id,
+                            task_id: Some(tid),
+                            message_id: message,
+                            chat_title: &chat_title,
+                            dir: &dir,
+                            target: &orchestrator_target,
+                            launcher: orchestrator_launcher.as_ref(),
+                        },
+                        &orch_prompt,
+                        &mut stop_rx,
+                    )
+                    .await;
+                    Some((tid, answer_marker, decision))
+                } else {
+                    None
+                };
 
             let mut runs = s.chat_runs.lock();
             if let Some((tid, answer_marker, decision)) = consult_outcome {
@@ -4203,7 +4253,9 @@ fn spawn_task(
                 && status == ReplyStatus::Completed
                 && (needs_user_response(&reply_buf)
                     || (reply_truncated
-                        && s.store.reply_tail(message).is_ok_and(|tail| needs_user_response(&tail))));
+                        && s.store
+                            .reply_tail(message)
+                            .is_ok_and(|tail| needs_user_response(&tail))));
             if next.is_none()
                 && !is_check
                 && task_id.is_some()
@@ -4262,7 +4314,8 @@ fn spawn_task(
                 // keep `needs_input` open until answered or auto-approved so direct
                 // taps stay available and multi-device replay protection holds.
                 let is_approval_card = needs_approval("", &extract_ace_ui_blocks(&reply_buf));
-                let needs_input = waiting_for_user && (armed_clarification.is_none() || is_approval_card);
+                let needs_input =
+                    waiting_for_user && (armed_clarification.is_none() || is_approval_card);
                 if let Err(e) =
                     s.store
                         .finish_reply_with_input(message, status, error.as_deref(), needs_input)
@@ -5772,10 +5825,14 @@ mod tests {
             .unwrap();
 
             assert_eq!(
-                change(State(f.state.clone()), Path(Uuid::new_v4()), Json(alt.clone()))
-                    .await
-                    .unwrap_err()
-                    .0,
+                change(
+                    State(f.state.clone()),
+                    Path(Uuid::new_v4()),
+                    Json(alt.clone())
+                )
+                .await
+                .unwrap_err()
+                .0,
                 StatusCode::NOT_FOUND
             );
 
@@ -6015,9 +6072,12 @@ mod tests {
                 let f = Fixture::new().await;
                 let key = Uuid::new_v4();
                 f.submit(request, key).unwrap();
-                tokio::time::timeout(Duration::from_secs(5), wait_for_request(&f.state, f.chat.id, key))
-                    .await
-                    .unwrap();
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    wait_for_request(&f.state, f.chat.id, key),
+                )
+                .await
+                .unwrap();
                 let h = f.state.store.messages(f.chat.id, None).unwrap();
                 assert_eq!(h.len(), 2, "{request} unexpectedly started a check");
                 assert!(h[1].needs_input, "{request} lost the blocker");
@@ -6057,9 +6117,12 @@ mod tests {
                 let f = Fixture::new().await;
                 let key = Uuid::new_v4();
                 f.submit(request, key).unwrap();
-                tokio::time::timeout(Duration::from_secs(5), wait_for_request(&f.state, f.chat.id, key))
-                    .await
-                    .unwrap();
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    wait_for_request(&f.state, f.chat.id, key),
+                )
+                .await
+                .unwrap();
                 let h = f.state.store.messages(f.chat.id, None).unwrap();
                 assert_eq!(h.len(), 3, "{request} restarted a worker");
                 assert_eq!(h[2].status, ReplyStatus::Failed);
@@ -6070,7 +6133,10 @@ mod tests {
         #[tokio::test]
         async fn correction_interrupts_consultation_and_resumes_only_the_latest_request() {
             let f = Fixture::new().await;
-            f.state.store.set_completion_check(f.chat.id, false).unwrap();
+            f.state
+                .store
+                .set_completion_check(f.chat.id, false)
+                .unwrap();
             let key = Uuid::new_v4();
             let active = f.submit("new task consulting worker", key).unwrap();
             let marker = PathBuf::from(&f.chat.workspace_path).join("consulting");
@@ -6087,9 +6153,12 @@ mod tests {
                 "task_id":active["task_id"],"replace_message_id":active["message_id"]
             })).unwrap()).unwrap();
             assert_eq!(result["task_id"], active["task_id"]);
-            tokio::time::timeout(Duration::from_secs(5), wait_for_request(&f.state, f.chat.id, latest))
-                .await
-                .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                wait_for_request(&f.state, f.chat.id, latest),
+            )
+            .await
+            .unwrap();
             let h = f.state.store.messages(f.chat.id, None).unwrap();
             assert_eq!(h.len(), 6);
             assert_eq!(h[1].status, ReplyStatus::Adjusted);
@@ -6270,7 +6339,11 @@ mod tests {
         assert!(approval.approved);
         assert_eq!(approval.message_id, 7);
         assert_eq!(approval.summary, "Editor only");
-        assert!(approval.recommended_answer.contains("Share proof?\nSend\nEditor only"));
+        assert!(
+            approval
+                .recommended_answer
+                .contains("Share proof?\nSend\nEditor only")
+        );
         assert!(!approval.recommended_answer.contains("Hidden text"));
         for rejected in [
             card.replace(r#""title":"Share proof?","#, ""),
@@ -6509,14 +6582,16 @@ mod tests {
         .unwrap();
         let chat = create(
             State(state.clone()),
-            Json(serde_json::from_value(json!({
-                "workspace_id": state.scratch_id,
-                "provider": "custom",
-                "launcher": "alpha",
-                "completion_check": false,
-                "assumed_intent": { "enabled": true, "timeout_minutes": 15 }
-            }))
-            .unwrap()),
+            Json(
+                serde_json::from_value(json!({
+                    "workspace_id": state.scratch_id,
+                    "provider": "custom",
+                    "launcher": "alpha",
+                    "completion_check": false,
+                    "assumed_intent": { "enabled": true, "timeout_minutes": 15 }
+                }))
+                .unwrap(),
+            ),
         )
         .await
         .unwrap()
@@ -6650,7 +6725,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn routine_countdown_cancel_restores_needs_input_and_newer_prompt_is_cleared_by_free_text() {
+    async fn routine_countdown_cancel_restores_needs_input_and_newer_prompt_is_cleared_by_free_text()
+     {
         let dir = std::env::temp_dir().join(format!("ace-routine-cancel-{}", Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let state =
@@ -6662,14 +6738,16 @@ mod tests {
         state.launchers.lock().insert("fixture".into(), launcher);
         let chat = create(
             State(state.clone()),
-            Json(serde_json::from_value(json!({
-                "workspace_id": state.scratch_id,
-                "provider": "custom",
-                "launcher": "fixture",
-                "completion_check": false,
-                "assumed_intent": { "enabled": true, "timeout_minutes": 15 }
-            }))
-            .unwrap()),
+            Json(
+                serde_json::from_value(json!({
+                    "workspace_id": state.scratch_id,
+                    "provider": "custom",
+                    "launcher": "fixture",
+                    "completion_check": false,
+                    "assumed_intent": { "enabled": true, "timeout_minutes": 15 }
+                }))
+                .unwrap(),
+            ),
         )
         .await
         .unwrap()
@@ -6728,7 +6806,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![r1]
         );
-        state.store.dismiss_needs_input(chat.id, Some(&[r1])).unwrap();
+        state
+            .store
+            .dismiss_needs_input(chat.id, Some(&[r1]))
+            .unwrap();
 
         // 2. Older routine countdown + newer needs_input: free-text reply in main chat
         // clears the countdown AND clears the newer needs_input instead of leaving it stuck.
@@ -7109,7 +7190,8 @@ mod tests {
         assert!(
             gap_msgs.iter().any(|m| m.role == "check"
                 && m.target == orch_target
-                && m.text.contains("Orchestrator sent subagent back to continue")),
+                && m.text
+                    .contains("Orchestrator sent subagent back to continue")),
             "expected Auto-check send-back note in {gap_msgs:?}"
         );
         assert!(
@@ -7130,8 +7212,10 @@ mod tests {
             serde_json::from_value(json!({
                 "provider":"custom","launcher":"orch","model":"orch-1",
                 "request_id":req_gap,"text":"Gap draft work","new_task":true
-            })).unwrap(),
-        ).unwrap();
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         assert_eq!(retried["task_id"], json!(gap_msgs[1].task_id));
         assert!(retried.get("task_ids").is_none());
 
@@ -7299,7 +7383,10 @@ esac"#;
             "command": ["/bin/sh", "-c", script, "approval-fixture"]
         }))
         .unwrap();
-        state.launchers.lock().insert("approval-fixture".into(), launcher);
+        state
+            .launchers
+            .lock()
+            .insert("approval-fixture".into(), launcher);
         let target: ChatTarget = serde_json::from_value(json!({
             "provider": "custom",
             "launcher": "approval-fixture"
@@ -7602,7 +7689,9 @@ esac"#;
         // Verify ChatSubagentApprovalRequested event was broadcast.
         let mut saw_evt = false;
         while let Ok(evt) = events.try_recv() {
-            if let ServerEvent::ChatSubagentApprovalRequested { id, task_id: tid, .. } = evt
+            if let ServerEvent::ChatSubagentApprovalRequested {
+                id, task_id: tid, ..
+            } = evt
                 && id == app1
                 && tid == task_id
             {
@@ -7717,7 +7806,9 @@ esac"#;
         .await
         .unwrap();
         let deny_json: Value = serde_json::from_slice(
-            &axum::body::to_bytes(deny_res.into_body(), 65536).await.unwrap(),
+            &axum::body::to_bytes(deny_res.into_body(), 65536)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(deny_json["action"], "denied");
@@ -7779,7 +7870,9 @@ esac"#;
         .await
         .unwrap();
         let cancel_json: Value = serde_json::from_slice(
-            &axum::body::to_bytes(cancel_res.into_body(), 65536).await.unwrap(),
+            &axum::body::to_bytes(cancel_res.into_body(), 65536)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(cancel_json["action"], "cancelled");
@@ -7787,7 +7880,12 @@ esac"#;
         std::fs::write(&release, "").unwrap();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                if !state.chat_runs.lock().keys().any(|(cid, _)| *cid == chat.id) {
+                if !state
+                    .chat_runs
+                    .lock()
+                    .keys()
+                    .any(|(cid, _)| *cid == chat.id)
+                {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -7879,7 +7977,10 @@ esac"#;
             esac"#,
             cont_dump = cont_dump.display(),
         );
-        for (id, script) in [("orch", orch_script.as_str()), ("worker", worker_script.as_str())] {
+        for (id, script) in [
+            ("orch", orch_script.as_str()),
+            ("worker", worker_script.as_str()),
+        ] {
             let launcher = serde_json::from_value(json!({
                 "provider": "custom",
                 "label": id,
@@ -7929,7 +8030,12 @@ esac"#;
         .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if !state.chat_runs.lock().keys().any(|(cid, _)| *cid == chat.id) {
+                if !state
+                    .chat_runs
+                    .lock()
+                    .keys()
+                    .any(|(cid, _)| *cid == chat.id)
+                {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -7949,7 +8055,9 @@ esac"#;
         assert_eq!(cont_prompt.matches("UNIQUE_USER_SCOPE_TOKEN").count(), 1);
         // Orchestrator review appears once (in Current user message), not duplicated in history.
         assert_eq!(
-            cont_prompt.matches("Add the missing unit test for edge cases.").count(),
+            cont_prompt
+                .matches("Add the missing unit test for edge cases.")
+                .count(),
             1
         );
         // Typed orchestrator continuation must not inject speech-to-text hint.

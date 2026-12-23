@@ -167,7 +167,8 @@ impl AppState {
 
         let (events, _) = broadcast::channel(1024);
         let permissions = ace_agents::chat::permissions::Permissions::new(events.clone());
-        let subagent_approvals = Arc::new(crate::chats::subagent_approvals::SubagentApprovals::new());
+        let subagent_approvals =
+            Arc::new(crate::chats::subagent_approvals::SubagentApprovals::new());
         let agents = Arc::new(AgentManager::new(existing_agents, permissions.clone()));
         let terminals = Arc::new(TerminalManager::new());
         store.recover_chats()?;
