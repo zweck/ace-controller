@@ -46,7 +46,21 @@ if [ -e "$HOME/fail-$2" ]; then
 fi
 case "$2" in
     is-active) test -f "$HOME/active" ;;
-    is-enabled) test -f "$HOME/enabled" ;;
+    show)
+        if [ "$3" = --property=MainPID ]; then
+            if [ -e "$HOME/changed-pid" ]; then echo 456; else echo 123; fi
+        elif [ -e "$HOME/state" ]; then
+            cat "$HOME/state"
+        elif [ ! -e "$HOME/.config/systemd/user/ace-controller.service" ]; then
+            echo LoadState=not-found
+            echo ActiveState=inactive
+            echo UnitFileState=
+        else
+            echo LoadState=loaded
+            if [ -e "$HOME/active" ]; then echo ActiveState=active; else echo ActiveState=inactive; fi
+            if [ -e "$HOME/enabled" ]; then echo UnitFileState=enabled; else echo UnitFileState=disabled; fi
+        fi
+        ;;
     restart) touch "$HOME/active" ;;
     enable) touch "$HOME/enabled" ;;
     stop) rm -f "$HOME/active" ;;
@@ -67,6 +81,15 @@ done
 test "$PWD" = "$HOME" && test -s "$file" && test "$2" = check-storage || exit 2
 cp "$file" "$HOME/checked"
 exec "$@"
+""")
+    stub("ss", """
+test "$1 $2 $3" = "-H -4 -ltnp"
+pid=123
+if [ "$4" = "src 127.0.0.1:9999" ]; then
+    if [ -e "$HOME/fail-foreign" ]; then pid=1234; fi
+    if [ -e "$HOME/changed-pid" ]; then pid=456; rm "$HOME/changed-pid"; fi
+fi
+echo "LISTEN 0 128 ${4#src } 0.0.0.0:* users:((ace,pid=$pid,fd=3))"
 """)
     stub("sleep", "exit 0")
     stub("mv", """
@@ -141,7 +164,9 @@ EXTRA="$(touch executed)"
     stub("ace", """
 case "$1" in
     check-storage) test ! -L "$HOME/.ace" ;;
-    --url) test ! -f "$HOME/fail-health" ;;
+    --url)
+        if [ -e "$HOME/fail-pid" ]; then touch "$HOME/changed-pid"; fi
+        test ! -f "$HOME/fail-health" ;;
 esac
 """)
     events = home / "events"
@@ -156,7 +181,28 @@ esac
     storage.unlink()
     print("PASS storage preflight uses proposed settings before touching the installation")
 
-    for failure in ("swap", "daemon-reload", "restart", "health"):
+    # A failed, incomplete or transient query must never be interpreted
+    # as permission to disable or leave the original service stopped.
+    state = home / "state"
+    for response in (None, "", "LoadState=loaded\nActiveState=active",
+                     "LoadState=loaded\nUnitFileState=enabled",
+                     "LoadState=loaded\nActiveState=activating\nUnitFileState=enabled",
+                     "LoadState=loaded\nActiveState=active\nUnitFileState=masked"):
+        if response is None:
+            (home / "fail-show").touch()
+        else:
+            state.write_text(response)
+        events.write_text("")
+        error = install("--port", "9999", reject=True)
+        assert "rollback state" in error, error
+        assert events.read_text().splitlines() == ["show-environment", "show"]
+        assert active.exists() and enabled.exists() and app.stat().st_ino == inode
+        for p, old in original.items():
+            assert (p.read_bytes(), p.stat().st_mode) == old, p
+    state.unlink()
+    print("PASS failed, incomplete and ambiguous service queries stop before replacement")
+
+    for failure in ("swap", "daemon-reload", "restart", "health", "foreign", "pid"):
         marker = home / ("fail-" + failure)
         marker.touch()
         events.write_text("")
@@ -164,7 +210,7 @@ esac
         marker.unlink(missing_ok=True)
         assert "Previous installation restored" in error, error
         assert active.exists() and enabled.exists()
-        if failure in ("restart", "health"):
+        if failure in ("restart", "health", "foreign", "pid"):
             assert events.read_text().splitlines().count("restart") == 2
             assert (home / "probe").read_text().strip() == "--url http://127.0.0.1:17070 status"
             (home / "probe").unlink()
@@ -174,16 +220,22 @@ esac
             assert (p.read_bytes(), p.stat().st_mode) == old, p
     print("PASS failed swap, reload, restart and health restore files and the active service")
 
-    active.unlink()
-    enabled.unlink()
-    (home / "fail-health").touch()
-    events.write_text("")
-    error = install(reject=True)
-    assert "Previous installation restored" in error, error
-    assert not active.exists() and not enabled.exists()
-    assert events.read_text().splitlines().count("restart") == 1
-    for p, old in original.items():
-        assert (p.read_bytes(), p.stat().st_mode) == old, p
-    assert not list(home.rglob(".ace-install.*"))
-    assert set(config.parent.iterdir()) == {config, backup}
-    print("PASS rollback leaves an inactive, disabled service inactive and disabled")
+    print("PASS a different listener or a changed PID cannot confirm a healthy replacement")
+
+    for running, login in ((True, False), (False, True), (False, False)):
+        for flag, present in ((active, running), (enabled, login)):
+            if present:
+                flag.touch()
+            else:
+                flag.unlink(missing_ok=True)
+        (home / "fail-health").touch()
+        events.write_text("")
+        error = install(reject=True)
+        assert "Previous installation restored" in error, error
+        assert (active.exists(), enabled.exists()) == (running, login)
+        assert events.read_text().splitlines().count("restart") == (2 if running else 1)
+        for p, old in original.items():
+            assert (p.read_bytes(), p.stat().st_mode) == old, p
+        assert not list(home.rglob(".ace-install.*"))
+        assert set(config.parent.iterdir()) == {config, backup}
+    print("PASS rollback preserves running and login states independently")

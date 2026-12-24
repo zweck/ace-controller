@@ -21,12 +21,15 @@ pub fn lock_data_dir(path: &Path) -> Result<File> {
         .truncate(false)
         .open(lock)?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
             anyhow::bail!("Another ACE host is already using {}", path.display())
         }
-        Err(err) => Err(err).with_context(|| format!("Cannot lock {}", path.display())),
+        Err(err) => return Err(err).with_context(|| format!("Cannot lock {}", path.display())),
     }
+    #[cfg(unix)]
+    unix::check_legacy_host(path)?;
+    Ok(file)
 }
 
 /// Check an existing installation without taking the host lock, starting
@@ -170,6 +173,31 @@ mod unix {
             path.display()
         );
         Ok(Some(file))
+    }
+
+    // Older hosts lack daemon.lock but keep a shared POSIX lock on the
+    // database while their WAL connection is open, even between turns.
+    // Probe before opening SQLite. Closing this descriptor releases the
+    // probe and would also drop any SQLite locks held by this process.
+    pub(super) fn check_legacy_host(path: &Path) -> Result<()> {
+        use rustix::fs::{FlockOperation, fcntl_lock};
+
+        let db = path.join("ace.db");
+        let Some(file) = open_file(&db, false)
+            .with_context(|| format!("failed to open sqlite db at {}", db.display()))?
+        else {
+            return Ok(());
+        };
+        match fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(()),
+            Err(Errno::AGAIN | Errno::ACCESS) => {
+                anyhow::bail!(
+                    "Another process is already using {}. Close it before starting ACE.",
+                    db.display()
+                )
+            }
+            Err(err) => Err(err).with_context(|| format!("Cannot check locks on {}", db.display())),
+        }
     }
 
     // SQLite copies the database mode to new WAL, SHM and journal files.

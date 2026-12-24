@@ -104,7 +104,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
     live = home / "live"
     hold = home / "hold"
     hold.touch()
-    with daemon(binary, live) as api:
+    with daemon(before, live) as api:
         chat = "chats/" + api("chats", dict(provider="codex", mode="read-only",
                                              completion_check=False))["id"]
         api(chat + "/messages", dict(provider="codex", mode="read-only", text="Hold",
@@ -118,6 +118,14 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
         preflight(live)
         with daemon(binary, live, port=api.port, reject=b"Could not bind ACE"):
             assert api(chat + "/messages")[-1]["status"] == "running"
+        with daemon(binary, live, reject=b"already using"):
+            assert api(chat + "/messages")[-1]["status"] == "running"
+        # On native CI the previous binary defaults to this build. Simulate
+        # a pre-daemon.lock host by moving only its lock out of the way in
+        # this disposable directory. SQLite and the running turn stay live.
+        lock = live / "daemon.lock"
+        if lock.exists():
+            lock.rename(live / "held.lock")
         with daemon(binary, live, reject=b"already using"):
             assert api(chat + "/messages")[-1]["status"] == "running"
         unrelated = home / "unrelated-home"
@@ -134,7 +142,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
         assert reply["status"] == "completed" and reply["text"] == "Fixture reply", reply
     with daemon(binary, live) as api:
         assert api(chat + "/messages")[-1] == reply
-    print("PASS duplicate launches leave live replies intact, separate homes and restart work")
+    print("PASS duplicate launches with and without the old host lock preserve live replies, separate homes and restart work")
 
     with daemon(before) as api:
         chat = "chats/" + api("chats", dict(provider="codex", mode="read-only",

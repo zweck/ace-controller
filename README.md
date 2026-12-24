@@ -62,7 +62,7 @@ These commands use the latest **published** [release](https://github.com/zweck/a
 
 | Host | What happens next |
 | --- | --- |
-| **Linux** · x86-64 or ARM64, glibc 2.39+, systemd user session | Starts a user service. Open [ACE on localhost](http://127.0.0.1:7070/). Rerunning restarts the service and preserves saved settings. |
+| **Linux** · x86-64 or ARM64, glibc 2.39+, systemd user session, `ss` (iproute2) | Starts a user service. Open [ACE on localhost](http://127.0.0.1:7070/). Rerunning restarts the service and preserves saved settings. |
 | **macOS** · Apple silicon or Intel, macOS 13+ | Open `~/Applications/ACE.app`. Use the **ACE** menu to reopen the dashboard or quit the host. The app is ad hoc signed and isn’t notarised. See [Mac setup](deploy/START.md#start-on-linux-or-macos). |
 
 ## Connect your phone

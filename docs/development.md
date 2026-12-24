@@ -55,9 +55,9 @@ export ACE_TEST_BIN="$PWD/target/debug/ace"
 
 - `cargo test --workspace --locked` runs the Rust tests.
 - `node tests/practice.cjs` checks the Linux practice launcher after packaging. Set `ACE_PRACTICE_BIN` to the extracted executable and `CHROMIUM` to a native Chromium-family executable. It checks launch, chat, reload, access controls and cleanup.
-- `python3 tests/storage.py` checks duplicate launches during a reply, storage preflight, Unix permissions, unsafe links and chat recovery. Set `ACE_TEST_BEFORE_BIN` to test recovery from an older host.
+- `python3 tests/storage.py` checks duplicate launches during a reply, storage preflight, Unix permissions, unsafe links and chat recovery. Set `ACE_TEST_BEFORE_BIN` to run the live reply and recovery checks against an older host. The default run simulates an older host by moving its lock file in a disposable directory.
 - `python3 tests/release_installer.py` tests the release bootstrap with mock downloads, both host architectures, damaged files and simulated Mac upgrades.
-- `python3 tests/installer.py` tests Linux service upgrades and rollback in a disposable home with simulated systemd, networking and health checks.
+- `python3 tests/installer.py` tests Linux service upgrades and rollback in a disposable home with simulated systemd and socket ownership. It covers failed state queries, a different host listening on the target port and a process change during the health check.
 - `node tests/tasks.cjs`, `node tests/orchestrator.cjs` and `node tests/subagent-approvals.cjs` exercise task navigation, consultation, approvals and resuming work.
 - `node tests/context-archive.cjs` checks archival and restoration. `node tests/chat-stream.cjs` checks live updates and draft handling.
 - `node tests/navigation-cache.cjs` checks cached navigation and recovery over HTTP and WebRTC. The WebRTC checks need a network interface in addition to loopback.

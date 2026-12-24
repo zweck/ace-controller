@@ -74,6 +74,7 @@ if [[ -n $address ]]; then
     echo "Use an assigned LAN or VPN address. Check ip -br addr." >&2; exit 1;
   }
 fi
+command -v ss >/dev/null || { echo 'Install iproute2 (ss) to verify the ACE service.' >&2; exit 1; }
 systemctl --user show-environment >/dev/null || { echo 'A systemd user session is required. Alternatively run ace daemon.' >&2; exit 1; }
 if [[ -x "$here/ace" ]]; then
   binary="$here/ace"
@@ -96,12 +97,54 @@ for dest in "$app" "$unit"; do
   fi
 done
 
+# Capture the rollback state in one query. A failed query and an inactive
+# service can both give is-active a nonzero exit code.
+snapshot_service() {
+  local info key value load=unknown active=unknown file=unknown
+  info=$(systemctl --user show --all --property=LoadState,ActiveState,UnitFileState "$service") || return 1
+  while IFS='=' read -r key value; do
+    case "$key" in
+      LoadState) load=$value ;;
+      ActiveState) active=$value ;;
+      UnitFileState) file=$value ;;
+    esac
+  done <<<"$info"
+  if [[ $load == not-found && $active == inactive && -z $file && ! -e $unit ]]; then
+    was_active=false
+    enabled=false
+    return 0
+  fi
+  [[ $load == loaded ]] || return 1
+  case "$active" in
+    active) was_active=true ;;
+    inactive|failed) was_active=false ;;
+    *) return 1 ;;
+  esac
+  case "$file" in
+    enabled) enabled=true ;;
+    disabled) enabled=false ;;
+    *) return 1 ;;
+  esac
+}
+
+# Type=simple can be active before bind(). Check the actual loopback
+# listener, including when rolling back to an older ACE without this check.
+listener_pid() {
+  local pid sockets
+  systemctl --user is-active --quiet "$service" || return 1
+  pid=$(systemctl --user show --property=MainPID --value "$service") || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  sockets=$(ss -H -4 -ltnp "src 127.0.0.1:$1") || return 1
+  [[ $sockets != *$'\n'* && $sockets == *",pid=$pid,"* ]] || return 1
+  printf '%s\n' "$pid"
+}
+
 wait_healthy() {
-  local url="http://127.0.0.1:$1"
+  local url="http://127.0.0.1:$1" pid after
   for _ in {1..40}; do
-    if systemctl --user is-active --quiet "$service" &&
-       timeout 2 "$app" --url "$url" status >/dev/null 2>&1 &&
-       systemctl --user is-active --quiet "$service"; then
+    if pid=$(listener_pid "$1") &&
+       NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 timeout 2 "$app" --url "$url" status >/dev/null 2>&1 &&
+       after=$(listener_pid "$1") && [[ $after == "$pid" ]]; then
       return 0
     fi
     sleep 0.25
@@ -202,8 +245,10 @@ if [[ $configure == true && -f $config ]]; then
   cp -p "$config" "$stage/old"
   cat "$config" >"$stage/previous"
 fi
-if systemctl --user is-active --quiet "$service"; then was_active=true; fi
-if systemctl --user is-enabled --quiet "$service"; then enabled=true; else enabled=false; fi
+if ! snapshot_service; then
+  echo "Cannot determine a stable rollback state. Check systemctl --user status $service before retrying." >&2
+  exit 1
+fi
 
 rollback=true
 mv -fT "$bin_stage/next" "$app"

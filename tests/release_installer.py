@@ -55,7 +55,23 @@ with tempfile.TemporaryDirectory() as directory:
         folder.mkdir()
     executable(tools / "uname", 'if [[ $1 = -s ]]; then echo "$OS_NAME"; else echo "$ARCH"; fi')
     executable(tools / "systemd-run", 'while (( $# > 2 )); do shift; done; exec "$@"')
-    executable(tools / "systemctl", 'test "$1" = --user')
+    executable(tools / "systemctl", """
+test "$1" = --user
+if [[ $2 == show ]]; then
+    if [[ $3 == --property=MainPID ]]; then
+        echo 123
+    elif [[ -f $HOME/.config/systemd/user/ace-controller.service ]]; then
+        echo LoadState=loaded
+        echo ActiveState=active
+        echo UnitFileState=enabled
+    else
+        echo LoadState=not-found
+        echo ActiveState=inactive
+        echo UnitFileState=
+    fi
+fi
+""")
+    executable(tools / "ss", 'echo "LISTEN 0 128 ${4#src } 0.0.0.0:* users:((ace,pid=123,fd=3))"')
     executable(tools / "gh", """
 if [[ $1 = auth ]]; then test "${PRIVATE:-}" = yes; exit; fi
 [[ "$*" = "release download -R github.com/zweck/ace-controller "* ]]
