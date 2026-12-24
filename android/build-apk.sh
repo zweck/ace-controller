@@ -11,26 +11,43 @@ GEN_DIR="${OUT_DIR}/gen"
 OBJ_DIR="${OUT_DIR}/obj"
 DEX_DIR="${OUT_DIR}/dex"
 RES_DIR="${OUT_DIR}/res_compiled"
-KEYSTORE="${ACE_KEYSTORE:-${XDG_DATA_HOME:-$HOME/.local/share}/ace-controller/ace-debug.keystore}"
 umask 077
-mkdir -p "$(dirname "$KEYSTORE")"
-# Preserve the signing identity of builds made before the key moved out of build/.
-if [[ ! -f "$KEYSTORE" && -f "${OUT_DIR}/ace-debug.keystore" ]]; then
-  install -m 600 "${OUT_DIR}/ace-debug.keystore" "$KEYSTORE"
+if [[ $# == 1 && $1 == --release ]]; then
+  KEYSTORE=${ACE_KEYSTORE:?Set ACE_KEYSTORE to the release keystore}
+  alias_name=${ACE_KEY_ALIAS:?Set ACE_KEY_ALIAS}
+  : "${ACE_STORE_PASSWORD:?Set ACE_STORE_PASSWORD}" "${ACE_KEY_PASSWORD:?Set ACE_KEY_PASSWORD}"
+  [[ -f $KEYSTORE ]] || { echo "Missing release keystore" >&2; exit 1; }
+  store_pass=env:ACE_STORE_PASSWORD
+  key_pass=env:ACE_KEY_PASSWORD
+elif [[ $# == 0 ]]; then
+  KEYSTORE="${ACE_KEYSTORE:-${XDG_DATA_HOME:-$HOME/.local/share}/ace-controller/ace-debug.keystore}"
+  alias_name=ace-dev
+  store_pass=pass:android
+  key_pass=pass:android
+  mkdir -p "$(dirname "$KEYSTORE")"
+  # Preserve the signing identity of builds made before the key moved out of build/.
+  if [[ ! -f "$KEYSTORE" && -f "${OUT_DIR}/ace-debug.keystore" ]]; then
+    install -m 600 "${OUT_DIR}/ace-debug.keystore" "$KEYSTORE"
+  fi
+else
+  echo "Usage: $0 [--release]" >&2
+  exit 2
 fi
 DIST_APK="${ROOT_DIR}/ace-controller.apk"
 
-rm -rf "${OUT_DIR}"
+# Only replace compiler outputs. A locally supplied keystore may live in build/.
+rm -rf "${GEN_DIR}" "${OBJ_DIR}" "${DEX_DIR}" "${RES_DIR}" "${OUT_DIR}/assets" "${OUT_DIR}/res"
+rm -f "${OUT_DIR}/unsigned.apk" "${OUT_DIR}/aligned.apk"
 mkdir -p "${GEN_DIR}" "${OBJ_DIR}" "${DEX_DIR}" "${RES_DIR}"
 
-cp -r "${ROOT_DIR}/assets" "${OUT_DIR}/assets"
+cp -R "${ROOT_DIR}/assets" "${OUT_DIR}/assets"
 # A direct phone starts offline, without fetching code from an HTTP host.
 mkdir -p "${OUT_DIR}/assets/ui"
 cp "${ROOT_DIR}/../web/"{*.js,*.css,*.html,*.svg,icon.png,manifest.json} "${OUT_DIR}/assets/ui/"
-cp -r "${ROOT_DIR}/../web/vendor" "${OUT_DIR}/assets/ui/"
+cp -R "${ROOT_DIR}/../web/vendor" "${OUT_DIR}/assets/ui/"
 
 echo "[1/6] Compiling Android resources with aapt2..."
-cp -r "${ROOT_DIR}/res" "${OUT_DIR}/res"
+cp -R "${ROOT_DIR}/res" "${OUT_DIR}/res"
 mkdir -p "${OUT_DIR}/res/drawable-nodpi"
 cp "${ROOT_DIR}/../web/prism.jpg" "${OUT_DIR}/res/drawable-nodpi/"
 "${BUILD_TOOLS}/aapt2" compile --dir "${OUT_DIR}/res" -o "${RES_DIR}/resources.zip"
@@ -70,8 +87,8 @@ echo "[5/6] Packaging classes.dex & aligning APK..."
 (cd "${DEX_DIR}" && zip -q -u "${OUT_DIR}/unsigned.apk" classes.dex)
 "${BUILD_TOOLS}/zipalign" -f -p 4 "${OUT_DIR}/unsigned.apk" "${OUT_DIR}/aligned.apk"
 
-echo "[6/6] Signing APK with V1+V2+V3 signature scheme..."
-if [[ ! -f "$KEYSTORE" ]]; then
+echo "[6/6] Signing APK and verifying its signature..."
+if [[ $# == 0 && ! -f "$KEYSTORE" ]]; then
   keytool -genkeypair \
   -v \
   -keystore "${KEYSTORE}" \
@@ -86,9 +103,9 @@ fi
 
 "${BUILD_TOOLS}/apksigner" sign \
   --ks "${KEYSTORE}" \
-  --ks-pass pass:android \
-  --key-pass pass:android \
-  --ks-key-alias ace-dev \
+  --ks-pass "$store_pass" \
+  --key-pass "$key_pass" \
+  --ks-key-alias "$alias_name" \
   --out "${DIST_APK}" \
   "${OUT_DIR}/aligned.apk"
 

@@ -86,7 +86,7 @@ impl Provider {
             }
         };
 
-        fs::create_dir_all(&home)?;
+        ace_core::ensure_data_dir(&home)?;
         let mut open = OpenOptions::new();
         open.write(true).create(true);
         #[cfg(unix)]

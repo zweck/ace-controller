@@ -57,14 +57,19 @@ pub async fn authorize(
     }
     if !path.starts_with("/api/") && path != "/ws" {
         let secure = https.is_some();
+        let preview = path == "/preview-runner.html";
         let mut response = next.run(req).await;
-        if secure {
-            response.headers_mut().insert(
-                header::CONTENT_SECURITY_POLICY,
+        if preview || secure {
+            // Only the fixed preview shell can be embedded. Its own CSP
+            // constrains the nested document without relaxing the app policy.
+            let policy = if preview {
+                "frame-ancestors 'self'; sandbox allow-scripts"
+            } else {
                 "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; script-src 'self'"
-                    .parse()
-                    .unwrap(),
-            );
+            };
+            response
+                .headers_mut()
+                .insert(header::CONTENT_SECURITY_POLICY, policy.parse().unwrap());
             response
                 .headers_mut()
                 .insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());

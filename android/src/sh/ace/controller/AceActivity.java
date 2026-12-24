@@ -68,6 +68,7 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
     private volatile String pendingChatId;
 
     protected WebView webView;
+    private HtmlPreviewDialog htmlPreview;
     private SpeechRecognizer speechRecognizer;
     private int speechRequest = -1;
     private boolean dictating;
@@ -282,6 +283,7 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
 
     @Override
     protected void onStop() {
+        if (htmlPreview != null) htmlPreview.dismiss();
         if (dictating && speechRequest != -1) {
             int id = speechRequest;
             cancelRecognition();
@@ -619,6 +621,7 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
 
     @Override
     protected void onDestroy() {
+        if (htmlPreview != null) htmlPreview.dismiss();
         nativeBridge.discardDownloads();
         cancelRecognition();
         if (webView != null) {
@@ -691,6 +694,19 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
     }
 
     private final class AceNativeBridge {
+        @JavascriptInterface public boolean showHtmlPreview(String source) {
+            String host = currentHost;
+            if (host.isEmpty() || isFinishing() || isDestroyed() ||
+                    source == null || source.length() > 4 * 1024 * 1024) return false;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || !host.equals(currentHost) || htmlPreview != null) return;
+                htmlPreview = new HtmlPreviewDialog(AceActivity.this, source);
+                htmlPreview.setOnDismissListener(dialog -> htmlPreview = null);
+                htmlPreview.show();
+            });
+            return true;
+        }
+
         // The WebView bridge runs off the UI thread. Only a complete file
         // can be handed to the system picker, which owns the destination URI.
         private FileDownload download;

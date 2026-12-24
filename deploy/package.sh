@@ -4,27 +4,42 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 case $(uname -s) in
   Linux) platform=linux ;;
-  Darwin) platform=macos ;;
+  Darwin) platform=macos; export MACOSX_DEPLOYMENT_TARGET=13.0 ;;
   *) echo "Build the bundle on Linux or macOS." >&2; exit 1 ;;
 esac
 target=${CARGO_TARGET_DIR:-target}
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/builder --remap-path-prefix=$PWD=/ace"
-cargo build --locked --profile release-min --bin ace
-name=ace-controller-$platform-$(uname -m)
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-mkdir -p "$stage/$name" "$target/dist"
-install -m755 "$target/release-min/ace" "$stage/$name/"
-if [[ $platform = linux ]]; then
-  install -m755 deploy/install.sh deploy/setup-qwen-tts.sh "$stage/$name/"
-  install -m644 deploy/ace-controller.service "$stage/$name/"
+if [[ $# = 1 && $1 = --practice && $platform = linux ]]; then
+  cargo build --locked --profile release-min --features ace-daemon/practice --bin ace-practice
+  name=ace-practice-$platform-$(uname -m)
+  mkdir "$stage/$name"
+  install -m755 "$target/release-min/ace-practice" "$stage/$name/ACE Practice"
+  install -m644 docs/private-beta.md "$stage/$name/README.md"
+  install -m644 web/vendor/{markdown-it,xterm}.LICENSE "$stage/$name/"
+elif [[ $# = 0 ]]; then
+  cargo build --locked --profile release-min --bin ace
+  name=ace-controller-$platform-$(uname -m)
+  mkdir "$stage/$name"
+  if [[ $platform = linux ]]; then
+    install -m755 "$target/release-min/ace" "$stage/$name/"
+    install -m755 deploy/install.sh deploy/setup-qwen-tts.sh "$stage/$name/"
+    install -m644 deploy/ace-controller.service "$stage/$name/"
+  else
+    deploy/macos/build.sh "$target/release-min/ace" "$stage/$name"
+    install -m755 deploy/Start-ACE.command "$stage/$name/"
+  fi
+  install -m644 deploy/START.md deploy/providers.example.json web/vendor/{markdown-it,xterm}.LICENSE "$stage/$name/"
+  if [[ -f android/ace-controller.apk ]]; then
+    install -m644 android/ace-controller.apk "$stage/$name/"
+  fi
 else
-  install -m755 deploy/Start-ACE.command "$stage/$name/"
+  echo "Usage: $0 [--practice (Linux only)]" >&2
+  exit 2
 fi
-install -m644 deploy/START.md deploy/providers.example.json web/vendor/markdown-it.LICENSE "$stage/$name/"
-if [[ -f android/ace-controller.apk ]]; then
-  install -m644 android/ace-controller.apk "$stage/$name/"
-fi
+# Let Cargo initialise the target directory and its cache marker first.
+mkdir -p "$target/dist"
 if [[ $platform = linux ]]; then
   tar --owner=0 --group=0 --numeric-owner -czf "$target/dist/$name.tar.gz" -C "$stage" "$name"
   (cd "$target/dist" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")

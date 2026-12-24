@@ -233,7 +233,7 @@ async function run() {
   // Exercise the full host upgrade if available. Otherwise simulate a
   // stale document while retaining the current host and its real worker.
   await app.addInitScript(({ id, simulate }) => {
-    if (sessionStorage.simulated) return;
+    if (window !== top || sessionStorage.simulated) return;
     sessionStorage.simulated = "yes";
     localStorage.setItem("ace.active", id);
     if (simulate) document.addEventListener("readystatechange", () => {
@@ -277,6 +277,28 @@ async function run() {
   assert.equal(await app.evaluate(() => localStorage.getItem("ace.active")), chat);
   assert.deepEqual(await (await api("chats/" + chat + "/messages")).json(), []);
   console.log("PASS mobile host revision update, current offline shell and unsent draft preservation");
+
+  const report = '<h1>Offline preview</h1><script>document.querySelector("h1").textContent = "Active"</script>';
+  writeFileSync(dir + "/fixture", "#!/bin/sh\necho '[Preview sample](preview.html)'\n");
+  writeFileSync(dir + "/preview.html", report);
+  await app.fill("#draft", "Show report");
+  await app.click("#send");
+  await app.getByRole("button", { name: "Preview sample", exact: true }).first().click();
+  await app.frameLocator("#linkedFile iframe").getByText("Offline preview").waitFor();
+  const policy = path => app.evaluate(async path =>
+    (await caches.match(path))?.headers.get("content-security-policy"), path);
+  assert.match(await policy("/"), /script-src 'self'/);
+  assert.match(await policy("/preview-runner.html"), /frame-ancestors 'self'; sandbox allow-scripts/);
+  await installed.setOffline(true);
+  await app.getByRole("button", { name: "Run scripts" }).click();
+  const runner = app.frameLocator('#linkedFile iframe[title="Interactive HTML preview"]');
+  await runner.frameLocator("iframe").getByText("Active").waitFor();
+  assert.equal(await runner.locator("body").evaluate(() => origin), "null");
+  assert.equal(await runner.locator("iframe").getAttribute("sandbox"), "allow-scripts");
+  await app.getByRole("button", { name: "Close file" }).click();
+  await installed.setOffline(false);
+  await live(app);
+  console.log("PASS offline HTTPS script preview, isolated runner and unchanged app policy");
 
   const rows = await (await api("devices")).json();
   assert.equal(rows.length, 1);

@@ -1,0 +1,118 @@
+//! Prepare local storage before SQLite creates or recovers its journal files.
+use anyhow::{Context, Result};
+use rusqlite::Connection;
+use std::path::Path;
+
+/// The provider CLI can be the first writer, before the daemon starts.
+pub fn ensure_data_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    unix::prepare_directory(path)
+        .with_context(|| format!("cannot secure ACE data directory {}", path.display()))?;
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(path)?;
+    Ok(())
+}
+
+pub(crate) fn open_database(path: &Path) -> Result<Connection> {
+    let parent = path.parent().context("missing database directory")?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    ensure_data_dir(parent)?;
+    #[cfg(unix)]
+    {
+        use rusqlite::OpenFlags;
+        // Resolve aliases in ancestor directories (e.g. /tmp on macOS), never
+        // in the database filename. SQLite must open the exact file we prepared.
+        let db = parent
+            .canonicalize()?
+            .join(path.file_name().context("missing database name")?);
+        unix::prepare_file(&db, true)?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut name = db.as_os_str().to_owned();
+            name.push(suffix);
+            unix::prepare_file(Path::new(&name), false)?;
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        Ok(Connection::open_with_flags(db, flags)?)
+    }
+    #[cfg(not(unix))]
+    Ok(Connection::open(path)?)
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use anyhow::ensure;
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::io::Errno;
+    use rustix::process::geteuid;
+    use std::fs::{DirBuilder, File, Permissions};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    const SAFE_OPEN: OFlags = OFlags::NOFOLLOW
+        .union(OFlags::CLOEXEC)
+        .union(OFlags::NONBLOCK);
+
+    pub(super) fn prepare_directory(path: &Path) -> Result<()> {
+        // A trailing slash would let open() follow a symlink even with NOFOLLOW.
+        let path = path.components().as_path();
+        DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        let dir = File::from(open(path, SAFE_OPEN | OFlags::DIRECTORY, Mode::empty())?);
+        let meta = dir.metadata()?;
+        ensure!(meta.uid() == geteuid().as_raw(), "Use an ACE_HOME you own");
+        if meta.mode() & 0o077 != 0 {
+            if dirs::home_dir().is_some_and(|home| path == home.join(".ace")) {
+                eprintln!("Restricting access to the existing ~/.ace directory to its owner");
+                dir.set_permissions(Permissions::from_mode(meta.mode() & 0o700))?;
+                ensure!(
+                    dir.metadata()?.mode() & 0o077 == 0,
+                    "Cannot restrict access to ~/.ace"
+                );
+            } else {
+                // ACE_HOME may point at a project or even the user's home.
+                // Never change permissions on an arbitrary existing folder.
+                ensure!(
+                    meta.mode() & 0o022 == 0,
+                    "Use an ACE_HOME only you can write to"
+                );
+                eprintln!("Other users may access this ACE_HOME. Use a private directory (0700).");
+            }
+        }
+        Ok(())
+    }
+
+    // SQLite copies the database mode to new WAL, SHM and journal files.
+    // Secure old ones before recovery and never change the process umask,
+    // which would also affect agents and terminals spawned by the daemon.
+    pub(super) fn prepare_file(path: &Path, create: bool) -> Result<()> {
+        let mut flags = SAFE_OPEN | OFlags::RDWR;
+        if create {
+            flags |= OFlags::CREATE;
+        }
+        let file = match open(path, flags, Mode::RUSR | Mode::WUSR) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT) if !create => return Ok(()),
+            Err(err) => return Err(err).with_context(|| format!("cannot open {}", path.display())),
+        };
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1 && meta.uid() == geteuid().as_raw(),
+            "Expected a regular database file owned by you with no other links at {}",
+            path.display()
+        );
+        if meta.mode() & 0o7777 != 0o600 {
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            ensure!(
+                file.metadata()?.mode() & 0o777 == 0o600,
+                "Cannot restrict access to {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+}

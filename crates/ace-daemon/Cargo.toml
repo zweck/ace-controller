@@ -3,6 +3,15 @@ name = "ace-daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "ace-daemon"
+
+[features]
+practice = ["rustix/process"]
+
+[[bin]]
+name = "ace-practice"
+path = "src/practice/main.rs"
+required-features = ["practice"]
 
 [dependencies]
 ace-agents.workspace = true

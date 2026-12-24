@@ -1,0 +1,22 @@
+/* Only embedded by the standalone practice launcher. */
+#tasksButton, #phoneSetup, .sidebar-footer, .sidebar-switcher, #addSpace,
+.space-row > .icon-button, .context-row > .icon-button, .side-term-new,
+#moveHint, #workspace, #prismStatusBadge, .voice-chips, .loop-quick-wrap,
+.target-pill-chev, #attachBtn, #voiceToggleBtn, #voiceModeBtn, .speak-msg {
+  display: none !important;
+}
+#prismStage, #composerOptionsBtn, #contextHeader { pointer-events: none; }
+#prismStage { height: min(35dvh, 300px); }
+#prismCanvas { height: 100%; }
+#practiceIntro { text-align: center; padding: 0 10px; }
+#practiceIntro h1 { font-size: 26px; letter-spacing: -.03em; margin: 0 0 10px; }
+#practiceIntro p { margin: 3px auto; font-size: 15px; line-height: 1.5; color: var(--ink-secondary); }
+#practiceIntro strong { color: var(--ink-primary); }
+#practiceIntro p:last-child { font-size: 13px; color: var(--ink-muted); }
+.top-bar form { flex: none; }
+.top-bar form .btn { padding: 0 14px; min-height: 34px; font-size: 13px; border-radius: 24px; background: var(--surface-btn-hover); }
+.top-bar form .btn:hover { background: var(--surface-active); }
+@media (max-width: 580px) { #contextHeader { display: none !important; } }
+#practiceCheck { display: none; color: var(--ink-muted); font-size: 13px; padding: 20px 6px; }
+#messages:has(.assistant .copy) + #practiceCheck { display: block; }
+#practiceCheck button { color: var(--accent-solid); font-weight: 600; text-decoration: underline; }

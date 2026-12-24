@@ -18,8 +18,8 @@ const PREVIEW: u64 = 256 * 1024;
 const CHUNK: u64 = 384 * 1024;
 const DOCUMENT_TYPES: &[&str] = &[
     "txt", "md", "markdown", "csv", "tsv", "log", "diff", "patch", "sha256", "rs", "py", "js",
-    "ts", "tsx", "jsx", "java", "swift", "html", "css", "sh", "pdf", "docx", "xlsx", "pptx", "zip",
-    "gz", "tgz", "tar", "apk",
+    "ts", "tsx", "jsx", "java", "swift", "html", "htm", "css", "sh", "pdf", "docx", "xlsx", "pptx",
+    "zip", "gz", "tgz", "tar", "apk",
 ];
 
 #[derive(Deserialize)]

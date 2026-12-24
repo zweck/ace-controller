@@ -1,0 +1,29 @@
+<div id="practiceIntro">
+  <h1>Try ACE</h1>
+  <p>Send <strong>Hello ACE</strong> below. Practice gives a fixed reply without an AI account.</p>
+  <p>Closing this window deletes the session.</p>
+</div>
+<form id="endPractice" action="/finish" method="post">
+  <button class="btn" type="submit">End practice</button>
+</form>
+<div id="practiceCheck">
+  <button type="button">Refresh chat</button> to check that your reply stays here.
+</div>
+<script>
+  const byId = id => document.getElementById(id);
+  byId("welcome").append(byId("practiceIntro"));
+  document.querySelector(".top-bar").append(byId("endPractice"));
+  byId("messages").after(byId("practiceCheck"));
+  byId("practiceCheck").querySelector("button").onclick = () => location.reload();
+  if (performance.getEntriesByType("navigation")[0]?.type === "reload" && localStorage.getItem("ace.active")) {
+    byId("practiceCheck").textContent = "Chat restored. Choose End practice to clear this session.";
+  }
+  for (const id of ["prismStage", "composerOptionsBtn", "contextHeader"]) byId(id).inert = true;
+  byId("draft").focus();
+  window.addEventListener("keydown", event => {
+    if ((event.metaKey || event.ctrlKey) && [",", "j", "`"].includes(event.key.toLowerCase())) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+</script>

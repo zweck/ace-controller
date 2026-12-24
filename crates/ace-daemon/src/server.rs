@@ -192,7 +192,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
     if opts.print_qr && pairing_address.is_some() {
         let pair = state.pairing_info()?;
         println!("\n╔══════════════════════════════════════════════════════════╗");
-        println!("║  ACE — Active Agent Control Environment (Rust)           ║");
+        println!("║  ACE — Agent Control Environment                         ║");
         println!("╚══════════════════════════════════════════════════════════╝");
         println!(
             "  Backend   : {} ({:?} memory tier)",

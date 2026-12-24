@@ -42,7 +42,8 @@ import { editor as manageSchedule, initSchedules, loadSchedules, pendingSchedule
 import { runWorkspaceScript } from "./terminal.js";
 import markdownIt from "./vendor/markdown-it.min.js";
 import { icon } from "./icons.js";
-import { checkFile, chunkSize, decodeBase64Bytes, downloadFile, fileSize } from "./downloads.js";
+import { checkFile, chunkSize, decodeBase64Bytes, downloadFile, fileChunks, fileSize } from "./downloads.js";
+import { htmlFrame, scriptMode, scriptedFrame } from "./html-preview.js";
 
 const $ = (id) => document.getElementById(id);
 const md = markdownIt({ html: false, breaks: true });
@@ -59,6 +60,7 @@ const input = $("draft"),
   scroll = $("scrollback");
 
 const IMG_EXT = /\.(?:png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i;
+const HTML_EXT = /\.html?$/i;
 const VID_EXT = /\.(?:mp4|m4v|webm|mov|ogv)$/i;
 const AUD_EXT = /\.(?:mp3|wav|ogg|opus|m4a|flac|aac)$/i;
 const MAX_MEDIA_CACHE_ITEMS = 32;
@@ -3587,17 +3589,16 @@ function fileButton(msg, href, label) {
   return button;
 }
 
-async function openLinkedFile(msg, href) {
+function fileDialog(name, filePath = "") {
   const dialog = document.createElement("dialog");
   dialog.id = "linkedFile";
   dialog.setAttribute("aria-labelledby", "linkedFileTitle");
-  dialog.style.width = "min(92%, 720px)";
   const head = text("div", "", "card-head");
-  const title = text("h2", mediaFileName(href));
+  const title = text("h2", name);
   title.id = "linkedFileTitle";
   title.style.overflowWrap = "anywhere";
   const close = text("button", "", "icon-button");
-  close.setAttribute("aria-label", "Close file");
+  close.setAttribute("aria-label", filePath ? "Close file" : "Close preview");
   close.innerHTML = icon("close");
   const controller = new AbortController();
   close.onclick = () => {
@@ -3605,15 +3606,114 @@ async function openLinkedFile(msg, href) {
     dialog.close();
   };
   head.append(title, close);
-  const path = text("p", prettyMediaPath(stripFragmentQuery(href)), "card-sub");
+  const path = text("p", filePath, "card-sub");
+  path.hidden = !filePath;
   path.style.userSelect = "text";
   const preview = text("pre", "");
-  preview.style.cssText = "max-height:52dvh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;" +
-    "padding:12px;border-radius:10px;background:var(--surface-well);font:13px/1.55 monospace;user-select:text";
   preview.hidden = true;
-  const status = text("p", "Opening file…");
+  const status = text("p", filePath ? "Opening file…" : "");
   status.setAttribute("role", "status");
   const actions = text("div", "", "btn-row");
+  if (filePath) actions.append(copyButton(filePath, "Copy path", path));
+  dialog.append(head, path, preview, status, actions);
+  dialog.onclose = () => {
+    controller.abort();
+    dialog.remove();
+  };
+  document.body.append(dialog);
+  dialog.showModal();
+
+  function showHtml(source) {
+    preview.textContent = source;
+    preview.hidden = false;
+    let frame, hasScripts;
+    try {
+      ({ frame, hasScripts } = htmlFrame(source));
+    } catch {
+      status.textContent = "Preview unavailable. Showing source.";
+      return;
+    }
+    dialog.classList.add("html-viewer");
+    const modes = text("div", "", "html-modes");
+    modes.setAttribute("role", "group");
+    modes.setAttribute("aria-label", "HTML view");
+    const render = text("button", "Preview");
+    const code = text("button", "Source");
+    const caption = text("small", "Offline · Scripts off");
+    const controls = text("div", "", "html-scripts");
+    const hint = text("span", "Only run scripts you trust.");
+    const run = text("button", "", "btn");
+    run.type = "button";
+    let session;
+    const stop = () => {
+      session?.abort();
+      session = null;
+      frame.hidden = false;
+      run.innerHTML = icon("play") + "<span>Run scripts</span>";
+      caption.textContent = "Offline · Scripts off";
+      hint.textContent = "Only run scripts you trust.";
+    };
+    const showSource = active => {
+      if (active && session) stop();
+      frame.hidden = active || !!session;
+      preview.hidden = !active;
+      render.setAttribute("aria-pressed", String(!active));
+      code.setAttribute("aria-pressed", String(active));
+    };
+    if (hasScripts) {
+      stop();
+      const failed = () => {
+        stop();
+        hint.textContent = "Couldn’t start scripts.";
+      };
+      run.onclick = () => {
+        if (session) return stop();
+        try {
+          showSource(false);
+          if (scriptMode() === "native") {
+            if (!window.AceNative.showHtmlPreview(source)) failed();
+            return;
+          }
+          session = new AbortController();
+          const live = scriptedFrame(source, session.signal, failed);
+          session.signal.onabort = () => live.remove();
+          frame.hidden = true;
+          frame.after(live);
+          caption.textContent = "Scripts on";
+          hint.textContent = "Inline scripts only";
+          run.innerHTML = icon("stop") + "<span>Stop scripts</span>";
+        } catch {
+          failed();
+        }
+      };
+      controller.signal.addEventListener("abort", () => session?.abort(), { once: true });
+      controls.append(hint);
+      if (scriptMode()) controls.append(run);
+      else hint.textContent = "Update the ACE app to run scripts.";
+      head.after(controls);
+    }
+    render.onclick = () => showSource(false);
+    code.onclick = () => showSource(true);
+    modes.append(render, code);
+    const meta = text("div", "", "html-meta");
+    meta.append(title, caption);
+    head.prepend(meta, modes);
+    showSource(false);
+    preview.before(frame);
+    actions.append(copyButton(source, "Copy HTML", preview));
+    const footer = text("div", "", "html-footer");
+    const details = text("div", "", "html-meta");
+    path.title = filePath;
+    details.append(path, status);
+    footer.append(details, actions);
+    dialog.append(footer);
+  }
+  return { dialog, title, controller, close, preview, status, actions, showHtml };
+}
+
+async function openLinkedFile(msg, href) {
+  const { dialog, title, controller, close, preview, status, actions, showHtml } =
+    fileDialog(mediaFileName(href), prettyMediaPath(stripFragmentQuery(href)));
   const save = text("button", "Save file", "btn primary");
   save.type = "button";
   save.hidden = true;
@@ -3625,18 +3725,12 @@ async function openLinkedFile(msg, href) {
   cancel.type = "button";
   cancel.hidden = true;
   cancel.onclick = close.onclick;
-  actions.append(save, cancel, copyButton(path.textContent, "Copy path", path));
-  dialog.append(head, path, preview, status, progress, actions);
-  dialog.onclose = () => {
-    controller.abort();
-    dialog.remove();
-  };
-  document.body.append(dialog);
-  dialog.showModal();
+  actions.prepend(save, cancel);
+  status.after(progress);
 
   const read = (offset, inspect = false) => api("chats/" + msg.chat_id + "/linked-file", {
     message_id: msg.id, href, offset, inspect,
-  });
+  }, "POST", { signal: controller.signal });
   try {
     const info = await read(0, true);
     if (!dialog.open) return;
@@ -3644,17 +3738,48 @@ async function openLinkedFile(msg, href) {
     title.textContent = info.name;
     const size = fileSize(info.size);
     status.textContent = size;
+    const html = HTML_EXT.test(info.name);
+    let load;
     if (info.size && info.size <= 256 * 1024 && !localMediaKind(href) &&
         !/\.(apk|gz|tgz|tar|zip|pdf|docx|xlsx|pptx)$/i.test(info.name)) {
-      // Treat the contents as plain text. Never mount scripts, cards or nested media.
-      preview.textContent = new TextDecoder().decode(decodeBase64Bytes(info.data));
-      preview.hidden = false;
+      const source = new TextDecoder().decode(decodeBase64Bytes(info.data));
+      if (html) showHtml(source);
+      else {
+        preview.textContent = source;
+        preview.hidden = false;
+      }
+    } else if (html && info.size > 4 * 1024 * 1024) {
+      status.textContent = size + " · HTML previews are limited to 4 MiB.";
+    } else if (html && info.size) {
+      // The inspection response only contains metadata for large files.
+      // Wait for an explicit tap before transferring the full document.
+      load = text("button", "Preview", "btn");
+      actions.prepend(load);
+      load.onclick = async () => {
+        load.disabled = save.disabled = true;
+        const bytes = new Uint8Array(info.size);
+        try {
+          for await (const { data, offset, length } of fileChunks(info, read, controller.signal)) {
+            bytes.set(decodeBase64Bytes(data), offset);
+            status.textContent = "Opening " + fileSize(offset + length) + " of " + size;
+          }
+          if (!dialog.open) return;
+          load.remove();
+          status.textContent = size;
+          showHtml(new TextDecoder().decode(bytes));
+        } catch (e) {
+          if (dialog.open) status.textContent = e.message || "Could not open preview.";
+        } finally {
+          load.disabled = save.disabled = false;
+        }
+      };
     }
     let share;
     save.hidden = false;
     save.onclick = async () => {
       if (save.disabled) return;
       save.disabled = true;
+      if (load) load.hidden = true;
       const update = offset => {
         progress.value = offset;
         status.textContent = "Downloading " + Math.floor(100 * offset / info.size) + "% · " + fileSize(offset) + " of " + size;
@@ -3679,6 +3804,7 @@ async function openLinkedFile(msg, href) {
         if (dialog.open && e.name !== "AbortError") status.textContent = e.message || "Download failed. Try again.";
         else if (!share) status.textContent = size;
       } finally {
+        if (load) load.hidden = false;
         progress.hidden = cancel.hidden = true;
         save.hidden = save.disabled = false;
       }
@@ -3790,6 +3916,10 @@ function body(el, msg) {
       img.replaceWith(document.createTextNode(alt || rawSrc));
       return;
     }
+    if (HTML_EXT.test(stripFragmentQuery(rawSrc))) {
+      img.replaceWith(fileButton(msg, rawSrc, alt || mediaFileName(rawSrc)));
+      return;
+    }
     const kind = localMediaKind(rawSrc) || "image";
     const { card } = createMediaCard(kind, rawSrc, alt, wsId, msg);
     const parent = img.parentElement;
@@ -3854,6 +3984,13 @@ function body(el, msg) {
     const head = text("div", lang || "Code", "code-head");
     if (msg.status === "completed" && /^(bash|sh|shell)$/i.test(lang) && code.textContent.trim()) {
       head.append(runButton(code.textContent, wsId));
+    } else if (msg.status === "completed" && /^html?$/i.test(lang) && code.textContent.trim()) {
+      const button = text("button", "", "preview-code copy");
+      button.type = "button";
+      button.setAttribute("aria-haspopup", "dialog");
+      button.innerHTML = icon("preview") + "<span>Preview</span>";
+      button.onclick = () => fileDialog("HTML").showHtml(code.textContent);
+      head.append(button);
     }
     head.append(copyButton(code.textContent));
     pre.before(head);
@@ -4934,6 +5071,11 @@ taskPanel.onclose = () => {
   selectTask(null);
 };
 window.__aceTaskBack = () => {
+  const file = $("linkedFile");
+  if (file?.open && !document.querySelector("dialog:modal:not(#linkedFile, #taskDialog)")) {
+    file.close();
+    return true;
+  }
   if (!taskPanel.open || document.querySelector("dialog:modal:not(#taskDialog)")) return false;
   if (taskView) $("taskBack").click();
   else taskPanel.close();

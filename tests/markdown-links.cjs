@@ -16,7 +16,38 @@ const url = "https://example.invalid/help?q=1&theme=night#start";
 const report = "# Update complete\n\n<script>throw Error()</script>\n\n[No nested links](https://example.invalid)";
 const archive = Buffer.alloc(800001, 71);
 const large = randomBytes(32 * 1024 * 1024 + 1);
+const html = `<!doctype html><html><head>
+  <meta http-equiv="refresh" content="0;url=https://example.invalid/refresh">
+  <link rel="stylesheet" href="https://example.invalid/style">
+  <style>@import "https://example.invalid/import"; .report h1 {color: #184832}
+    body { background-image: url('/preview-probe'); }</style></head>
+  <body class="report" onload="document.body.remove()"><h1>Weekly report</h1>
+  <script>document.body.remove()</script>
+  <iframe src="https://example.invalid/child"></iframe>
+  <img alt="Embedded" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">
+  <img src="https://example.invalid/pixel" onerror="document.body.remove()">
+  <a href="https://example.invalid/leave">Details</a>
+  <form action="https://example.invalid/submit"><button>Send</button></form>
+  <svg width="20" height="20"><circle cx="10" cy="10" r="8"/></svg></body></html>`;
+const snippet = '<style>p { color: teal }</style><p>HTML &amp; CSS</p>' +
+  '<button onclick="this.textContent=42">Calculate</button>';
+const sample = `<!doctype html><title>Sample</title>
+  <style>body { color: #184832; padding: 1em } button { padding: 1em }</style>
+  <h1>From upload</h1><button onclick="this.textContent = ++count">Count</button>
+  <script src="https://example.invalid/script.js"></script>
+  <script>
+    let count = 0;
+    document.querySelector("h1").textContent = "Ready ✓";
+    fetch("/preview-probe").catch(() => document.body.dataset.fetch = "blocked");
+    new Image().src = "https://example.invalid/probe";
+  </script>
+  <script type="module">document.body.dataset.module = "loaded"</script>`;
+const multi = "<!--" + " ".repeat(384 * 1024 - 5) + "🌍--><h1>Full page</h1>" +
+  "<script>document.querySelector('h1').textContent = 'Loaded 🌍'</script>";
 const reply = [
+  "[Dashboard](<weekly report.HTML#home>) · ![Mockup](mockup.html) · [Multi](report.htm) · [Too big](big.html)",
+  "```HTML\n" + snippet + "\n```",
+  "<h1>Raw markup stays text</h1>",
   "[**Guide**](" + url + ") · ![Remote](https://example.invalid/pixel.png)",
   "[Report](<update status.md>) · [Package](target/release.tar.gz) · [APK](file://" + dir + "/ace.apk)",
   "[Large](export.zip) · [Oversize](huge.zip) · [Empty](empty.txt)",
@@ -29,9 +60,142 @@ const reply = [
 ].join("\n\n");
 let server, browser;
 
+async function checkHtml(pg, reads) {
+  const dialog = pg.locator("#linkedFile");
+  const frame = dialog.frameLocator("iframe");
+  const runner = dialog.locator('iframe[sandbox="allow-scripts"]');
+  const live = runner.contentFrame().frameLocator("iframe");
+  const tap = name => pg.getByRole("button", { name, exact: true }).tap();
+  const preview = dialog.getByRole("button", { name: "Preview", exact: true });
+  const close = async (name = "Close file") => {
+    await tap(name);
+    await dialog.waitFor({ state: "detached" });
+  };
+  const source = async value => {
+    await tap("Source");
+    assert(await dialog.locator("iframe").isHidden());
+    assert.equal(await dialog.locator("pre").textContent(), value);
+    assert.equal(await dialog.locator("pre *").count(), 0);
+    await preview.tap();
+    assert(await dialog.locator("pre").isHidden());
+  };
+  assert.equal(await pg.locator("iframe,.message-body h1").count(), 0);
+  await pg.locator(".preview-code").tap();
+  await frame.getByText("HTML & CSS").waitFor();
+  await source(snippet + "\n");
+  await tap("Run scripts");
+  await live.getByText("Calculate").tap();
+  await live.getByText("42").waitFor();
+  await tap("Stop scripts");
+  assert.equal(await runner.count(), 0);
+  await frame.getByText("Calculate").waitFor();
+  await close("Close preview");
+  assert.deepEqual(reads, []);
+
+  await tap("sample.html");
+  await frame.getByText("From upload").waitFor();
+  await tap("Source");
+  await tap("Run scripts");
+  await live.getByText("Ready ✓").waitFor();
+  await live.locator('body[data-fetch="blocked"][data-module="loaded"]').waitFor();
+  assert.equal(await runner.contentFrame().locator("iframe").getAttribute("sandbox"), "allow-scripts");
+  assert(await live.locator("body").evaluate(() => {
+    const denied = fn => {
+      try { fn(); } catch (e) { return e.name === "SecurityError"; }
+      return false;
+    };
+    return origin === "null" && !document.referrer && !window.AceNative && !window.AceDirect &&
+      denied(() => parent.document) && denied(() => top.document) && denied(() => localStorage) &&
+      denied(() => document.cookie);
+  }));
+  await live.getByText("Count").tap();
+  await live.getByText("1", { exact: true }).waitFor();
+  await preview.tap();
+  assert.equal(await dialog.locator("iframe:visible").count(), 1);
+  await tap("Source");
+  assert.equal(await runner.count(), 0);
+  assert.equal(await dialog.locator("pre").textContent(), sample);
+  await tap("Run scripts");
+  await live.getByText("Count").waitFor();
+  const blocked = pg.waitForEvent("framenavigated", f => f.url().startsWith("chrome-error:"));
+  await live.locator("body").evaluate(() => location.assign("https://example.invalid/navigate"));
+  await blocked;
+  assert.equal(pg.url(), host + "/");
+  await close();
+  await tap("sample.html");
+  await frame.getByText("From upload").waitFor();
+  assert.equal(await runner.count(), 0);
+  await close();
+  await tap("Mockup");
+  await frame.getByText("From image link").waitFor();
+  assert.equal(await dialog.getByText("Run scripts").count(), 0);
+  await pg.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+  await tap("Dashboard");
+  const heading = frame.getByText("Weekly report");
+  await heading.waitFor();
+  assert.equal(await heading.evaluate(el => getComputedStyle(el).color), "rgb(24, 72, 50)");
+  assert.equal(await dialog.locator("iframe").getAttribute("sandbox"), "");
+  assert(await dialog.locator("iframe").evaluate(el => el.contentDocument === null));
+  assert.equal(await frame.locator("iframe,script,link,[href],[onload],[onerror]").count(), 0);
+  assert.equal(await frame.locator("svg circle").count(), 1);
+  assert.equal(await frame.getByAltText("Embedded").evaluate(el => el.naturalWidth), 1);
+  await frame.getByText("Details").tap();
+  await frame.getByText("Send").tap();
+  await source(html);
+  await pg.context().grantPermissions(["clipboard-write", "clipboard-read"], { origin: host });
+  await tap("Copy HTML");
+  assert.equal(await pg.evaluate(() => navigator.clipboard.readText()), html);
+  await heading.waitFor();
+  assert.equal(pg.url(), host + "/");
+  for (const width of [320, 384, 1366]) {
+    await pg.setViewportSize({ width, height: 820 });
+    assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight));
+    assert(await dialog.locator("iframe").evaluate(el => el.clientHeight > 500));
+    if (process.env.ACE_HTML_SHOTS)
+      await pg.screenshot({path: process.env.ACE_HTML_SHOTS + "/html-" + width + ".png", animations: "disabled"});
+  }
+  const saved = pg.waitForEvent("download");
+  await tap("Save file");
+  assert.equal(readFileSync(await (await saved).path(), "utf8"), html);
+  await close();
+  await pg.setViewportSize({ width: 384, height: 822 });
+  await tap("Too big");
+  await dialog.getByText(/limited to 4 MiB/).waitFor();
+  assert.equal(await dialog.locator("iframe").count(), 0);
+  assert(await dialog.getByText("Save file").isVisible());
+  await close();
+  await tap("Multi");
+  await preview.waitFor();
+  if (!process.env.ACE_TEST_PEER)
+    assert.deepEqual(reads.filter(r => r.href === "report.htm").map(r => r.inspect), [true]);
+  await preview.tap();
+  await frame.getByText("Full page").waitFor();
+  await source(multi);
+  await tap("Run scripts");
+  await live.getByText("Loaded 🌍").waitFor();
+  const original = pg.waitForEvent("download");
+  await tap("Save file");
+  assert.equal(readFileSync(await (await original).path(), "utf8"), multi);
+  await close();
+  await tap("Multi");
+  await preview.waitFor();
+  writeFileSync(dir + "/report.htm", multi + "changed");
+  await preview.tap();
+  await dialog.getByText(/file changed/i).waitFor();
+  assert.equal(await dialog.locator("iframe").count(), 0);
+  await close();
+  console.log("PASS static and scripted HTML, isolation, code, upload, CSS, stop, source, save, size and revision checks");
+}
+
 async function test() {
   mkdirSync(dir + "/home");
   mkdirSync(dir + "/target");
+  writeFileSync(dir + "/weekly report.HTML", html);
+  writeFileSync(dir + "/report.htm", multi);
+  writeFileSync(dir + "/mockup.html", "<h1>From image link</h1>");
+  writeFileSync(dir + "/big.html", "");
+  truncateSync(dir + "/big.html", 4 * 1024 * 1024 + 1);
   writeFileSync(dir + "/update status.md", report);
   writeFileSync(dir + "/target/release.tar.gz", archive);
   writeFileSync(dir + "/ace.apk", archive);
@@ -61,7 +225,13 @@ async function test() {
   const chat = await (await request("chats", { ...target, completion_check: false })).json();
   assert.equal(chat.workspace_path, dir, JSON.stringify(chat));
   const path = "chats/" + chat.id;
-  assert((await request(path + "/messages", { ...target, request_id: randomUUID(), text: "Show the links" })).ok);
+  const upload = await (await request("uploads", {
+    upload_id: randomUUID(), name: "sample.html", final: true,
+    data_base64: Buffer.from(sample).toString("base64"),
+  })).json();
+  assert(upload.path);
+  assert((await request(path + "/messages", { ...target, request_id: randomUUID(),
+    text: "Show the links\n\n[sample.html](file://" + upload.path + ")" })).ok);
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM || "/usr/bin/chromium", args: ["--no-sandbox"] });
   const pg = await browser.newPage({ viewport: { width: 384, height: 822 }, hasTouch: true, serviceWorkers: "block" });
   pg.setDefaultTimeout(8000);
@@ -73,9 +243,14 @@ async function test() {
     return route.fulfill({ contentType: "text/html", body: "Example" });
   });
   await pg.addInitScript(({ id, peer }) => {
+    if (window !== window.top) return;
     localStorage.setItem("ace.active", id);
     if (peer) localStorage.setItem("ace.transport", "peer");
   }, { id: chat.id, peer: !!process.env.ACE_TEST_PEER });
+  await pg.route("**/preview-probe", route => {
+    outside.push(route.request().url());
+    return route.abort();
+  });
   await pg.goto(host);
   const guide = pg.getByRole("link", { name: "Guide" });
   await guide.waitFor();
@@ -92,6 +267,8 @@ async function test() {
   assert.deepEqual(outside, []);
   assert.deepEqual(reads, []);
   assert.equal(await guide.getAttribute("rel"), "noopener noreferrer");
+  await checkHtml(pg, reads);
+  assert.deepEqual(outside, []);
   const popup = pg.context().waitForEvent("page");
   await guide.locator("strong").tap();
   const tab = await popup;

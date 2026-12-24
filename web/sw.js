@@ -1,4 +1,4 @@
-const CACHE = "ace-prism-" + (self.ACE_UI_REVISION || "v78");
+const CACHE = "ace-prism-" + (self.ACE_UI_REVISION || "v80");
 const ASSETS = [
   "/",
   "/styles.css",
@@ -20,6 +20,8 @@ const ASSETS = [
   "/browser-handoff.js",
   "/browser-handoff.css",
   "/downloads.js",
+  "/html-preview.js",
+  "/preview-runner.html",
   "/permissions.js",
   "/drawer.js",
   "/panel.js",

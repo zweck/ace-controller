@@ -2,9 +2,11 @@ pub mod auth;
 pub mod hardware;
 pub mod memory;
 pub mod ring;
+mod storage;
 pub mod store;
 
 use std::path::PathBuf;
+pub use storage::ensure_data_dir;
 
 /// Returns the ACE data directory (`$ACE_HOME` or `~/.ace`).
 pub fn ace_home() -> PathBuf {

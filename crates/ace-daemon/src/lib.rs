@@ -5,6 +5,8 @@ mod loop_configs;
 mod media;
 mod pairing;
 mod peer;
+#[cfg(all(feature = "practice", target_os = "linux"))]
+pub mod practice;
 mod pwa;
 pub mod server;
 pub mod state;

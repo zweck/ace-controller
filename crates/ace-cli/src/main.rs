@@ -12,11 +12,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(
-    name = "ace",
-    version,
-    about = "ACE Controller — Voice-first, memory-optimized Rust agent control plane"
-)]
+#[command(name = "ace", version, about = "ACE — Agent Control Environment")]
 struct Cli {
     /// Daemon base URL for remote commands
     #[arg(long, env = "ACE_URL", default_value = "http://127.0.0.1:7070")]

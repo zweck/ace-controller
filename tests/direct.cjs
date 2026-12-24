@@ -100,7 +100,7 @@ esac
 sleep 0.6
 echo '{"type":"item.completed","item":{"type":"reasoning","id":"r","summary":["Checking the connection."],"text":"private"}}'
 echo '{"type":"item.completed","item":{"type":"command_execution","id":"c","command":"private","aggregated_output":"Connection OK","exit_code":0}}'
-printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Across two networks ✓\\n\\n[Large archive](large.zip)"}}'
+printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Across two networks ✓\\n\\n[Large archive](large.zip) · [HTML report](report.html)"}}'
 `,
     { mode: 0o755 },
   );
@@ -295,6 +295,47 @@ printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"
     const chatId = await page.evaluate(() => localStorage.getItem("ace.active"));
     const workspace = controls("chats/" + chatId).workspace_path;
     assert(workspace === dir || workspace.startsWith(dir + "/"));
+    const report = `<h1>Direct report</h1><button onclick="this.textContent='Done'">Try</button>
+      <script>document.querySelector("h1").textContent = "Interactive ✓"</script>`;
+    writeFileSync(workspace + "/report.html", report);
+    const openReport = page.getByRole("button", { name: "HTML report" }).first();
+    await openReport.click();
+    await page.frameLocator("#linkedFile iframe").getByText("Direct report").waitFor();
+    await page.getByText("Update the ACE app to run scripts.").waitFor();
+    assert.equal(await page.getByRole("button", { name: "Run scripts" }).count(), 0);
+    await page.getByRole("button", { name: "Close file" }).click();
+    await page.evaluate(() => {
+      window.AceNative.showHtmlPreview = source => { window.previewSource = source; return true; };
+    });
+    await openReport.click();
+    await page.getByRole("button", { name: "Run scripts" }).click();
+    assert.equal(await page.locator("#linkedFile iframe").getAttribute("sandbox"), "");
+    const sent = await page.evaluate(() => window.previewSource);
+    assert.equal(sent, report);
+    // Model Android's separate WebView and postWebMessage with a clean page.
+    // The Direct page above has native objects injected in ALL frames.
+    const isolated = await browser.newPage({ viewport: { width: 390, height: 780 }, isMobile: true });
+    const shell = "https://preview.ace.invalid/preview-runner.html";
+    await isolated.route("**/*", route => {
+      if (route.request().url() === shell)
+        return route.fulfill({ path: dir + "/assets/ui/preview-runner.html" });
+      failures.push("Unexpected preview request");
+      return route.abort();
+    });
+    await isolated.goto(shell);
+    await isolated.evaluate(data => dispatchEvent(new MessageEvent("message", { data })), sent);
+    const content = isolated.frameLocator("iframe");
+    await content.getByText("Interactive ✓").waitFor();
+    assert(await content.locator("body").evaluate(() =>
+      origin === "null" && !window.AceNative && !window.AceHosts && !window.AceDirect));
+    await content.getByText("Try").click();
+    await content.getByText("Done").waitFor();
+    await isolated.close();
+    await page.getByRole("button", { name: "Source", exact: true }).click();
+    assert.equal(await page.locator("#linkedFile pre").textContent(), report);
+    assert(await page.evaluate(() => window.__aceTaskBack()));
+    await page.locator("#linkedFile").waitFor({ state: "detached" });
+    console.log("PASS packaged HTML, older bridge, isolated scripts, source and Android Back over Direct TLS");
     // Exercise the signed WebView code and real Direct TLS socket. Stand in
     // only for the Android picker bridge and verify every chunk in order.
     const size = 26 * 1024 * 1024 + 1;

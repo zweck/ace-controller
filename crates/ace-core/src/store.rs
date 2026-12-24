@@ -23,10 +23,7 @@ pub use schedules::{Schedule, ScheduleKind, ScheduleRun};
 
 impl AceStore {
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let conn = Connection::open(path)
+        let conn = crate::storage::open_database(path)
             .with_context(|| format!("failed to open sqlite db at {}", path.display()))?;
         let store = Self {
             conn: Mutex::new(conn),

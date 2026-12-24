@@ -87,10 +87,33 @@ async function destination({ name, size }) {
   };
 }
 
+// Preview and save must agree on the exact file revision and chunk boundaries.
+export async function* fileChunks(info, read, signal) {
+  let offset = 0;
+  while (offset < info.size) {
+    signal.throwIfAborted();
+    const part = !offset && info.data ? info : await read(offset);
+    signal.throwIfAborted();
+    if (part?.revision !== info.revision || part.size !== info.size || part.name !== info.name)
+      throw Error("The file changed. Reopen the link.");
+    // Older hosts don't echo the offset. Require it when the host supports it.
+    if ((info.offset !== undefined && part.offset !== offset) ||
+        typeof part.data !== "string" || part.data.length > chunkSize / 3 * 4)
+      throw Error("Invalid file chunk. Reopen the link.");
+    // Android decodes on the bridge thread. Check the exact length
+    // without making a second binary copy in the WebView.
+    const length = Math.min(chunkSize, info.size - offset);
+    const padding = part.data.endsWith("==") ? 2 : part.data.endsWith("=") ? 1 : 0;
+    if (part.data.length % 4 || part.data.length / 4 * 3 - padding !== length)
+      throw Error("Incomplete file. Reopen the link.");
+    yield { data: part.data, offset, length };
+    offset += length;
+  }
+}
+
 export async function downloadFile(info, read, progress, signal) {
   checkFile(info);
   const sink = await destination(info);
-  let offset = 0;
   // Release the partial file even if a network read is still pending.
   let aborted = false;
   const abort = async () => {
@@ -100,25 +123,9 @@ export async function downloadFile(info, read, progress, signal) {
   };
   signal.addEventListener("abort", abort, { once: true });
   try {
-    while (offset < info.size) {
-      signal.throwIfAborted();
-      const part = !offset && info.data ? info : await read(offset);
-      signal.throwIfAborted();
-      if (part?.revision !== info.revision || part.size !== info.size || part.name !== info.name)
-        throw Error("The file changed. Reopen the link.");
-      // Older hosts don't echo the offset. Require it when the host supports it.
-      if ((info.offset !== undefined && part.offset !== offset) ||
-          typeof part.data !== "string" || part.data.length > chunkSize / 3 * 4)
-        throw Error("Invalid file chunk. Reopen the link.");
-      // Android decodes on the bridge thread. Check the exact length
-      // without making a second binary copy in the WebView.
-      const length = Math.min(chunkSize, info.size - offset);
-      const padding = part.data.endsWith("==") ? 2 : part.data.endsWith("=") ? 1 : 0;
-      if (part.data.length % 4 || part.data.length / 4 * 3 - padding !== length)
-        throw Error("Incomplete file. Reopen the link.");
-      await sink.write(part.data, offset);
-      offset += length;
-      progress(offset);
+    for await (const { data, offset, length } of fileChunks(info, read, signal)) {
+      await sink.write(data, offset);
+      progress(offset + length);
     }
     signal.throwIfAborted();
     return await sink.finish();

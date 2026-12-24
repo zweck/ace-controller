@@ -150,9 +150,9 @@ impl AppState {
         default_workspace: String,
         pairing_address: Option<std::net::IpAddr>,
     ) -> Result<Arc<Self>> {
+        let store = Arc::new(AceStore::open(db_path)?);
         let hardware = probe_hardware();
         let providers = Mutex::new(discover_providers_fast());
-        let store = Arc::new(AceStore::open(db_path)?);
         let voice_path = db_path
             .parent()
             .unwrap_or(Path::new("."))

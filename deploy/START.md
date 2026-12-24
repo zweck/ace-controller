@@ -1,21 +1,25 @@
 # Start ACE
 
-ACE runs on the computer that holds your projects. You can use your browser or the included Android client. You do not need a Paseo account, a gateway, or a separate web server.
+ACE is an Agent Control Environment that runs on the computer holding your projects. Connect from your browser or the Android app. You do not need an ACE account, a gateway or a separate web server.
+
+**Private beta participants** should follow the separate practice guide. The general setup below uses real agents. Built-in agents default to **Don’t ask** and can run commands as you and edit files outside your project. Use a trusted single-user computer.
 
 ## Start on Linux or macOS
 
 Install and sign in to at least one coding CLI first. Try it in a terminal on the computer. Keep the computer awake while using the phone.
 
-**Linux** — The prebuilt x86-64 bundle needs glibc 2.39 or newer. For older distributions, build from the source checkout with Rust stable and a C compiler. To start ACE at login, see the Linux service instructions below.
+**Linux** — The x86-64 and ARM64 release bundles target glibc 2.39 or newer. For older distributions, build from the source checkout with Rust stable and a C compiler. The release installer starts the systemd user service from your chosen project folder. For manual setup, extract the archive and follow the foreground or login service instructions below.
 
-**macOS** — Use a bundle built for your Mac, or build from the source checkout with Rust stable and the Xcode command line tools. Run `./Start-ACE.command` in the bundle or `./deploy/Start-ACE.command` in the source checkout. It launches ACE and opens the phone setup in your browser. Leave the Terminal open while connected. If you prefer to start ACE manually, use the command below from the bundle.
+**macOS** — Choose the Apple silicon (`arm64`) or Intel (`x86_64`) bundle for macOS 13 or later. The release installer places **ACE.app** in `~/Applications`. You can also copy it there from an extracted bundle. Open it in Finder to start the host and open your dashboard. Use the **ACE** menu bar item to reopen the dashboard or quit the host. Finish tasks and quit before updating. These builds are ad hoc signed without Apple notarisation. If macOS blocks launch, verify the source or build locally. Keep Gatekeeper enabled.
+
+The app checks standard Homebrew, `~/.local/bin` and Cargo paths. If a coding CLI is available only in your terminal, run `./Start-ACE.command` from the extracted bundle or `./deploy/Start-ACE.command` from a source checkout with Rust stable and the Xcode command line tools. This opens phone setup in your browser. Keep Terminal open while connected. Use only one host instance at a time.
 
 ## Start a local chat
 
-From the extracted directory, start ACE with the path to your project.
+If the app or login service is running, go straight to the dashboard. For a foreground session, run this from the extracted directory and replace the example path with your project folder.
 
 ```sh
-./ace daemon --workspace "$HOME"
+./ace daemon --workspace "$HOME/projects"
 ```
 
 Open [ACE on this computer](http://127.0.0.1:7070/). Use **Workspaces → +** to choose a more specific folder before sending a message. The folder you choose is the agent's working directory. A worktree keeps edits separate from your original checkout. It starts from Git HEAD and needs at least one commit.
@@ -70,7 +74,7 @@ Use `./ace workspace create "$PWD"` to register a folder. Use the numeric ID fro
 
 ## Connect from mobile data or another network
 
-Install the included `ace-controller.apk` on Android 8 or newer. Keep the computer running. Both devices can start on different networks. They need no ACE account, VPN, signaling service or relay.
+Install `ace-controller.apk` from the matching [ACE release](https://github.com/zweck/ace-controller/releases) on Android 8 or newer. The pipeline publishes the APK as a separate asset. Keep the computer running. Both devices can start on different networks. They need no ACE account, VPN, signaling service or relay.
 
 On a new phone, **Set up a P2P connection** opens automatically on the pairing screen. On the computer, click **Set up phone** or open [guided phone setup](http://127.0.0.1:7070/?setup=phone). The setup runs on the host. It never needs your administrator password in a browser.
 
@@ -117,15 +121,23 @@ The two private connection modes connect directly to the selected ACE computer. 
 
 Your host needs to stay online. A cloud-backed CLI still calls its model service. To keep inference local, configure a local model in a compatible CLI on the computer.
 
+## Local chat storage
+
+ACE creates its data directory (`~/.ace` or `$ACE_HOME`) with mode `0700` on Unix. On startup it restricts the default directory and existing SQLite files before reading chats. The database, write-ahead log, shared memory and rollback journal use mode `0600`. Keep backups private too. These permissions cannot protect data from programs running as you or from clients of the live dashboard.
+
+For a custom `ACE_HOME`, choose a dedicated directory you own. ACE leaves existing custom directory permissions alone. It warns if others have access and refuses a directory others can write to. Use a real directory and ordinary database files without symbolic or hard links. If startup reports unsafe storage, stop ACE and check the owner, links and permissions before retrying. Avoid changing permissions recursively or deleting any SQLite files.
+
 ## Optional Linux login service
 
-Stop the foreground instance. From the extracted directory run the installer as your normal user. Omit `--address` to limit HTTP to localhost. Use an existing folder.
+Stop the foreground instance. From the extracted directory run the installer as your normal user. On a first install, omit `--address` to limit HTTP to localhost. Use an existing folder.
 
 ```sh
 ./install.sh --workspace "$HOME/projects" --address 192.168.1.20
 ```
 
-The installer copies the executable into `~/.local/bin`, saves the workspace, port, optional network address and executable search path in `~/.config/ace-controller/config.env`, and starts the systemd user service. Running it again without options keeps existing settings. Supplying options rewrites the settings with a backup. Use `--local` to remove the private HTTP address. Turn off internet access separately under the current host’s settings. Stop running agent turns before upgrading.
+The installer copies the executable into `~/.local/bin`, saves the workspace, port, optional network address and executable search path in `~/.config/ace-controller/config.env`, and starts the systemd user service.
+
+**Upgrading** restarts the service. Finish active turns first. A plain rerun keeps the file unchanged. With options, the installer saves `config.env.previous` beside it and changes only the requested settings. For example, `./install.sh --port 8080` keeps the workspace, network address, saved `PATH` and voice settings. Omitting `--address` keeps a saved address. Use `--local` to remove the extra HTTP address. Turn off Direct access separately in the host settings. The installer writes one assignment per line. If it detects a multiline setting in a hand-edited file, it stops before applying overrides. Review that file manually.
 
 ```sh
 systemctl --user status ace-controller.service
