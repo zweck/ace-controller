@@ -65,7 +65,12 @@ enum Commands {
     },
     /// Validate existing host storage without starting ACE or changing any files
     #[cfg(unix)]
-    CheckStorage,
+    CheckStorage {
+        /// Check for other database users before upgrading this service (0 if stopped)
+        #[cfg(target_os = "linux")]
+        #[arg(long)]
+        service_pid: Option<u32>,
+    },
     /// Probe host CPU, RAM, CUDA, Metal, and Vulkan capabilities
     Hardware {
         #[arg(long)]
@@ -156,7 +161,17 @@ async fn main() -> Result<()> {
             .await?;
         }
         #[cfg(unix)]
-        Commands::CheckStorage => ace_core::check_storage(&ace_core::ace_home())?,
+        Commands::CheckStorage {
+            #[cfg(target_os = "linux")]
+            service_pid,
+        } => {
+            let home = ace_core::ace_home();
+            ace_core::check_storage(&home)?;
+            #[cfg(target_os = "linux")]
+            if let Some(pid) = service_pid {
+                ace_core::check_upgrade(&home, pid)?;
+            }
+        }
         Commands::Hardware { json } => {
             let hw = probe_hardware();
             if json {

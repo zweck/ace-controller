@@ -101,23 +101,25 @@ done
 # service can both give is-active a nonzero exit code.
 snapshot_service() {
   local info key value load=unknown active=unknown file=unknown
-  info=$(systemctl --user show --all --property=LoadState,ActiveState,UnitFileState "$service") || return 1
+  service_pid=0
+  info=$(systemctl --user show --all --property=LoadState,ActiveState,UnitFileState,MainPID "$service") || return 1
   while IFS='=' read -r key value; do
     case "$key" in
       LoadState) load=$value ;;
       ActiveState) active=$value ;;
       UnitFileState) file=$value ;;
+      MainPID) service_pid=$value ;;
     esac
   done <<<"$info"
-  if [[ $load == not-found && $active == inactive && -z $file && ! -e $unit ]]; then
+  if [[ $load == not-found && $active == inactive && -z $file && $service_pid == 0 && ! -e $unit ]]; then
     was_active=false
     enabled=false
     return 0
   fi
   [[ $load == loaded ]] || return 1
   case "$active" in
-    active) was_active=true ;;
-    inactive|failed) was_active=false ;;
+    active) [[ $service_pid =~ ^[1-9][0-9]*$ ]] || return 1; was_active=true ;;
+    inactive|failed) [[ $service_pid == 0 ]] || return 1; was_active=false ;;
     *) return 1 ;;
   esac
   case "$file" in
@@ -234,11 +236,6 @@ else
   echo "Keeping $config"
 fi
 
-# Let systemd resolve ACE_HOME just as it will for the service, including
-# quoted values in EnvironmentFile. Never source user settings as shell code.
-systemd-run --user --wait --pipe --quiet --collect --working-directory="$HOME" \
-  --property="EnvironmentFile=$candidate" "$bin_stage/next" check-storage
-
 if [[ -f $app ]]; then cp -p "$app" "$bin_stage/old"; fi
 if [[ -f $unit ]]; then cp -p "$unit" "$unit_stage/old"; fi
 if [[ $configure == true && -f $config ]]; then
@@ -250,6 +247,14 @@ if ! snapshot_service; then
   exit 1
 fi
 
+# Let systemd resolve ACE_HOME just as it will for the service, including
+# quoted values in EnvironmentFile. Never source user settings as shell code.
+check_storage() {
+  systemd-run --user --wait --pipe --quiet --collect --working-directory="$HOME" \
+    --property="EnvironmentFile=$1" "$2" check-storage --service-pid "$service_pid"
+}
+check_storage "$candidate" "$bin_stage/next"
+
 rollback=true
 mv -fT "$bin_stage/next" "$app"
 mv -fT "$unit_stage/next" "$unit"
@@ -259,6 +264,9 @@ if [[ $enabled == false ]]; then
   enabling=true
   systemctl --user enable "$service"
 fi
+# A viewer might have connected during the swap or daemon-reload. We can
+# still roll back without stopping the original process at this point.
+if [[ $was_active == true ]]; then check_storage "$config" "$app"; fi
 restarting=true
 systemctl --user restart "$service"
 if ! wait_healthy "$health_port"; then

@@ -1,14 +1,16 @@
 """Unix storage regression checks with a disposable home, daemon and provider."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import stat
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
@@ -25,11 +27,16 @@ def database_files(folder):
     return [folder / ("ace.db" + suffix) for suffix in ("", "-wal", "-shm")]
 
 
-def preflight(directory=None, *, reject=False):
+def preflight(directory=None, *, reject=False, service_pid=None):
     env = dict(HOME=str(home), PATH=str(home))
     if directory is not None:
         env["ACE_HOME"] = str(directory)
-    result = subprocess.run([binary, "check-storage"], env=env, capture_output=True, timeout=5)
+    command = [binary, "check-storage"]
+    if service_pid is not None:
+        command.extend(["--service-pid", str(service_pid)])
+    result = subprocess.run(command, env=env, capture_output=True, timeout=10)
+    if service_pid is not None and reject:
+        assert b"already using" in result.stderr, result.stderr
     assert bool(result.returncode) == reject, result.stderr
 
 
@@ -61,16 +68,20 @@ def daemon(executable, directory=None, *, port=None, reject=None):
                 assert reject in error, error
                 yield
                 return
-            for _ in range(100):
+            # The daemon binds before it initializes storage. A connection
+            # can succeed before the first health response is available.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
                 assert proc.poll() is None, proc.stderr.read()
                 try:
                     api("health")
                     break
-                except URLError:
+                except (URLError, TimeoutError):
                     time.sleep(.05)
             else:
                 raise TimeoutError("ACE did not start")
             api.port = port
+            api.pid = proc.pid
             yield api
         finally:
             # Force recovery of the real WAL and SHM on the next launch.
@@ -84,6 +95,10 @@ with TemporaryDirectory() as folder:
     assert not data.exists()
     agent = home / "codex"
     agent.write_text("""#!/bin/sh
+if [ -f "$HOME/links" ]; then
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"[DB](live/ace.db) [SHM](live/ace.db-shm)"}}'
+    exit 0
+fi
 i=0
 while [ "$i" -lt 150 ]; do
     i=$((i + 1))
@@ -99,14 +114,27 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
         assert all(mode(path) == 0o600 for path in database_files(fresh))
     print("PASS new private data under umask 000")
 
-    # Hold an actual reply across both duplicate launch attempts. Even the
+    # Hold an actual reply across duplicate launch attempts. Even the
     # first launch after upgrading an older host must check the port first.
     live = home / "live"
     hold = home / "hold"
-    hold.touch()
     with daemon(before, live) as api:
         chat = "chats/" + api("chats", dict(provider="codex", mode="read-only",
                                              completion_check=False))["id"]
+        links = home / "links"
+        links.touch()
+        api(chat + "/messages", dict(provider="codex", mode="read-only", text="Links",
+                                    request_id=str(uuid4())))
+        for _ in range(100):
+            messages = api(chat + "/messages")
+            if messages and messages[-1]["status"] == "completed" and "[DB]" in messages[-1]["text"]:
+                link = messages[-1]
+                break
+            time.sleep(.05)
+        else:
+            raise AssertionError(messages)
+        links.unlink()
+        hold.touch()
         api(chat + "/messages", dict(provider="codex", mode="read-only", text="Hold",
                                     request_id=str(uuid4())))
         for _ in range(100):
@@ -116,6 +144,17 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
             time.sleep(.05)
         assert messages[-1]["status"] == "running", messages
         preflight(live)
+        if sys.platform == "linux":
+            # Only the process systemd is about to replace may hold the DB.
+            preflight(live, service_pid=0, reject=True)
+            preflight(live, service_pid=api.pid)
+            uri = (live / "ace.db").as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as viewer:
+                assert viewer.execute("SELECT count(*) FROM chats").fetchone()[0] > 0
+                preflight(live, service_pid=api.pid, reject=True)
+                assert api(chat + "/messages")[-1]["status"] == "running"
+            preflight(live, service_pid=api.pid)
+            print("PASS upgrade preflight exempts only the service and detects an idle read-only viewer")
         with daemon(binary, live, port=api.port, reject=b"Could not bind ACE"):
             assert api(chat + "/messages")[-1]["status"] == "running"
         with daemon(binary, live, reject=b"already using"):
@@ -128,6 +167,19 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
             lock.rename(live / "held.lock")
         with daemon(binary, live, reject=b"already using"):
             assert api(chat + "/messages")[-1]["status"] == "running"
+        # A failed preview can still open and close the database in the
+        # running process. POSIX then drops that process's locks on the file.
+        for name in ("ace.db", "ace.db-shm"):
+            try:
+                api(chat + "/linked-file", dict(message_id=link["id"], href="live/" + name,
+                                                inspect=True))
+            except HTTPError as exc:
+                assert exc.code == 415, exc
+            else:
+                raise AssertionError("unexpected database preview")
+            with daemon(binary, live, reject=b"already using"):
+                assert api(chat + "/messages")[-1]["status"] == "running"
+        print("PASS failed database and shared-memory previews preserve duplicate protection")
         unrelated = home / "unrelated-home"
         with daemon(binary, unrelated, port=api.port, reject=b"Could not bind ACE"):
             assert not unrelated.exists()

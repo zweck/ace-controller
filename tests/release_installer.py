@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as directory:
     for folder in (home, project, dist, tmp, tools):
         folder.mkdir()
     executable(tools / "uname", 'if [[ $1 = -s ]]; then echo "$OS_NAME"; else echo "$ARCH"; fi')
-    executable(tools / "systemd-run", 'while (( $# > 2 )); do shift; done; exec "$@"')
+    executable(tools / "systemd-run", 'while (( $# > 4 )); do shift; done; exec "$@"')
     executable(tools / "systemctl", """
 test "$1" = --user
 if [[ $2 == show ]]; then
@@ -62,6 +62,7 @@ if [[ $2 == show ]]; then
         echo 123
     elif [[ -f $HOME/.config/systemd/user/ace-controller.service ]]; then
         echo LoadState=loaded
+        echo MainPID=123
         echo ActiveState=active
         echo UnitFileState=enabled
     else
@@ -115,7 +116,10 @@ exec /bin/mv "$@"
     private = (home / "gh").read_text()
     assert f"-p {arm.name} -p {arm.name}.sha256 v0.4.4" in private
     assert config.read_text() == original
-    assert "--url http://127.0.0.1:17171 status" in (home / "probes").read_text()
+    probes = (home / "probes").read_text().splitlines()
+    assert "check-storage --service-pid 0" in probes
+    assert "check-storage --service-pid 123" in probes
+    assert "--url http://127.0.0.1:17171 status" in probes
     print("PASS public and private downloads, tag pinning and Linux settings")
 
     probes = (home / "probes").read_bytes()

@@ -57,7 +57,13 @@ case "$2" in
             echo UnitFileState=
         else
             echo LoadState=loaded
-            if [ -e "$HOME/active" ]; then echo ActiveState=active; else echo ActiveState=inactive; fi
+            if [ -e "$HOME/active" ]; then
+                echo ActiveState=active
+                echo MainPID=123
+            else
+                echo ActiveState=inactive
+                echo MainPID=0
+            fi
             if [ -e "$HOME/enabled" ]; then echo UnitFileState=enabled; else echo UnitFileState=disabled; fi
         fi
         ;;
@@ -65,13 +71,15 @@ case "$2" in
     enable) touch "$HOME/enabled" ;;
     stop) rm -f "$HOME/active" ;;
     disable) rm -f "$HOME/enabled" ;;
-    show-environment|daemon-reload) ;;
+    daemon-reload)
+        if [ -e "$HOME/fail-viewer" ]; then touch "$HOME/viewer"; fi ;;
+    show-environment) ;;
     *) exit 2 ;;
 esac
 """)
     stub("systemd-run", """
 test "$1" = --user
-while [ "$#" -gt 2 ]; do
+while [ "$#" -gt 4 ]; do
     case "$1" in
         --property=EnvironmentFile=*) file=${1#--property=EnvironmentFile=} ;;
         --working-directory=*) cd "${1#*=}" ;;
@@ -79,6 +87,8 @@ while [ "$#" -gt 2 ]; do
     shift
 done
 test "$PWD" = "$HOME" && test -s "$file" && test "$2" = check-storage || exit 2
+test "$3" = --service-pid || exit 2
+if [ -f "$HOME/active" ]; then test "$4" = 123; else test "$4" = 0; fi
 cp "$file" "$HOME/checked"
 exec "$@"
 """)
@@ -163,7 +173,7 @@ EXTRA="$(touch executed)"
     original = {p: (p.read_bytes(), p.stat().st_mode) for p in (config, backup, unit, app)}
     stub("ace", """
 case "$1" in
-    check-storage) test ! -L "$HOME/.ace" ;;
+    check-storage) test ! -L "$HOME/.ace" && test ! -f "$HOME/viewer" ;;
     --url)
         if [ -e "$HOME/fail-pid" ]; then touch "$HOME/changed-pid"; fi
         test ! -f "$HOME/fail-health" ;;
@@ -176,7 +186,7 @@ esac
     inode = app.stat().st_ino
     install("--port", "9999", reject=True)
     assert 'ACE_PORT="9999"' in (home / "checked").read_text()
-    assert events.read_text().splitlines() == ["show-environment"]
+    assert events.read_text().splitlines() == ["show-environment", "show"]
     assert app.stat().st_ino == inode
     storage.unlink()
     print("PASS storage preflight uses proposed settings before touching the installation")
@@ -187,7 +197,10 @@ esac
     for response in (None, "", "LoadState=loaded\nActiveState=active",
                      "LoadState=loaded\nUnitFileState=enabled",
                      "LoadState=loaded\nActiveState=activating\nUnitFileState=enabled",
-                     "LoadState=loaded\nActiveState=active\nUnitFileState=masked"):
+                     "LoadState=loaded\nActiveState=active\nUnitFileState=masked\nMainPID=123",
+                     "LoadState=loaded\nActiveState=active\nUnitFileState=enabled",
+                     "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nMainPID=0",
+                     "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\nMainPID=123"):
         if response is None:
             (home / "fail-show").touch()
         else:
@@ -202,12 +215,23 @@ esac
     state.unlink()
     print("PASS failed, incomplete and ambiguous service queries stop before replacement")
 
-    for failure in ("swap", "daemon-reload", "restart", "health", "foreign", "pid"):
+    events.write_text("")
+    (home / "viewer").touch()
+    install("--port", "9999", reject=True)
+    assert events.read_text().splitlines() == ["show-environment", "show"]
+    assert app.stat().st_ino == inode and active.exists() and enabled.exists()
+    (home / "viewer").unlink()
+    print("PASS open viewer stops installation before file replacement or service changes")
+
+    for failure in ("swap", "daemon-reload", "viewer", "restart", "health", "foreign", "pid"):
         marker = home / ("fail-" + failure)
         marker.touch()
         events.write_text("")
         error = install("--port", "9999", reject=True)
         marker.unlink(missing_ok=True)
+        if failure == "viewer":
+            (home / "viewer").unlink()
+            print("PASS viewer opened during reload triggers rollback before stopping the old service")
         assert "Previous installation restored" in error, error
         assert active.exists() and enabled.exists()
         if failure in ("restart", "health", "foreign", "pid"):

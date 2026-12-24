@@ -57,6 +57,19 @@ pub fn check_storage(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Run only in the installer preflight. The service is expected to have
+/// SQLite open. Another client could prevent both startup and rollback.
+#[cfg(target_os = "linux")]
+pub fn check_upgrade(path: &Path, service_pid: u32) -> Result<()> {
+    for name in ["ace.db", "ace.db-shm"] {
+        let db = path.join(name);
+        if let Some(file) = unix::open_file(&db, false)? {
+            unix::check_other_locks(&db, &file, service_pid)?;
+        }
+    }
+    unix::check_open_database(path, service_pid)
+}
+
 /// The provider CLI can be the first writer, before the daemon starts.
 pub fn ensure_data_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
@@ -175,28 +188,153 @@ mod unix {
         Ok(Some(file))
     }
 
-    // Older hosts lack daemon.lock but keep a shared POSIX lock on the
-    // database while their WAL connection is open, even between turns.
-    // Probe before opening SQLite. Closing this descriptor releases the
-    // probe and would also drop any SQLite locks held by this process.
+    // Older hosts predate daemon.lock. Closing *any* descriptor for a file
+    // drops that process's POSIX locks on it, including after a failed file
+    // preview. Check both SQLite locks, then check for an open database even
+    // if previews have released both. Never probe after opening SQLite here.
     pub(super) fn check_legacy_host(path: &Path) -> Result<()> {
         use rustix::fs::{FlockOperation, fcntl_lock};
 
+        for name in ["ace.db", "ace.db-shm"] {
+            let db = path.join(name);
+            let Some(file) = open_file(&db, false)
+                .with_context(|| format!("failed to open sqlite db at {}", db.display()))?
+            else {
+                return Ok(());
+            };
+            match fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => {}
+                Err(Errno::AGAIN | Errno::ACCESS) => return busy(&db),
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("Cannot check locks on {}", db.display()));
+                }
+            }
+        }
+        // A live WAL connection keeps the shared-memory file open. A crash
+        // can leave that file behind, so its existence alone proves nothing.
+        #[cfg(target_os = "linux")]
+        check_open_database(path, 0)?;
+        #[cfg(target_os = "macos")]
+        check_open_database(path)?;
+        Ok(())
+    }
+
+    fn busy(db: &Path) -> Result<()> {
+        anyhow::bail!(
+            "Another process is already using {}. Close the other host or SQLite viewer and retry.",
+            db.display()
+        )
+    }
+
+    // A viewer may be invisible in /proc/<pid>/fd (e.g. a sandboxed
+    // process). Check the kernel lock table too. A temporary shared flock
+    // coexists with SQLite's POSIX locks and gives us the kernel's device
+    // and inode key, which can differ from stat() on Btrfs subvolumes.
+    #[cfg(target_os = "linux")]
+    pub(super) fn check_other_locks(db: &Path, file: &File, service_pid: u32) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        file.try_lock_shared()
+            .with_context(|| format!("Cannot check {}", db.display()))?;
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
+        let key = info
+            .lines()
+            .filter_map(|line| line.strip_prefix("lock:"))
+            .find_map(|line| line.split_whitespace().nth(5))
+            .context("Cannot identify ACE database locks")?;
+        let locks = std::fs::read_to_string("/proc/locks")?;
+        let mut found = false;
+        for line in locks.lines() {
+            let mut fields = line.split_whitespace();
+            let owner = fields.nth(4);
+            if fields.next() != Some(key) {
+                continue;
+            }
+            let pid = owner.context("Missing lock owner")?.parse::<i64>()?;
+            if pid == i64::from(std::process::id()) {
+                found = true;
+            } else if service_pid == 0 || pid != i64::from(service_pid) {
+                return busy(db);
+            }
+        }
+        ensure!(found, "Cannot verify ACE database locks in /proc/locks");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn check_open_database(path: &Path, service_pid: u32) -> Result<()> {
+        use std::fs::read_dir;
         let db = path.join("ace.db");
-        let Some(file) = open_file(&db, false)
-            .with_context(|| format!("failed to open sqlite db at {}", db.display()))?
-        else {
+        let Some(file) = open_file(&db, false)? else {
             return Ok(());
         };
-        match fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(()),
-            Err(Errno::AGAIN | Errno::ACCESS) => {
-                anyhow::bail!(
-                    "Another process is already using {}. Close it before starting ACE.",
-                    db.display()
-                )
+        let target = file.metadata()?;
+        // Compare device and inode only for processes owned by this user.
+        // Processes and descriptors can disappear as we walk procfs.
+        for entry in read_dir("/proc")? {
+            let entry = entry?;
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid == std::process::id()
+                || pid == service_pid
+                || !entry.metadata().is_ok_and(|m| m.uid() == target.uid())
+            {
+                continue;
             }
-            Err(err) => Err(err).with_context(|| format!("Cannot check locks on {}", db.display())),
+            let Ok(fds) = read_dir(entry.path().join("fd")) else {
+                continue;
+            };
+            for fd in fds.flatten() {
+                if let Ok(meta) = fd.path().metadata()
+                    && meta.ino() == target.ino()
+                    && meta.dev() == target.dev()
+                {
+                    return busy(&db);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_open_database(path: &Path) -> Result<()> {
+        use std::ffi::{CString, c_char, c_int, c_void};
+        use std::os::unix::ffi::OsStrExt;
+
+        // libproc.h returns the number of bytes written. One matching PID
+        // suffices. Exclude event-only file watchers such as Spotlight.
+        const PROC_UID_ONLY: u32 = 4;
+        const PROC_LISTPIDSPATH_EXCLUDE_EVTONLY: u32 = 2;
+        unsafe extern "C" {
+            fn proc_listpidspath(
+                kind: u32,
+                uid: u32,
+                path: *const c_char,
+                flags: u32,
+                buffer: *mut c_void,
+                size: c_int,
+            ) -> c_int;
+        }
+        let db = path.join("ace.db");
+        let name = CString::new(db.as_os_str().as_bytes())?;
+        let mut pid: c_int = 0;
+        // SAFETY: name is NUL-terminated and pid is writable for the supplied
+        // byte count. Both live through the synchronous call.
+        let bytes = unsafe {
+            proc_listpidspath(
+                PROC_UID_ONLY,
+                geteuid().as_raw(),
+                name.as_ptr(),
+                PROC_LISTPIDSPATH_EXCLUDE_EVTONLY,
+                (&raw mut pid).cast(),
+                size_of::<c_int>() as c_int,
+            )
+        };
+        match bytes {
+            -1 => Err(std::io::Error::last_os_error()).context("Cannot check open ACE database"),
+            0 => Ok(()),
+            _ => busy(&db),
         }
     }
 

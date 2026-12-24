@@ -8,6 +8,8 @@ pub mod store;
 use std::path::PathBuf;
 #[cfg(unix)]
 pub use storage::check_storage;
+#[cfg(target_os = "linux")]
+pub use storage::check_upgrade;
 pub use storage::{ensure_data_dir, lock_data_dir};
 
 /// Returns the ACE data directory (`$ACE_HOME` or `~/.ace`).
