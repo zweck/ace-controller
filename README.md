@@ -49,13 +49,13 @@ These commands use the latest **published** [release](https://github.com/zweck/a
 **Private repository** — Sign in with [GitHub CLI](https://cli.github.com/) using `gh auth login` and an account with repository access.
 
 ```bash
-gh release download -R zweck/ace-controller -p install.sh -O - | bash
+(script=$(gh release download -R zweck/ace-controller -p install.sh -O -) && test -n "$script" && printf '%s\n' "$script" | bash)
 ```
 
 **Public releases** — When anonymous downloads are available, use curl.
 
 ```bash
-curl -fsSL https://github.com/zweck/ace-controller/releases/latest/download/install.sh | bash
+(script=$(curl -fsSL https://github.com/zweck/ace-controller/releases/latest/download/install.sh) && test -n "$script" && printf '%s\n' "$script" | bash)
 ```
 
 [Inspect the installer](install.sh) before running it. It selects your architecture and checks the archive’s SHA-256 digest. Finish active work before upgrading.

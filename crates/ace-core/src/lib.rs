@@ -6,7 +6,9 @@ mod storage;
 pub mod store;
 
 use std::path::PathBuf;
-pub use storage::ensure_data_dir;
+#[cfg(unix)]
+pub use storage::check_storage;
+pub use storage::{ensure_data_dir, lock_data_dir};
 
 /// Returns the ACE data directory (`$ACE_HOME` or `~/.ace`).
 pub fn ace_home() -> PathBuf {

@@ -36,16 +36,18 @@ The Android artifact on regular runs uses a disposable development identity. It 
 
 ## Install a published release
 
+Both commands wait for the installer download to finish. An empty response or a download error stops the command before Bash runs the installer.
+
 For a private repository, sign in using `gh auth login` with an account that can read the repository. The [GitHub CLI release download command](https://cli.github.com/manual/gh_release_download) uses the latest published release when no tag is supplied.
 
 ```bash
-gh release download -R zweck/ace-controller -p install.sh -O - | bash
+(script=$(gh release download -R zweck/ace-controller -p install.sh -O -) && test -n "$script" && printf '%s\n' "$script" | bash)
 ```
 
 For a public repository the [latest release asset link](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases) also works anonymously.
 
 ```bash
-curl -fsSL https://github.com/zweck/ace-controller/releases/latest/download/install.sh | bash
+(script=$(curl -fsSL https://github.com/zweck/ace-controller/releases/latest/download/install.sh) && test -n "$script" && printf '%s\n' "$script" | bash)
 ```
 
 To inspect a specific version before installing it, replace `vX.Y.Z` with a published tag. Run the commands from a trusted project folder.

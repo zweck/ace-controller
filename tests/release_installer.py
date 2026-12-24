@@ -54,6 +54,7 @@ with tempfile.TemporaryDirectory() as directory:
     for folder in (home, project, dist, tmp, tools):
         folder.mkdir()
     executable(tools / "uname", 'if [[ $1 = -s ]]; then echo "$OS_NAME"; else echo "$ARCH"; fi')
+    executable(tools / "systemd-run", 'while (( $# > 2 )); do shift; done; exec "$@"')
     executable(tools / "systemctl", 'test "$1" = --user')
     executable(tools / "gh", """
 if [[ $1 = auth ]]; then test "${PRIVATE:-}" = yes; exit; fi
@@ -127,3 +128,29 @@ exec /bin/mv "$@"
     run("Darwin", "x86_64", reject=True)
     assert (app / "Contents/Info.plist").read_text() == "unrelated"
     print("PASS simulated Mac install, signature failure, running app, rollback and unrelated app")
+
+    # Execute exactly what users copy into a plain shell, without relying on
+    # pipefail in their profile. A failing download may have produced bytes.
+    def commands(path):
+        return [line for line in Path(path).read_text().splitlines() if "| bash" in line]
+
+    examples = commands("README.md")
+    assert len(examples) == 2 and examples == commands("docs/releases.md")
+    for name, command in zip(("gh", "curl"), examples):
+        assert name + " " in command
+        executable(tools / name, """
+if [[ $DOWNLOAD == empty ]]; then exit 0; fi
+if [[ $DOWNLOAD == missing ]]; then exit 22; fi
+echo 'touch "$HOME/ran"'
+if [[ $DOWNLOAD == partial ]]; then exit 18; fi
+if [[ $DOWNLOAD == broken ]]; then echo 'exit 7'; fi
+""")
+        for outcome in ("missing", "empty", "partial", "broken", "ok"):
+            ran = home / "ran"
+            ran.unlink(missing_ok=True)
+            result = subprocess.run(["bash", "-c", command], cwd=project, timeout=5,
+                                    env=dict(HOME=str(home), PATH=f"{tools}:/usr/bin:/bin",
+                                             DOWNLOAD=outcome))
+            assert (result.returncode == 0) == (outcome == "ok"), (name, outcome)
+            assert ran.exists() == (outcome in ("broken", "ok")), (name, outcome)
+    print("PASS both documented commands reject failed, empty and partial downloads and propagate installer failure")

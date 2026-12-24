@@ -1,7 +1,58 @@
 //! Prepare local storage before SQLite creates or recovers its journal files.
 use anyhow::{Context, Result};
 use rusqlite::Connection;
+use std::fs::File;
 use std::path::Path;
+
+const HOST_LOCK: &str = "daemon.lock";
+
+/// Keep this descriptor open for the entire host lifetime. Never unlink it:
+/// replacing the inode would allow a second host to acquire a different lock.
+pub fn lock_data_dir(path: &Path) -> Result<File> {
+    ensure_data_dir(path)?;
+    let lock = path.join(HOST_LOCK);
+    #[cfg(unix)]
+    let file = unix::open_file(&lock, true)?.context("missing ACE host lock")?;
+    #[cfg(not(unix))]
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            anyhow::bail!("Another ACE host is already using {}", path.display())
+        }
+        Err(err) => Err(err).with_context(|| format!("Cannot lock {}", path.display())),
+    }
+}
+
+/// Check an existing installation without taking the host lock, starting
+/// SQLite, changing permissions or creating any files.
+#[cfg(unix)]
+pub fn check_storage(path: &Path) -> Result<()> {
+    let path = path.components().as_path();
+    if let Err(err) = path.symlink_metadata() {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
+    unix::open_directory(path)
+        .with_context(|| format!("cannot use ACE data directory {}", path.display()))?;
+    for name in [
+        HOST_LOCK,
+        "ace.db",
+        "ace.db-wal",
+        "ace.db-shm",
+        "ace.db-journal",
+    ] {
+        unix::open_file(&path.join(name), false)?;
+    }
+    Ok(())
+}
 
 /// The provider CLI can be the first writer, before the daemon starts.
 pub fn ensure_data_dir(path: &Path) -> Result<()> {
@@ -58,15 +109,35 @@ mod unix {
         .union(OFlags::CLOEXEC)
         .union(OFlags::NONBLOCK);
 
+    pub(super) fn open_directory(path: &Path) -> Result<File> {
+        let dir = File::from(open(path, SAFE_OPEN | OFlags::DIRECTORY, Mode::empty())?);
+        let meta = dir.metadata()?;
+        ensure!(meta.uid() == geteuid().as_raw(), "Use an ACE_HOME you own");
+        ensure!(
+            meta.mode() & 0o700 == 0o700,
+            "ACE_HOME needs owner read, write and search permissions"
+        );
+        if !is_default(path) {
+            ensure!(
+                meta.mode() & 0o022 == 0,
+                "Use an ACE_HOME only you can write to"
+            );
+        }
+        Ok(dir)
+    }
+
+    fn is_default(path: &Path) -> bool {
+        dirs::home_dir().is_some_and(|home| path == home.join(".ace"))
+    }
+
     pub(super) fn prepare_directory(path: &Path) -> Result<()> {
         // A trailing slash would let open() follow a symlink even with NOFOLLOW.
         let path = path.components().as_path();
         DirBuilder::new().recursive(true).mode(0o700).create(path)?;
-        let dir = File::from(open(path, SAFE_OPEN | OFlags::DIRECTORY, Mode::empty())?);
+        let dir = open_directory(path)?;
         let meta = dir.metadata()?;
-        ensure!(meta.uid() == geteuid().as_raw(), "Use an ACE_HOME you own");
         if meta.mode() & 0o077 != 0 {
-            if dirs::home_dir().is_some_and(|home| path == home.join(".ace")) {
+            if is_default(path) {
                 eprintln!("Restricting access to the existing ~/.ace directory to its owner");
                 dir.set_permissions(Permissions::from_mode(meta.mode() & 0o700))?;
                 ensure!(
@@ -76,36 +147,39 @@ mod unix {
             } else {
                 // ACE_HOME may point at a project or even the user's home.
                 // Never change permissions on an arbitrary existing folder.
-                ensure!(
-                    meta.mode() & 0o022 == 0,
-                    "Use an ACE_HOME only you can write to"
-                );
                 eprintln!("Other users may access this ACE_HOME. Use a private directory (0700).");
             }
         }
         Ok(())
     }
 
-    // SQLite copies the database mode to new WAL, SHM and journal files.
-    // Secure old ones before recovery and never change the process umask,
-    // which would also affect agents and terminals spawned by the daemon.
-    pub(super) fn prepare_file(path: &Path, create: bool) -> Result<()> {
+    pub(super) fn open_file(path: &Path, create: bool) -> Result<Option<File>> {
         let mut flags = SAFE_OPEN | OFlags::RDWR;
         if create {
             flags |= OFlags::CREATE;
         }
         let file = match open(path, flags, Mode::RUSR | Mode::WUSR) {
             Ok(fd) => File::from(fd),
-            Err(Errno::NOENT) if !create => return Ok(()),
+            Err(Errno::NOENT) if !create => return Ok(None),
             Err(err) => return Err(err).with_context(|| format!("cannot open {}", path.display())),
         };
         let meta = file.metadata()?;
         ensure!(
             meta.is_file() && meta.nlink() == 1 && meta.uid() == geteuid().as_raw(),
-            "Expected a regular database file owned by you with no other links at {}",
+            "Expected a regular ACE file owned by you with no other links at {}",
             path.display()
         );
-        if meta.mode() & 0o7777 != 0o600 {
+        Ok(Some(file))
+    }
+
+    // SQLite copies the database mode to new WAL, SHM and journal files.
+    // Secure old ones before recovery and never change the process umask,
+    // which would also affect agents and terminals spawned by the daemon.
+    pub(super) fn prepare_file(path: &Path, create: bool) -> Result<()> {
+        let Some(file) = open_file(path, create)? else {
+            return Ok(());
+        };
+        if file.metadata()?.mode() & 0o7777 != 0o600 {
             file.set_permissions(Permissions::from_mode(0o600))?;
             ensure!(
                 file.metadata()?.mode() & 0o777 == 0o600,

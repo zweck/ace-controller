@@ -7,7 +7,7 @@ use ace_protocol::{
     ClientEvent, MemoryEntry, PerpetualLoopConfig, PrismState, ServerEvent, SpawnAgentRequest,
     VoiceCommandRequest, VoiceConfig,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::{Extension, middleware, routing::delete};
 use axum::{
     Json, Router,
@@ -119,7 +119,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
-    let db_path = ace_home().join("ace.db");
     let addr = SocketAddr::new(opts.host.parse()?, opts.port);
     anyhow::ensure!(opts.port != 0, "Choose a TCP port between 1 and 65535");
     if let Some(ip) = opts.address {
@@ -131,7 +130,15 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
             "Use --address with a LAN or VPN address and the default localhost binding"
         );
     }
+    // Recovery marks unfinished replies interrupted. Own both the endpoint
+    // and the data directory before opening SQLite or starting any workers.
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("Could not bind ACE at {addr}"))?;
     let https = pwa::Https::bind(opts.pwa, addr).await?;
+    let home = ace_home();
+    let _host_lock = ace_core::lock_data_dir(&home)?;
+    let db_path = home.join("ace.db");
     let pairing_address = opts
         .address
         .or_else(|| (!addr.ip().is_loopback()).then_some(addr.ip()));
@@ -169,7 +176,6 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         }
     });
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     crate::internet::init(
         state.clone(),
         opts.internet,

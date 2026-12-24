@@ -25,15 +25,24 @@ def database_files(folder):
     return [folder / ("ace.db" + suffix) for suffix in ("", "-wal", "-shm")]
 
 
+def preflight(directory=None, *, reject=False):
+    env = dict(HOME=str(home), PATH=str(home))
+    if directory is not None:
+        env["ACE_HOME"] = str(directory)
+    result = subprocess.run([binary, "check-storage"], env=env, capture_output=True, timeout=5)
+    assert bool(result.returncode) == reject, result.stderr
+
+
 @contextmanager
-def daemon(executable, directory=None, reject=False):
+def daemon(executable, directory=None, *, port=None, reject=None):
     env = dict(HOME=str(home), PATH=str(home), ACE_NO_VOICE_DISCOVERY="1",
                ACE_NO_DESKTOP_NOTIFY="1")
     if directory is not None:
         env["ACE_HOME"] = str(directory)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = str(sock.getsockname()[1])
+    if port is None:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = str(sock.getsockname()[1])
 
     def api(path, data=None):
         request = Request("http://127.0.0.1:" + port + "/api/" + path,
@@ -48,7 +57,8 @@ def daemon(executable, directory=None, reject=False):
         try:
             if reject:
                 assert proc.wait(timeout=4) != 0
-                assert b"failed to open sqlite db" in proc.stderr.read()
+                error = proc.stderr.read()
+                assert reject in error, error
                 yield
                 return
             for _ in range(100):
@@ -60,6 +70,7 @@ def daemon(executable, directory=None, reject=False):
                     time.sleep(.05)
             else:
                 raise TimeoutError("ACE did not start")
+            api.port = port
             yield api
         finally:
             # Force recovery of the real WAL and SHM on the next launch.
@@ -69,8 +80,16 @@ def daemon(executable, directory=None, reject=False):
 with TemporaryDirectory() as folder:
     home = Path(folder)
     data = home / ".ace"
+    preflight()
+    assert not data.exists()
     agent = home / "codex"
     agent.write_text("""#!/bin/sh
+i=0
+while [ "$i" -lt 150 ]; do
+    i=$((i + 1))
+    [ -f "$HOME/hold" ] || break
+    /bin/sleep 0.1
+done
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture reply"}}'
 """)
     agent.chmod(0o700)
@@ -79,6 +98,43 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
         assert mode(fresh) == mode(fresh.parent) == 0o700
         assert all(mode(path) == 0o600 for path in database_files(fresh))
     print("PASS new private data under umask 000")
+
+    # Hold an actual reply across both duplicate launch attempts. Even the
+    # first launch after upgrading an older host must check the port first.
+    live = home / "live"
+    hold = home / "hold"
+    hold.touch()
+    with daemon(binary, live) as api:
+        chat = "chats/" + api("chats", dict(provider="codex", mode="read-only",
+                                             completion_check=False))["id"]
+        api(chat + "/messages", dict(provider="codex", mode="read-only", text="Hold",
+                                    request_id=str(uuid4())))
+        for _ in range(100):
+            messages = api(chat + "/messages")
+            if messages and messages[-1]["status"] == "running":
+                break
+            time.sleep(.05)
+        assert messages[-1]["status"] == "running", messages
+        preflight(live)
+        with daemon(binary, live, port=api.port, reject=b"Could not bind ACE"):
+            assert api(chat + "/messages")[-1]["status"] == "running"
+        with daemon(binary, live, reject=b"already using"):
+            assert api(chat + "/messages")[-1]["status"] == "running"
+        unrelated = home / "unrelated-home"
+        with daemon(binary, unrelated, port=api.port, reject=b"Could not bind ACE"):
+            assert not unrelated.exists()
+        with daemon(binary, unrelated):
+            assert api(chat + "/messages")[-1]["status"] == "running"
+        hold.unlink()
+        for _ in range(100):
+            reply = api(chat + "/messages")[-1]
+            if reply["status"] == "completed":
+                break
+            time.sleep(.05)
+        assert reply["status"] == "completed" and reply["text"] == "Fixture reply", reply
+    with daemon(binary, live) as api:
+        assert api(chat + "/messages")[-1] == reply
+    print("PASS duplicate launches leave live replies intact, separate homes and restart work")
 
     with daemon(before) as api:
         chat = "chats/" + api("chats", dict(provider="codex", mode="read-only",
@@ -96,6 +152,9 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
     journal.touch()
     for path in database_files(data) + [journal]:
         path.chmod(0o644)
+    preflight()
+    assert mode(data) == 0o755
+    assert all(mode(path) == 0o644 for path in database_files(data) + [journal])
     with daemon(binary) as api:
         assert mode(data) == 0o700
         assert all(mode(path) == 0o600 for path in database_files(data))
@@ -110,8 +169,11 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
     with daemon(binary, custom):
         assert mode(custom) == 0o755
         assert all(mode(path) == 0o600 for path in database_files(custom))
-    custom.chmod(0o777)
-    with daemon(binary, custom, reject=True):
+    for permissions in (0o500, 0o777):
+        custom.chmod(permissions)
+        preflight(custom, reject=True)
+        assert mode(custom) == permissions
+    with daemon(binary, custom, reject=b"cannot secure ACE data directory"):
         assert mode(custom) == 0o777
     print("PASS custom directory unchanged, shared writable directory rejected")
 
@@ -119,7 +181,8 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
     other.mkdir()
     link = home / "link"
     link.symlink_to(other)
-    with daemon(binary, str(link) + "/", reject=True):
+    preflight(str(link) + "/", reject=True)
+    with daemon(binary, str(link) + "/", reject=b"cannot secure ACE data directory"):
         assert not list(other.iterdir())
 
     target = home / "unrelated"
@@ -127,11 +190,13 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
     target.chmod(0o644)
     unsafe = home / "unsafe"
     unsafe.mkdir(mode=0o700)
-    for path in database_files(unsafe) + [unsafe / "ace.db-journal"]:
-        for link in (path.symlink_to, path.hardlink_to):
+    for path in database_files(unsafe) + [unsafe / "ace.db-journal", unsafe / "daemon.lock"]:
+        for link in (os.symlink, os.link):
             path.unlink(missing_ok=True)
-            link(target)
-            with daemon(binary, unsafe, reject=True):
+            link(target, path)
+            preflight(unsafe, reject=True)
+            error = b"daemon.lock" if path.name == "daemon.lock" else b"failed to open sqlite db"
+            with daemon(binary, unsafe, reject=error):
                 assert mode(target) == 0o644 and target.read_text() == "unchanged"
             path.unlink()
-    print("PASS linked databases and sidecars refused without touching their targets")
+    print("PASS preflight and startup refuse linked databases, sidecars and locks without touching targets")

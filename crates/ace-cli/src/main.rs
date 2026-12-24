@@ -63,6 +63,9 @@ enum Commands {
         #[arg(long)]
         no_qr: bool,
     },
+    /// Validate existing host storage without starting ACE or changing any files
+    #[cfg(unix)]
+    CheckStorage,
     /// Probe host CPU, RAM, CUDA, Metal, and Vulkan capabilities
     Hardware {
         #[arg(long)]
@@ -152,6 +155,8 @@ async fn main() -> Result<()> {
             })
             .await?;
         }
+        #[cfg(unix)]
+        Commands::CheckStorage => ace_core::check_storage(&ace_core::ace_home())?,
         Commands::Hardware { json } => {
             let hw = probe_hardware();
             if json {

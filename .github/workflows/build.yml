@@ -64,6 +64,10 @@ jobs:
             test -x "$BUNDLE/install.sh"
             test -s "$BUNDLE/ace-controller.service"
           fi
+      - name: Check storage and duplicate launches with the packaged host
+        env:
+          ACE_TEST_BIN: target/dist/ace-controller-${{ matrix.host }}/ace
+        run: python3 tests/storage.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.host }}

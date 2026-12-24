@@ -22,6 +22,9 @@ while (($#)); do
     *) echo "Unknown argument $1. Use --help." >&2; exit 2 ;;
   esac
 done
+mkdir -p "${config%/*}"
+exec 9<"${config%/*}"
+flock -n 9 || { echo "Another ACE installer is running" >&2; exit 1; }
 if [[ -L $config || ( -e $config && ! -f $config ) ]]; then
   echo "Expected a regular config file at $config" >&2
   exit 1
@@ -42,6 +45,7 @@ fi
 configure=false
 if [[ -n $workspace || -n $port || $set_address == true ]]; then configure=true; fi
 health_port=$port
+saved_port=7070
 if [[ -f $config ]]; then
   saved_port=$(awk -v edit="$configure" '
     BEGIN {port = 7070}
@@ -79,8 +83,85 @@ else
   binary="${CARGO_TARGET_DIR:-$here/../target}/release-min/ace"
 fi
 "$binary" --version
+# Stage each replacement beside its destination, including when ~/.config and
+# ~/.local live on different filesystems. Keep the originals until health passes.
+service=ace-controller.service
+app="$HOME/.local/bin/ace"
+unit="$HOME/.config/systemd/user/$service"
+mkdir -p "${app%/*}" "${unit%/*}"
+for dest in "$app" "$unit"; do
+  if [[ -L $dest || ( -e $dest && ! -f $dest ) ]]; then
+    echo "Refusing to replace $dest" >&2
+    exit 1
+  fi
+done
+
+wait_healthy() {
+  local url="http://127.0.0.1:$1"
+  for _ in {1..40}; do
+    if systemctl --user is-active --quiet "$service" &&
+       timeout 2 "$app" --url "$url" status >/dev/null 2>&1 &&
+       systemctl --user is-active --quiet "$service"; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  return 1
+}
+
+restore() {
+  local folder=$1 dest=$2
+  # A remaining staged file means the atomic rename never happened.
+  if [[ -e $folder/next ]]; then return 0; fi
+  if [[ -e $folder/old ]]; then
+    mv -fT "$folder/old" "$dest"
+  else
+    rm -f -- "$dest"
+  fi
+}
+
+rollback=false
+restarting=false
+enabling=false
+was_active=false
+stage=''
+bin_stage=''
+unit_stage=''
+cleanup() {
+  local status=$1 failed=false
+  trap - EXIT
+  trap '' HUP INT TERM
+  if [[ $rollback == true ]]; then
+    echo "ACE installation failed. Restoring the previous installation." >&2
+    if [[ $restarting == true ]]; then systemctl --user stop "$service" || failed=true; fi
+    if [[ $enabling == true ]]; then systemctl --user disable "$service" || failed=true; fi
+    restore "$bin_stage" "$app" || failed=true
+    restore "$unit_stage" "$unit" || failed=true
+    if [[ $configure == true ]]; then restore "$stage" "$config" || failed=true; fi
+    systemctl --user daemon-reload || failed=true
+    if [[ $restarting == true && $was_active == true && $failed == false ]]; then
+      systemctl --user restart "$service" && wait_healthy "$saved_port" || failed=true
+    fi
+    if [[ $failed == true ]]; then
+      echo "Recovery incomplete. Check systemctl --user status $service and retain $bin_stage, $unit_stage and $stage." >&2
+      exit 1
+    fi
+    echo "Previous installation restored." >&2
+  fi
+  for folder in "$bin_stage" "$unit_stage" "$stage"; do
+    if [[ -n $folder ]]; then rm -rf -- "$folder"; fi
+  done
+  exit "$status"
+}
+trap 'cleanup "$?"' EXIT
+trap 'exit 1' HUP INT TERM
+stage=$(mktemp -d "$config.XXXXXXXX")
+bin_stage=$(mktemp -d "${app%/*}/.ace-install.XXXXXXXX")
+unit_stage=$(mktemp -d "${unit%/*}/.ace-install.XXXXXXXX")
+install -m755 "$binary" "$bin_stage/next"
+install -m644 "$here/$service" "$unit_stage/next"
+candidate=$config
 if [[ $configure == true ]]; then
-  mkdir -p "$(dirname "$config")"
   # systemd EnvironmentFile uses double-quoted values. Never evaluate them as shell code.
   setting() {
     local value=$2
@@ -89,8 +170,6 @@ if [[ $configure == true ]]; then
     value=${value//\"/\\\"}
     printf '%s="%s"\n' "$1" "$value"
   }
-  stage=$(mktemp -d "$config.XXXXXXXX")
-  trap 'rm -rf -- "$stage"' EXIT
   {
     if [[ -f $config ]]; then
       # Retain comments, PATH, voice options and any user-added settings.
@@ -107,40 +186,55 @@ if [[ $configure == true ]]; then
     if [[ -n $address ]]; then setting ACE_MESH_IP "$address"; fi
     if [[ ! -f $config ]]; then setting PATH "$PATH"; fi
   } >"$stage/next"
-  if [[ -f $config ]]; then
-    cat "$config" >"$stage/previous"
-    mv -fT "$stage/previous" "$config.previous"
-  fi
-  mv -fT "$stage/next" "$config"
+  candidate="$stage/next"
 else
   echo "Keeping $config"
 fi
-install -Dm755 "$binary" "$HOME/.local/bin/ace.next"
-mv -f "$HOME/.local/bin/ace.next" "$HOME/.local/bin/ace"
-install -Dm644 "$here/ace-controller.service" "$HOME/.config/systemd/user/ace-controller.service"
+
+# Let systemd resolve ACE_HOME just as it will for the service, including
+# quoted values in EnvironmentFile. Never source user settings as shell code.
+systemd-run --user --wait --pipe --quiet --collect --working-directory="$HOME" \
+  --property="EnvironmentFile=$candidate" "$bin_stage/next" check-storage
+
+if [[ -f $app ]]; then cp -p "$app" "$bin_stage/old"; fi
+if [[ -f $unit ]]; then cp -p "$unit" "$unit_stage/old"; fi
+if [[ $configure == true && -f $config ]]; then
+  cp -p "$config" "$stage/old"
+  cat "$config" >"$stage/previous"
+fi
+if systemctl --user is-active --quiet "$service"; then was_active=true; fi
+if systemctl --user is-enabled --quiet "$service"; then enabled=true; else enabled=false; fi
+
+rollback=true
+mv -fT "$bin_stage/next" "$app"
+mv -fT "$unit_stage/next" "$unit"
+if [[ $configure == true ]]; then mv -fT "$stage/next" "$config"; fi
 systemctl --user daemon-reload
-systemctl --user enable ace-controller.service
-systemctl --user restart ace-controller.service
+if [[ $enabled == false ]]; then
+  enabling=true
+  systemctl --user enable "$service"
+fi
+restarting=true
+systemctl --user restart "$service"
+if ! wait_healthy "$health_port"; then
+  echo "Could not start ACE. Run journalctl --user -u $service -n 30" >&2
+  exit 1
+fi
+if [[ -f $stage/previous ]]; then mv -fT "$stage/previous" "$config.previous"; fi
+rollback=false
+
 ace_url="http://127.0.0.1:$health_port"
-for _ in {1..40}; do
-  if systemctl --user is-active --quiet ace-controller.service && "$HOME/.local/bin/ace" --url "$ace_url" status >/dev/null 2>&1; then
-    voice_json=$(curl -fsS --max-time 2 "$ace_url/api/voice/config" 2>/dev/null || true)
-    detected_ep=$(sed -n 's/.*"tts_endpoint":"\([^"]*\)".*/\1/p' <<<"$voice_json")
-    if [[ -n "$detected_ep" ]]; then
-      echo "Local TTS ready: $detected_ep"
-    elif [[ "$with_qwen_tts" == "true" && -x "$here/setup-qwen-tts.sh" ]]; then
-      "$here/setup-qwen-tts.sh" --ace-url "$ace_url"
-    elif [[ "$tts_prompt" == "true" && -t 0 && -x "$here/setup-qwen-tts.sh" ]]; then
-      read -r -p "ACE prefers English device speech without Kokoro. Switch to optional Qwen3-TTS (Serena, ~860 MB)? [y/N] " reply || reply=""
-      if [[ "$reply" =~ ^[Yy]$ ]]; then
-        "$here/setup-qwen-tts.sh" --ace-url "$ace_url"
-      fi
-    fi
-    echo "Open $ace_url/ in your browser."
-    echo "For Android, open $ace_url/?setup=phone for router, firewall and pairing guidance."
-    exit 0
+voice_json=$(curl -fsS --max-time 2 "$ace_url/api/voice/config" 2>/dev/null || true)
+detected_ep=$(sed -n 's/.*"tts_endpoint":"\([^"]*\)".*/\1/p' <<<"$voice_json")
+if [[ -n "$detected_ep" ]]; then
+  echo "Local TTS ready: $detected_ep"
+elif [[ "$with_qwen_tts" == "true" && -x "$here/setup-qwen-tts.sh" ]]; then
+  "$here/setup-qwen-tts.sh" --ace-url "$ace_url"
+elif [[ "$tts_prompt" == "true" && -t 0 && -x "$here/setup-qwen-tts.sh" ]]; then
+  read -r -p "ACE prefers English device speech without Kokoro. Switch to optional Qwen3-TTS (Serena, ~860 MB)? [y/N] " reply || reply=""
+  if [[ "$reply" =~ ^[Yy]$ ]]; then
+    "$here/setup-qwen-tts.sh" --ace-url "$ace_url"
   fi
-  sleep 0.25
-done
-echo "Could not start ACE. Run journalctl --user -u ace-controller.service -n 30" >&2
-exit 1
+fi
+echo "Open $ace_url/ in your browser."
+echo "For Android, open $ace_url/?setup=phone for router, firewall and pairing guidance."
