@@ -481,7 +481,7 @@ fn parse_hermes_models(config_yaml: &str, cache_json: &str) -> Vec<String> {
 
 const REPLY_HINT: &str = "[ACE replies] Lead with the answer or next step. Skip routine skill and tool introductions, even if earlier replies used them. Keep disclosures brief, put work first, and always surface blockers or approval requests.";
 
-const ACE_UI_HINT: &str = "[ACE UI] For clarifying questions, plans, decisions, findings, or status cards, you may emit a fenced ```ace-ui JSON block (kind: \"clarify\"|\"plan\"|\"decision\"|\"findings\"|\"card\"; \"loop_launch\" for loops).";
+const ACE_UI_HINT: &str = "[ACE UI] For clarifying questions, plans, decisions, findings, or status cards, you may emit a fenced ```ace-ui JSON block (kind: \"clarify\"|\"plan\"|\"decision\"|\"findings\"|\"card\"; \"loop_launch\" for loops; decision options use name/summary).";
 
 pub const DICTATION_HINT: &str = "[ACE dictation] Speech-to-text input: use context to interpret likely misheard words and ask before acting on consequential ambiguity (names, numbers, paths, commands).";
 

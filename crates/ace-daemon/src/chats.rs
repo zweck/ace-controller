@@ -2519,6 +2519,30 @@ fn asks_for_input(text: &str) -> bool {
         })
 }
 
+fn decision_option_name(opt: &Value) -> Option<&str> {
+    opt.as_str()
+        .or_else(|| opt["name"].as_str())
+        .or_else(|| opt["title"].as_str())
+        .or_else(|| opt["label"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn decision_option_summary<'a>(
+    opt: &'a Value,
+    block: &'a Value,
+    allow_recommended: bool,
+) -> Option<&'a str> {
+    let non_empty = |v: &'a Value| v.as_str().map(str::trim).filter(|s| !s.is_empty());
+    if allow_recommended
+        && let Some(s) = non_empty(&opt["recommended_summary"])
+            .or_else(|| non_empty(&block["recommended_summary"]))
+    {
+        return Some(s);
+    }
+    non_empty(&opt["summary"]).or_else(|| non_empty(&opt["description"]))
+}
+
 fn extract_pending_clarification(
     reply_text: &str,
     message_id: i64,
@@ -2547,13 +2571,7 @@ fn extract_pending_clarification(
             } else {
                 recommended_option(options)?
             };
-            let name = best["name"]
-                .as_str()
-                .or_else(|| best["title"].as_str())?
-                .trim();
-            if name.is_empty() {
-                return None;
-            }
+            let name = decision_option_name(best)?;
             if is_approval_card {
                 let title = block["title"].as_str()?.trim();
                 if title.is_empty() {
@@ -2561,12 +2579,7 @@ fn extract_pending_clarification(
                 }
                 // Derive the approval continuation strictly from the visible card,
                 // never from hidden button prompts.
-                let summary = best["recommended_summary"]
-                    .as_str()
-                    .filter(|s| best["recommended"] == true && !s.is_empty())
-                    .or_else(|| best["summary"].as_str())
-                    .unwrap_or("")
-                    .trim();
+                let summary = decision_option_summary(best, block, true).unwrap_or("");
                 let any_opt_approval = options.iter().any(|o| o["requires_approval"] == true);
                 let approved = best["requires_approval"] == true
                     || (block["requires_approval"] == true && !any_opt_approval);
@@ -2587,11 +2600,7 @@ fn extract_pending_clarification(
             }
             // The button prompt can contain extra instructions. Only resume
             // with the choice and action the user could see during the timer.
-            let action = best["recommended_summary"]
-                .as_str()
-                .or_else(|| best["summary"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let action = decision_option_summary(best, block, best["recommended"] == true);
             let (answer, summary) = match action {
                 Some(action) => (format!("go with {name}. {action}"), action.to_owned()),
                 None => (format!("go with {name}."), name.to_owned()),
@@ -7447,6 +7456,19 @@ esac
         ] {
             assert!(extract_pending_clarification(&rejected, 7, 15, now).is_none());
         }
+
+        // Alias fields (`label`/`description` and card-level `recommended_summary`) also arm cleanly.
+        let alias_card = r#"```ace-ui
+{"kind":"decision","requires_approval":true,"title":"Screen prompts?","recommended_summary":"Lease GPU briefly","options":[{"label":"Screen now","description":"Run 8 calls","recommended":true},{"label":"Skip","description":"Stay on CPU"}]}
+```"#;
+        let alias = extract_pending_clarification(alias_card, 8, 15, now).unwrap();
+        assert!(alias.approved);
+        assert_eq!(alias.summary, "Lease GPU briefly");
+        assert!(
+            alias
+                .recommended_answer
+                .contains("Screen prompts?\nScreen now\nLease GPU briefly")
+        );
     }
 
     #[test]

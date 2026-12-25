@@ -1525,14 +1525,15 @@ function renderTaskApproval() {
     const actions = text("div", "", "subagent-approval-actions");
     const pickKey = "ace.genui.pick." + latest.id;
     for (const opt of spec.options) {
-      const name = String(opt?.name || opt?.title || "Option");
-      const btn = text("button", name, "genui-btn" + (opt.recommended ? " genui-primary" : ""));
+      const name = decisionOptionName(opt);
+      const recommended = Boolean(opt && typeof opt === "object" && opt.recommended);
+      const btn = text("button", name, "genui-btn" + (recommended ? " genui-primary" : ""));
       btn.type = "button";
       btn.disabled = !live || !!sending;
       btn.setAttribute("aria-label", "Choose " + name);
       btn.onclick = async (event) => {
         if (!event.isTrusted || pendingDecisions.has(latest.id) || current?.id !== latest.chat_id) return;
-        await submitMessage(opt.prompt || `Go with ${name}.`, {
+        await submitMessage(opt?.prompt || `Go with ${name}.`, {
           taskId: latest.task_id,
           answerTo: latest.id,
           decision: { chatId: latest.chat_id, name },
@@ -2592,6 +2593,29 @@ function renderPlanCard(spec, msg) {
   return card;
 }
 
+function decisionOptionName(opt) {
+  if (typeof opt === "string") {
+    const s = opt.trim();
+    return s || "Option";
+  }
+  for (const key of ["name", "title", "label"]) {
+    const val = opt?.[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return "Option";
+}
+
+function decisionOptionSummary(opt, spec) {
+  if (!opt || typeof opt !== "object") return "";
+  const candidates = opt.recommended
+    ? [opt.recommended_summary, spec?.recommended_summary, opt.summary, opt.description]
+    : [opt.summary, opt.description];
+  for (const val of candidates) {
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return "";
+}
+
 function renderDecisionCard(spec, msg) {
   const pickKey = "ace.genui.pick." + msg.id;
   const opts = Array.isArray(spec.options) ? spec.options : [];
@@ -2689,9 +2713,10 @@ function renderDecisionCard(spec, msg) {
   const grid = text("div", "", "genui-dec-grid");
   const sharedActions = compact && !closed ? text("div", "", "genui-actions genui-dec-actions") : null;
   for (const opt of opts) {
-    const name = String(opt?.name || opt?.title || "Option");
-    const summary = (opt.recommended && opt.recommended_summary) || opt.summary;
-    const isSimpleAction = compact && !closed && !summary && !opt.recommended;
+    const name = decisionOptionName(opt);
+    const summary = decisionOptionSummary(opt, spec);
+    const recommended = Boolean(opt && typeof opt === "object" && opt.recommended);
+    const isSimpleAction = compact && !closed && !summary && !recommended;
     const box = text(
       "div",
       "",
@@ -2699,24 +2724,24 @@ function renderDecisionCard(spec, msg) {
     );
     const top = text("div", "", "genui-dec-top");
     top.append(text("strong", name));
-    if (opt.recommended) top.append(text("span", "Recommended", "genui-rec"));
+    if (recommended) top.append(text("span", "Recommended", "genui-rec"));
     box.append(top);
     if (summary && (!spec.summary || String(summary).trim() !== String(spec.summary).trim())) {
       box.append(text("p", String(summary), "genui-step-detail"));
     }
-    if (Array.isArray(opt.pros) && opt.pros.length) {
+    if (Array.isArray(opt?.pros) && opt.pros.length) {
       for (const p of opt.pros.slice(0, 4)) box.append(text("div", "+ " + String(p), "genui-pro"));
     }
-    if (Array.isArray(opt.cons) && opt.cons.length) {
+    if (Array.isArray(opt?.cons) && opt.cons.length) {
       for (const c of opt.cons.slice(0, 4)) box.append(text("div", "− " + String(c), "genui-con"));
     }
     if (!closed) {
-      const btn = text("button", name, "genui-btn" + (opt.recommended ? " genui-primary" : ""));
+      const btn = text("button", name, "genui-btn" + (recommended ? " genui-primary" : ""));
       btn.type = "button";
       btn.setAttribute("aria-label", "Choose " + name);
       btn.onclick = async () => {
         if (pendingDecisions.has(msg.id) || current?.id !== msg.chat_id) return;
-        await submitMessage(opt.prompt || `Go with ${name}.`, {
+        await submitMessage(opt?.prompt || `Go with ${name}.`, {
           taskId: msg.task_id,
           answerTo: msg.id,
           decision: { chatId: msg.chat_id, name },

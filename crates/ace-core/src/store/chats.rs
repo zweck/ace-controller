@@ -86,14 +86,22 @@ fn summarize_ace_ui_block(raw_json: &str, include_options: bool) -> Option<Strin
                         .iter()
                         .take(6)
                         .filter_map(|o| {
-                            let name = o["name"]
+                            let name = o
                                 .as_str()
+                                .or_else(|| o["name"].as_str())
                                 .or_else(|| o["title"].as_str())
+                                .or_else(|| o["label"].as_str())
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())?;
                             let summary = o["recommended_summary"]
                                 .as_str()
+                                .or_else(|| {
+                                    (o["recommended"] == true)
+                                        .then(|| v["recommended_summary"].as_str())
+                                        .flatten()
+                                })
                                 .or_else(|| o["summary"].as_str())
+                                .or_else(|| o["description"].as_str())
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty());
                             Some(match summary {
@@ -4620,6 +4628,16 @@ mod tests {
             ctx.contains(
                 "[UI decision: Install on Fold? — options: Install now (Fold only); Skip]"
             )
+        );
+        // Decision alias fields (`label`, `description`, card-level `recommended_summary`) also compact cleanly.
+        let alias_summary = summarize_ace_ui_block(
+            r#"{"kind":"decision","title":"Next step","recommended_summary":"Lease GPU briefly","options":[{"label":"Screen now","description":"Run 8 calls","recommended":true},{"label":"Skip","description":"Stay on CPU"}]}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            alias_summary,
+            "[UI decision: Next step — options: Screen now (Lease GPU briefly); Skip (Stay on CPU)]"
         );
         assert!(!ctx.contains("SECRET_NEW_PROMPT"));
         assert!(!ctx.contains("```ace-ui"));

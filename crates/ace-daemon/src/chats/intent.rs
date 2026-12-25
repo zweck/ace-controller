@@ -89,10 +89,15 @@ impl Choices {
                     let options = &card[if decision { "options" } else { "actions" }];
                     for opt in options.as_array().into_iter().flatten() {
                         let name = if decision {
-                            opt["name"].as_str().or_else(|| opt["title"].as_str())
+                            opt.as_str()
+                                .or_else(|| opt["name"].as_str())
+                                .or_else(|| opt["title"].as_str())
+                                .or_else(|| opt["label"].as_str())
                         } else {
                             opt["label"].as_str()
-                        };
+                        }
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                         let Some(name) = name else { continue };
                         let matches = match opt["prompt"].as_str() {
                             Some(prompt) => prompt.trim() == request,
@@ -214,6 +219,10 @@ mod tests {
         for (card, request) in [
             (
                 json!({"kind":"decision","title":"Format","options":[{"name":"Compact"},{"name":"Long","recommended":true}]}),
+                "Go with Compact.",
+            ),
+            (
+                json!({"kind":"decision","title":"Format","options":[{"label":"Compact","description":"Tight"},{"label":"Long","recommended":true}]}),
                 "Go with Compact.",
             ),
             (
