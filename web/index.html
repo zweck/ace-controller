@@ -125,6 +125,7 @@
                     title="Add workspace"
                   ></button>
                 </div>
+                <p class="form-error" role="alert" id="spaceOrderIssue"></p>
                 <div id="spaces"></div>
                 <details id="hiddenWorkspaces" hidden>
                   <summary>Hidden workspaces <span id="hiddenSpaceCount"></span></summary>
@@ -724,6 +725,10 @@
                     </div>
                   </div>
                 </div>
+                <button type="button" class="voice-mode-act" id="voiceModeMute" aria-pressed="false" aria-label="Mute microphone">
+                  <span data-icon="mic"></span><span data-icon="micOff"></span>
+                  <span id="voiceMuteLabel">Mute</span>
+                </button>
                 <button type="button" class="voice-mode-act voice-mode-pause" id="voiceModePause" hidden>Pause</button>
                 <button type="button" class="voice-mode-act" id="voiceModeAction">Speak</button>
                 <button
@@ -746,6 +751,15 @@
 
               <div id="heartbeats" hidden aria-label="Heartbeats in this chat"></div>
               <form id="composer" class="chat-glass">
+                <div id="webOffline" hidden>
+                  <div role="status" id="webOfflineStatus">
+                    <strong>Offline</strong> · Reconnecting…
+                    <span>Keep writing. Send when connected.</span>
+                  </div>
+                  <button type="button" id="offlineDetails" aria-haspopup="dialog" aria-controls="peerDialog">
+                    Details<span data-icon="chevronRight"></span>
+                  </button>
+                </div>
                 <button type="button" id="taskRecipient" hidden title="Return to the main chat">
                   <span data-icon="branch"></span><span id="taskRecipientLabel"></span><span data-icon="close"></span>
                 </button>
@@ -1012,6 +1026,36 @@
                   <button type="button" class="btn" id="hostRename">Rename</button>
                 </div>
                 <button type="button" class="btn" id="showInstall" hidden>Add ACE to Home Screen</button>
+                <details class="glass-card settings-disclosure" id="webCard" hidden>
+                  <summary>
+                    <span class="disc-title"><span data-icon="phone"></span>ACE Web</span>
+                    <span class="disc-meta" id="webStatus" role="status"></span>
+                    <span class="disc-chev" data-icon="down"></span>
+                  </summary>
+                  <div class="disc-body">
+                    <p class="card-sub" id="webOrigin"></p>
+                    <p class="card-sub" id="webNetwork"></p>
+                    <details id="webTrouble">
+                      <summary>Having trouble connecting?</summary>
+                      <p class="card-sub">Use the same private Wi-Fi and avoid guest networks that isolate devices. On Android, check the site’s local network permission and the browser’s Nearby devices permission.</p>
+                      <p class="card-sub">Check whether your computer accepts UDP from the phone. If access is limited to specific ports, see “LAN-only mode” in the setup guide. You don’t need router port forwarding.</p>
+                    </details>
+                    <p class="card-sub">Connect both devices to the same local network. Pair only a device you trust. It can read files and run commands on this computer.</p>
+                    <div class="btn-row">
+                      <button class="btn primary" type="button" id="webInvite">Create QR code</button>
+                      <button class="btn" type="button" id="webHide" hidden>Hide code</button>
+                      <button class="btn" type="button" id="webCancel" hidden>Cancel code</button>
+                    </div>
+                    <p class="card-sub" id="webPending" hidden>Hiding a code keeps it valid. Cancel it or create a new one to stop pairing.</p>
+                    <div class="qr-wrap" id="webQr" hidden>
+                      <div id="webCode" role="img" aria-label="One-time ACE Web pairing QR code"></div>
+                      <span>Single use · expires in 5 minutes</span>
+                      <div id="webCopy"></div>
+                      <p class="card-sub">Scan with your phone’s camera, check the address above and tap Pair device. Once ACE loads over WebRTC, choose Add to Home screen → Install in Chrome.</p>
+                    </div>
+                    <p class="form-error" id="webIssue" role="alert"></p>
+                  </div>
+                </details>
                 <details class="glass-card settings-disclosure" id="pwaCard" hidden>
                   <summary>
                     <span class="disc-title"><span data-icon="phone"></span>Connect an iPhone or iPad</span>
@@ -1175,6 +1219,7 @@
                     This app verifies your computer’s identity before connecting. Chats and controls use one
                     encrypted connection without a relay.
                   </p>
+                  <button type="button" class="btn" id="forgetWeb" hidden>Forget pairing</button>
                 </div>
 
                 <div class="glass-card">
@@ -1590,9 +1635,12 @@
         </div>
       </form>
     </dialog>
-    <dialog id="peerDialog">
+    <dialog id="peerDialog" aria-labelledby="peerTitle">
       <div class="peer-warning">
-        <h2>P2P unavailable</h2>
+        <div class="card-head">
+          <h2 id="peerTitle">P2P unavailable</h2>
+          <button type="button" id="closePeerDetails" class="icon-button" data-close data-icon="close" aria-label="Close connection details" hidden></button>
+        </div>
         <p id="peerError"></p>
         <p class="card-sub">Your draft is saved. You can stay on this connection or choose another one.</p>
         <div class="btn-row">

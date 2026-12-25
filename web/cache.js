@@ -1,3 +1,4 @@
+import { sharedWeb } from "./web-link.js";
 // Lightweight, fail-safe IndexedDB cache scoped per host/origin so contexts,
 // workspace lists, catalog metadata and provider models load instantaneously
 // without redundant WebRTC / Direct TLS round-trips.
@@ -20,6 +21,9 @@ function scopedKey(key) {
 }
 
 function openDb() {
+  // The shared origin must never persist transcripts or workspace metadata.
+  // Local drafts and the device key have their own per-pairing storage.
+  if (sharedWeb) return Promise.resolve(null);
   if (dbPromise) return dbPromise;
   if (typeof indexedDB === "undefined") {
     dbPromise = Promise.resolve(null);
@@ -108,6 +112,7 @@ async function flushWrite(full) {
 }
 
 export function cacheSet(key, value, { group = "meta", maxGroupItems = 0, delayMs = 40 } = {}) {
+  if (sharedWeb) return;
   const full = scopedKey(key);
   const existing = pendingWrites.get(full);
   if (existing) clearTimeout(existing.timer);

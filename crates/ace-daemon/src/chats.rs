@@ -1,10 +1,12 @@
 #[cfg(unix)]
 pub(crate) mod browser;
 mod intent;
+pub(crate) mod limits;
 mod permissions;
 mod routing;
 pub(crate) mod schedules;
 pub(crate) mod subagent_approvals;
+mod targets;
 use crate::catalog;
 use crate::state::AppState;
 use ace_agents::chat as cli;
@@ -47,6 +49,8 @@ struct Task {
     launcher: Option<cli::Launcher>,
     orchestrator_target: ChatTarget,
     orchestrator_launcher: Option<cli::Launcher>,
+    dynamic_target: bool,
+    orchestrator_hops: u8,
     text: String,
     dictated: bool,
     instructions: String,
@@ -63,6 +67,10 @@ impl Task {
         self.text.push_str(&newer.text);
         self.dictated |= newer.dictated;
         self.reply = newer.reply;
+        self.target = newer.target;
+        self.launcher = newer.launcher;
+        self.dynamic_target |= newer.dynamic_target;
+        self.orchestrator_hops = self.orchestrator_hops.max(newer.orchestrator_hops);
         self.instructions = newer.instructions;
         self.turn_instructions = newer.turn_instructions;
         if !newer.parallel_context.is_empty() {
@@ -70,6 +78,13 @@ impl Task {
         }
         self.assume_intent = newer.assume_intent;
     }
+}
+#[derive(Default, Clone)]
+pub(super) struct RunContext {
+    pub instructions: String,
+    pub turn_instructions: String,
+    pub parallel_context: String,
+    pub assume_intent: bool,
 }
 // Keep the original selection through handoffs and adjustments, even if the
 // schedule is edited or deleted while this occurrence is running.
@@ -98,12 +113,16 @@ pub struct Run {
     target: ChatTarget,
     orchestrator_target: ChatTarget,
     orchestrator_launcher: Option<cli::Launcher>,
+    dynamic_target: bool,
+    context: RunContext,
     dir: PathBuf,
     orchestrator_queries: u8,
+    orchestrator_hops: u8,
     subject: String,
     pub(crate) cancel: Option<oneshot::Sender<()>>,
     stop_signal: watch::Sender<bool>,
     idle_paused: watch::Sender<bool>,
+    restart_signal: watch::Sender<bool>,
     updates: mpsc::Sender<()>,
     // The agent may still be starting or acknowledging a previous change.
     // Keep one editable update per task, without delaying a ready agent.
@@ -131,12 +150,23 @@ impl Run {
     }
 
     fn adjust(&mut self, task: Task, countdown_cancelled: bool) {
+        let switching_target = task.target != self.target;
         self.request.send_replace(task.request_id);
         self.message = task.reply;
         self.countdown_cancelled = countdown_cancelled;
         self.adjustment = Some((task.reply, AdjustmentStatus::Queued));
         self.activity = None;
         self.checking = false;
+        self.context = RunContext {
+            instructions: task.instructions.clone(),
+            turn_instructions: task.turn_instructions.clone(),
+            parallel_context: if task.parallel_context.is_empty() {
+                self.context.parallel_context.clone()
+            } else {
+                task.parallel_context.clone()
+            },
+            assume_intent: task.assume_intent,
+        };
         self.invalidate_consultations();
         self.orchestrator_queries = 0;
         self.subject = task_subject(
@@ -150,11 +180,21 @@ impl Run {
             // If the provider just exited, its finalizer handles the change.
             let _ = self.updates.try_send(());
         }
+        if switching_target {
+            let _ = self.restart_signal.send(true);
+        }
     }
 
-    fn take_update(&mut self) -> anyhow::Result<String> {
+    fn take_update(&mut self) -> anyhow::Result<Option<String>> {
         anyhow::ensure!(self.cancel.is_some(), "Task stopped");
         anyhow::ensure!(self.in_flight.is_none(), "Adjustment already in flight");
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.target != self.target)
+        {
+            return Ok(None);
+        }
         let task = self
             .pending
             .take()
@@ -167,7 +207,7 @@ impl Run {
         update.push_str("User adjustment to the current task. Preserve work already done and apply this change now.\n");
         update.push_str(&task.text);
         self.in_flight = Some(task);
-        Ok(update)
+        Ok(Some(update))
     }
 
     fn unacknowledged(&mut self) -> Option<Task> {
@@ -289,6 +329,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         .route("/api/chats/{id}/move", post(move_scratch))
         .route("/api/chats/{id}/messages", get(history).post(send))
+        .route("/api/chats/{id}/voice", post(voice_turn))
         .route("/api/chats/{id}/tasks", get(context_tasks))
         .route(
             "/api/chats/{id}/read",
@@ -1461,12 +1502,17 @@ async fn orchestrator_query(
         chat_title,
         orch_target,
         orch_launcher,
+        baseline_target,
+        pinned_agent,
+        run_context,
+        request_id,
         dir,
         subject,
         message_id,
         mut stop_rx,
         active_tasks,
         queries_remaining,
+        orchestrator_hops,
     ) = {
         let mut runs = s.chat_runs.lock();
         let chat = find(&s, id)?;
@@ -1510,15 +1556,20 @@ async fn orchestrator_query(
         run.orchestrator_queries += 1;
         let remaining = MAX_ORCHESTRATOR_QUERIES - run.orchestrator_queries;
         (
-            chat.title,
+            chat.title.clone(),
             run.orchestrator_target.clone(),
             run.orchestrator_launcher.clone(),
+            chat.effective_subagent_target().clone(),
+            run.pinned_agent(),
+            run.context.clone(),
+            *run.request.borrow(),
             run.dir.clone(),
             run.subject.clone(),
             run.message,
             run.stop_signal.subscribe(),
             active_tasks,
             remaining,
+            run.orchestrator_hops,
         )
     };
     if req.approval
@@ -1548,16 +1599,29 @@ async fn orchestrator_query(
             "The orchestrator agent is no longer available on this host.",
         ));
     }
+    let baseline_launcher = if baseline_target == orch_target {
+        orch_launcher.clone()
+    } else {
+        installed(&s, &baseline_target).ok().flatten()
+    };
+    let targets_hint = (!pinned_agent && orchestrator_hops < MAX_ORCHESTRATOR_HOPS)
+        .then(|| targets::available_targets_hint(&s, &baseline_target, baseline_launcher.as_ref()))
+        .flatten();
+    let switch_marker = targets_hint
+        .as_ref()
+        .map(|_| format!("[[ACE_ORCH_SWITCH_{}]]", Uuid::new_v4().simple()));
     let history = s.store.context(id).map_err(internal)?;
     let escalate_marker = format!("[[ACE_ORCH_ESCALATE_{}]]", Uuid::new_v4().simple());
-    let prompt = cli::orchestrator_query_prompt(
+    let prompt = cli::orchestrator_query_prompt_with_switch(
         &history,
         &active_tasks,
         &subject,
         question,
         &escalate_marker,
+        switch_marker.as_deref(),
+        targets_hint.as_deref(),
     );
-    let reply = run_orchestrator_consultation(
+    let reply = match run_orchestrator_consultation(
         &s,
         OrchestratorContext {
             chat_id: id,
@@ -1572,12 +1636,24 @@ async fn orchestrator_query(
         &mut stop_rx,
     )
     .await
-    .map_err(|e| {
-        err(
-            StatusCode::BAD_GATEWAY,
-            format!("Orchestrator query failed: {e}"),
-        )
-    })?;
+    {
+        Ok(reply) => {
+            if reply.as_ref().is_some_and(|r| !r.trim().is_empty()) {
+                s.target_limits.clear(&orch_target);
+            }
+            reply
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if let Some(info) = limits::classify_limit_error(Some(&msg), None) {
+                s.target_limits.record(&orch_target, &info);
+            }
+            return Err(err(
+                StatusCode::BAD_GATEWAY,
+                format!("Orchestrator query failed: {msg}"),
+            ));
+        }
+    };
     let Some(raw) = reply.filter(|_| {
         s.chat_runs
             .lock()
@@ -1605,6 +1681,134 @@ async fn orchestrator_query(
             &req,
             question,
             Some("Main agent returned no answer and escalated this to you.".to_string()),
+            &orch_target,
+            queries_remaining,
+        );
+    }
+    if let Some(ref marker) = switch_marker
+        && let Some(rest) = trimmed.strip_prefix(marker)
+    {
+        if !pinned_agent
+            && orchestrator_hops < MAX_ORCHESTRATOR_HOPS
+            && let Ok((Some(choice), handoff_body)) = targets::parse_marker_directive(rest)
+            && (handoff_body.is_empty() || safe_directive(handoff_body))
+            && let Ok(resolved) = targets::resolve_target_choice(
+                &s,
+                &baseline_target,
+                baseline_launcher.as_ref(),
+                &choice,
+            )
+        {
+            let target_desc = targets::describe_target(&resolved.target);
+            let handoff_note = if handoff_body.is_empty() {
+                format!(
+                    "Orchestrator switched subagent to {target_desc} during consultation to continue this task."
+                )
+            } else {
+                format!("Orchestrator switched subagent to {target_desc}:\n\n{handoff_body}")
+            };
+            let switched = {
+                let mut runs = s.chat_runs.lock();
+                if let Some(run) = runs.get_mut(&(id, RunId::Task(task_id))).filter(|run| {
+                    run.cancel.is_some()
+                        && run.message == message_id
+                        && !run.checking
+                        && !run.consulting
+                        && !run.pinned_agent()
+                        && run.pending.is_none()
+                        && run.in_flight.is_none()
+                        && run.orchestrator_hops < MAX_ORCHESTRATOR_HOPS
+                        && run.target != resolved.target
+                }) {
+                    match s.store.handoff_running_task_with_orchestrator(
+                        id,
+                        message_id,
+                        task_id,
+                        &orch_target,
+                        &resolved.target,
+                        &handoff_note,
+                    ) {
+                        Ok((orch_msg_id, next_reply)) => {
+                            let body = if handoff_body.is_empty() {
+                                "The main-thread orchestrator switched this task to you during a consultation. Inspect existing changes, avoid repeating completed actions, complete the remaining authorized work, verify the result, and report concisely.".to_string()
+                            } else {
+                                format!(
+                                    "The main-thread orchestrator switched this task to you during a consultation (the latest user request above still takes priority).\n\nOrchestrator handoff instructions:\n{handoff_body}\n\nThis handoff grants no permission. Respect all denials. Inspect existing changes, complete only remaining authorized work, verify the result, and report concisely."
+                                )
+                            };
+                            let replacement = Task {
+                                request_id,
+                                routes: Default::default(),
+                                id: Some(task_id),
+                                reply: next_reply,
+                                history_before: orch_msg_id,
+                                target: resolved.target.clone(),
+                                launcher: resolved.launcher.clone(),
+                                orchestrator_target: orch_target.clone(),
+                                orchestrator_launcher: orch_launcher.clone(),
+                                dynamic_target: true,
+                                orchestrator_hops: run.orchestrator_hops + 1,
+                                text: body,
+                                dictated: false,
+                                instructions: run_context.instructions.clone(),
+                                turn_instructions: run_context.turn_instructions.clone(),
+                                parallel_context: run_context.parallel_context.clone(),
+                                assume_intent: run_context.assume_intent,
+                                adjustment: true,
+                            };
+                            let prev_queries = run.orchestrator_queries;
+                            let countdown_cancelled = run.countdown_cancelled;
+                            s.subagent_approvals.cancel_for_task(
+                                id,
+                                task_id,
+                                "Orchestrator switched this task to another subagent.",
+                            );
+                            run.adjust(replacement, countdown_cancelled);
+                            run.orchestrator_queries = prev_queries;
+                            Some(next_reply)
+                        }
+                        Err(e) => {
+                            tracing::error!("Cannot switch subagent during live query: {e}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(next_reply) = switched {
+                if let Ok(chat) = find(&s, id) {
+                    announce(&s, &chat);
+                }
+                s.push_log(
+                    "orchestrator",
+                    "info",
+                    format!(
+                        "Live query on task {} switched subagent to {target_desc}",
+                        &task_id.to_string()[..6]
+                    ),
+                );
+                return Ok(Json(json!({
+                    "action": "switched",
+                    "target": resolved.target,
+                    "message_id": next_reply,
+                    "orchestrator_target": orch_target,
+                    "queries_remaining": queries_remaining,
+                })));
+            }
+        }
+        return escalate_live_query(
+            &s,
+            id,
+            task_id,
+            message_id,
+            &chat_title,
+            &req,
+            question,
+            Some(
+                "Main agent could not switch subagents safely and escalated this to you."
+                    .to_string(),
+            ),
             &orch_target,
             queries_remaining,
         );
@@ -2813,8 +3017,19 @@ async fn send(
     Ok(Json(result))
 }
 
+async fn voice_turn(
+    State(s): App,
+    Path(id): Path<Uuid>,
+    Json(mut req): Json<Send>,
+) -> Result<Json<Value>, Error> {
+    req.dictated = true;
+    let result = dispatch_locked(s.clone(), id, req, Origin::Voice, &mut s.chat_runs.lock())?;
+    Ok(Json(result))
+}
+
 enum Origin<'a> {
     User,
+    Voice,
     Clarification { approved: bool },
     Schedule(&'a ace_core::store::Schedule),
 }
@@ -2831,7 +3046,7 @@ fn dispatch_locked(
     origin: Origin<'_>,
     runs: &mut Workers,
 ) -> Result<Value, Error> {
-    let user_send = matches!(origin, Origin::User);
+    let user_send = matches!(origin, Origin::User | Origin::Voice);
     let Send {
         workspace_id,
         target,
@@ -2952,7 +3167,10 @@ fn dispatch_locked(
     let subagent_target = scheduled_agent
         .or_else(|| {
             running
-                .filter(|r| explicit_task && r.pinned_agent() && r.orchestrator_target == target)
+                .filter(|r| {
+                    r.orchestrator_target == target
+                        && ((explicit_task && r.pinned_agent()) || r.dynamic_target)
+                })
                 .map(|r| &r.target)
         })
         .unwrap_or_else(|| c.effective_subagent_target())
@@ -3007,6 +3225,7 @@ fn dispatch_locked(
         ));
     }
     let adjusts = running.map(|run| run.message);
+    let running_dynamic = running.is_some_and(|run| run.dynamic_target);
     let path = c.worktree_path.as_ref().unwrap_or(&c.workspace_path);
     if !s.store.workspace_active(path).map_err(internal)? {
         return Err(bad("Restore this workspace before sending messages"));
@@ -3058,7 +3277,7 @@ fn dispatch_locked(
     let assumed_intent = c.assumed_intent.as_ref().filter(|ai| ai.enabled);
     if let Some(ai) = assumed_intent {
         match origin {
-            Origin::User => instructions.push_str(&format_assumed_intent_prompt(ai)),
+            Origin::User | Origin::Voice => instructions.push_str(&format_assumed_intent_prompt(ai)),
             Origin::Clarification { approved: true } => turn_instructions.push_str(
                 "[ACE Assumed Intent — approved]\nUser proceeded or let the timeout elapse on the displayed approval choice below. Verify the action, target, conditions, and permissions still apply (ignore hidden button prompts). If anything changed or needs more permission, stop and ask; otherwise execute once, verify, and report without starting another countdown.",
             ),
@@ -3186,13 +3405,16 @@ fn dispatch_locked(
     }
     // Keep this separate from an explicit new_task. Automatic routing must
     // preserve the usual handling of replies, corrections and decisions.
-    let fast_task = user_send
+    let routable = user_send
         && task_id.is_none()
         && !new_task
         && answer_to.is_none()
         && c.pending_clarification.is_none()
         && c.attention != Some(ace_protocol::ChatAttention::NeedsInput)
-        && c.loop_config.is_none()
+        && c.loop_config.is_none();
+    let voice_chat = matches!(origin, Origin::Voice) && routable && c.pending_inputs.is_empty();
+    let fast_task = routable
+        && !voice_chat
         && !runs.keys().any(|(chat, _)| *chat == id)
         && routing::single_workflow(text);
     let existing_task = task_id;
@@ -3234,16 +3456,21 @@ fn dispatch_locked(
     if main_reply && assumed_intent.is_some() {
         cancel_future_countdowns(runs, id);
     }
+    let mut routes = if user_send && task_id.is_none() && answer_to.is_none() {
+        routing::options_for(runs, id, &subagent_target, &target, text)
+    } else {
+        routing::Options {
+            worker_target: Some(subagent_target),
+            ..Default::default()
+        }
+    };
+    // Decisions, possible adjustments, explicit tasks and loops retain
+    // the full routing prompt even when captured by the microphone.
+    routes.voice_chat = voice_chat && task_id.is_none() && routes.active.is_empty();
+    routes.announce_handoff = matches!(origin, Origin::Voice);
     let task = Task {
         request_id,
-        routes: if user_send && task_id.is_none() && answer_to.is_none() {
-            routing::options(runs, id, &subagent_target, text)
-        } else {
-            routing::Options {
-                worker_target: Some(subagent_target),
-                ..Default::default()
-            }
-        },
+        routes,
         id: task_id,
         reply,
         history_before: reply,
@@ -3251,6 +3478,8 @@ fn dispatch_locked(
         launcher: run_launcher,
         orchestrator_target: target,
         orchestrator_launcher: orch_launcher,
+        dynamic_target: running_dynamic,
+        orchestrator_hops: 0,
         text: text.into(),
         dictated,
         instructions,
@@ -3280,10 +3509,36 @@ fn dispatch_locked(
     }
     let mut result = json!({"message_id":reply});
     if let Some(task) = task_id {
+        if matches!(origin, Origin::Voice) {
+            announce_voice_plan(&s, id, request_id, reply, None, adjusts.is_some());
+        }
         result["task_id"] = json!(task);
         result["adjusts"] = json!(adjusts);
     }
     Ok(result)
+}
+
+fn announce_voice_plan(
+    s: &AppState,
+    chat_id: Uuid,
+    request_id: Uuid,
+    message_id: i64,
+    plan: Option<String>,
+    adjusting: bool,
+) {
+    let text = plan.unwrap_or_else(|| {
+        if adjusting {
+            "I’ve passed your change to the running task.".into()
+        } else {
+            "I’ll take that on in the background.".into()
+        }
+    });
+    let _ = s.events.send(ServerEvent::ChatVoicePlan {
+        chat_id,
+        request_id,
+        message_id,
+        text,
+    });
 }
 
 fn start_task(
@@ -3299,6 +3554,7 @@ fn start_task(
     let (updates, input) = mpsc::channel(1);
     let (stop_signal, _) = watch::channel(false);
     let (idle_paused, _) = watch::channel(false);
+    let (restart_signal, _) = watch::channel(false);
     let key = (id, RunId::for_reply(task.id, task.reply));
     // A replacement is a fresh process. Preserve the original objective and
     // report the restart without implying the old process accepted the change.
@@ -3331,13 +3587,22 @@ fn start_task(
             target: task.target.clone(),
             orchestrator_target: task.orchestrator_target.clone(),
             orchestrator_launcher: task.orchestrator_launcher.clone(),
+            dynamic_target: task.dynamic_target,
+            context: RunContext {
+                instructions: task.instructions.clone(),
+                turn_instructions: task.turn_instructions.clone(),
+                parallel_context: task.parallel_context.clone(),
+                assume_intent: task.assume_intent,
+            },
             dir: dir.clone(),
             orchestrator_queries: 0,
+            orchestrator_hops: task.orchestrator_hops,
             subject,
             adjustment,
             cancel: Some(tx),
             stop_signal,
             idle_paused,
+            restart_signal,
             updates,
             pending: None,
             in_flight: None,
@@ -3360,7 +3625,11 @@ fn route_reply(
     let main_run = runs
         .get(&main)
         .ok_or_else(|| anyhow::anyhow!("Task stopped"))?;
-    let (schedule, countdown_cancelled) = (main_run.schedule, main_run.countdown_cancelled);
+    let (schedule, pinned_agent, countdown_cancelled) = (
+        main_run.schedule,
+        main_run.pinned_agent(),
+        main_run.countdown_cancelled,
+    );
     let chat = find(s, id).map_err(|(_, err)| {
         anyhow::anyhow!("{}", err.0["error"].as_str().unwrap_or("Chat not found"))
     })?;
@@ -3370,7 +3639,7 @@ fn route_reply(
         .take()
         .ok_or_else(|| anyhow::anyhow!("Missing subagent settings."))?;
     // A pinned heartbeat must delegate to the same reviewed agent.
-    let valid_worker = if main_run.pinned_agent() {
+    let valid_worker = if pinned_agent {
         chat.target == task.orchestrator_target && main_run.target == worker_target
     } else {
         chat.effective_subagent_target() == &worker_target
@@ -3391,32 +3660,87 @@ fn route_reply(
             )
         })?
     };
-    let mut scopes = match task.routes.resolve(plan, &task.text)? {
-        routing::Destination::Adjust(worker, expected) => {
-            let run = runs
-                .get_mut(&(id, RunId::Task(worker)))
-                .filter(|r| {
-                    r.message == expected
-                        && r.cancel.is_some()
-                        && (!r.updates.is_closed() || r.consulting)
-                        && r.target == worker_target
-                        && r.pending.is_none()
-                        && r.in_flight.is_none()
-                })
-                .ok_or_else(|| {
-                    anyhow::anyhow!("The task changed during routing. Review it before resending.")
-                })?;
+    // Speak only after the handoff is committed. The generated sentence is
+    // presentation only, never a worker prompt, destination or approval.
+    let (destination, spoken) = if task.routes.voice_chat {
+        (
+            routing::Destination::Tasks(vec![(task.text.as_str(), None)]),
+            Some(routing::voice_plan(plan)?),
+        )
+    } else {
+        (task.routes.resolve(plan, &task.text)?, None)
+    };
+    let mut scopes = match destination {
+        routing::Destination::Adjust {
+            task: worker,
+            message: expected,
+            target: choice,
+        } => {
+            let (current_target, worker_pinned, was_dynamic) = {
+                let run = runs
+                    .get(&(id, RunId::Task(worker)))
+                    .filter(|r| {
+                        r.message == expected
+                            && r.cancel.is_some()
+                            && (!r.updates.is_closed() || r.consulting)
+                            && r.orchestrator_target == task.orchestrator_target
+                            && r.pending.is_none()
+                            && r.in_flight.is_none()
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "The task changed during routing. Review it before resending."
+                        )
+                    })?;
+                (run.target.clone(), run.pinned_agent(), run.dynamic_target)
+            };
+            let (dest_target, dest_launcher, is_dynamic) = if let Some(choice) = choice {
+                anyhow::ensure!(
+                    !worker_pinned && !pinned_agent,
+                    "Pinned scheduled tasks cannot switch agents."
+                );
+                let resolved = targets::resolve_target_choice(
+                    s,
+                    &worker_target,
+                    worker_launcher.as_ref(),
+                    &choice,
+                )?;
+                (resolved.target, resolved.launcher, true)
+            } else {
+                let launcher = if current_target == worker_target {
+                    worker_launcher.clone()
+                } else if current_target == task.orchestrator_target {
+                    task.orchestrator_launcher.clone()
+                } else {
+                    installed(s, &current_target).map_err(|(_, err)| {
+                        anyhow::anyhow!(
+                            "{}",
+                            err.0["error"]
+                                .as_str()
+                                .unwrap_or("Subagent provider unavailable")
+                        )
+                    })?
+                };
+                (current_target, launcher, was_dynamic)
+            };
             s.store.delegate_turn(
                 id,
                 task.reply,
                 &[(worker, &task.text)],
                 Some(expected),
-                Some(&worker_target),
+                Some(&dest_target),
             )?;
+            let run = runs
+                .get_mut(&(id, RunId::Task(worker)))
+                .ok_or_else(|| anyhow::anyhow!("Task stopped"))?;
             task.id = Some(worker);
-            task.target = worker_target;
-            task.launcher = worker_launcher;
+            task.target = dest_target;
+            task.launcher = dest_launcher;
+            task.dynamic_target = is_dynamic;
             task.adjustment = true;
+            if task.routes.announce_handoff {
+                announce_voice_plan(s, id, task.request_id, task.reply, None, true);
+            }
             s.subagent_approvals
                 .cancel_for_task(id, worker, "Task was adjusted by the user.");
             run.adjust(task, countdown_cancelled);
@@ -3426,22 +3750,54 @@ fn route_reply(
         routing::Destination::Tasks(parts) => parts,
     };
     if scopes.len() > routing::capacity(runs, id, true) {
-        scopes = vec![&task.text];
+        let first_choice = scopes.into_iter().next().and_then(|(_, choice)| choice);
+        scopes = vec![(&task.text, first_choice)];
     }
-    let parts = scopes
+    let mut resolved_parts = Vec::with_capacity(scopes.len());
+    for (scope, choice) in &scopes {
+        let (part_target, part_launcher, is_dynamic) = if let Some(choice) = choice {
+            anyhow::ensure!(
+                !pinned_agent,
+                "Pinned scheduled turns cannot override the agent."
+            );
+            let resolved = targets::resolve_target_choice(
+                s,
+                &worker_target,
+                worker_launcher.as_ref(),
+                choice,
+            )?;
+            (resolved.target, resolved.launcher, true)
+        } else {
+            (worker_target.clone(), worker_launcher.clone(), false)
+        };
+        resolved_parts.push((
+            Uuid::new_v4(),
+            *scope,
+            part_target,
+            part_launcher,
+            is_dynamic,
+        ));
+    }
+    let db_parts: Vec<(Uuid, &str, Option<&ChatTarget>)> = resolved_parts
         .iter()
-        .map(|&part| (Uuid::new_v4(), part))
-        .collect::<Vec<_>>();
+        .map(|(worker, scope, part_target, _, _)| (*worker, *scope, Some(part_target)))
+        .collect();
     let replies = s
         .store
-        .delegate_turn(id, task.reply, &parts, None, Some(&worker_target))?;
+        .delegate_turn_with_targets(id, task.reply, &db_parts, None)?;
+    if task.routes.announce_handoff {
+        announce_voice_plan(s, id, task.request_id, task.reply, spoken, false);
+    }
     runs.remove(&main);
-    for (i, ((worker, scope), reply)) in parts.into_iter().zip(replies).enumerate() {
-        let parallel_context = if scopes.len() > 1 {
+    let total = resolved_parts.len();
+    for (i, ((worker, scope, part_target, part_launcher, is_dynamic), reply)) in
+        resolved_parts.into_iter().zip(replies).enumerate()
+    {
+        let parallel_context = if total > 1 {
             let siblings = scopes
                 .iter()
                 .enumerate()
-                .filter_map(|(j, s)| (i != j).then_some(*s))
+                .filter_map(|(j, (s, _))| (i != j).then_some(*s))
                 .collect::<Vec<_>>();
             format!(
                 "[ACE parallel work] Only handle the current user message below. Other subagents own these parts of the same request (context only): {}. Respect shared constraints; do not repeat their work or change their files.",
@@ -3456,10 +3812,12 @@ fn route_reply(
             id: Some(worker),
             reply,
             history_before: task.history_before,
-            target: worker_target.clone(),
-            launcher: worker_launcher.clone(),
+            target: part_target,
+            launcher: part_launcher,
             orchestrator_target: task.orchestrator_target.clone(),
             orchestrator_launcher: task.orchestrator_launcher.clone(),
+            dynamic_target: is_dynamic,
+            orchestrator_hops: 0,
             text: scope.into(),
             dictated: task.dictated,
             instructions: task.instructions.clone(),
@@ -3492,6 +3850,44 @@ enum PassKind {
     },
 }
 
+enum ConsultationPlan {
+    AnswerBlocker {
+        tid: Uuid,
+        chat_title: String,
+        active_tasks: Vec<String>,
+        request: String,
+        targets_hint: Option<String>,
+        pinned_agent: bool,
+        stop_rx: watch::Receiver<bool>,
+    },
+    LimitFallback {
+        tid: Uuid,
+        chat_title: String,
+        active_tasks: Vec<String>,
+        request: String,
+        failed_target_desc: String,
+        failure_error: String,
+        targets_hint: String,
+        stop_rx: watch::Receiver<bool>,
+    },
+}
+
+enum ConsultationOutcome {
+    AnswerBlocker {
+        tid: Uuid,
+        answer_marker: String,
+        pinned_agent: bool,
+        decision: anyhow::Result<Option<String>>,
+    },
+    LimitFallback {
+        tid: Uuid,
+        switch_marker: String,
+        failed_target_desc: String,
+        failure_error: String,
+        decision: anyhow::Result<Option<String>>,
+    },
+}
+
 fn spawn_task(
     s: Arc<AppState>,
     id: Uuid,
@@ -3507,10 +3903,12 @@ fn spawn_task(
             id: task_id,
             reply,
             history_before,
-            target,
-            launcher,
+            mut target,
+            mut launcher,
             orchestrator_target,
             orchestrator_launcher,
+            mut dynamic_target,
+            mut orchestrator_hops,
             text,
             dictated,
             instructions,
@@ -3541,17 +3939,16 @@ fn spawn_task(
         let mut latest_turn_instructions = turn_instructions.clone();
         let mut latest_parallel_context = parallel_context.clone();
         let mut latest_assume_intent = assume_intent;
-        // Different profiles can have different privileges. A separate
-        // reviewer should send remaining work back to the original worker.
-        let separate_reviewer = orchestrator_target != target;
-        let review_target = if separate_reviewer {
-            cli::read_only_target(&orchestrator_target, orchestrator_launcher.as_ref())
-        } else {
-            orchestrator_target.clone()
-        };
-        let mut orchestrator_hops: u8 = 0;
         let mut next = Some((reply, PassKind::Initial, rx, input));
         while let Some((mut message, kind, rx, updates)) = next.take() {
+            // Different profiles can have different privileges. Recompute on each
+            // pass so target switches keep reviewer isolation accurate.
+            let separate_reviewer = orchestrator_target != target;
+            let review_target = if separate_reviewer {
+                cli::read_only_target(&orchestrator_target, orchestrator_launcher.as_ref())
+            } else {
+                orchestrator_target.clone()
+            };
             let mut is_check = matches!(kind, PassKind::Check { .. });
             let send_back_marker = match &kind {
                 PassKind::Check {
@@ -3586,10 +3983,25 @@ fn spawn_task(
                     installed(&s, pass_target).is_ok_and(|now| now.as_ref() == pass_launcher),
                     "Agent changed or became unavailable. Check the selection and retry."
                 );
+                let (idle_paused, restart_rx, pinned_agent) = {
+                    let runs = s.chat_runs.lock();
+                    match runs.get(&key) {
+                        Some(run) => (
+                            Some(run.idle_paused.subscribe()),
+                            Some(run.restart_signal.subscribe()),
+                            run.pinned_agent(),
+                        ),
+                        None => (None, None, false),
+                    }
+                };
                 prompt = match kind {
                     PassKind::Check { prompt: p, .. } | PassKind::Continuation { prompt: p } => p,
                     PassKind::Initial => {
-                        let history = s.store.context_before(id, task_id, latest_history_before)?;
+                        let history = if routes.voice_chat {
+                            s.store.context_before_budget(id, task_id, latest_history_before, 8192)?
+                        } else {
+                            s.store.context_before(id, task_id, latest_history_before)?
+                        };
                         let pref_summary = preferences.summary();
                         let msg = if adjustment {
                             format!("This adjusts your interrupted task. Continue its original goal with the change below. Check the current state first and avoid repeating completed actions.\n\n{latest_request_text}")
@@ -3599,6 +4011,22 @@ fn spawn_task(
                         match &handoff {
                             Some(marker) => {
                                 let subjects = routes.active.iter().map(|r| r.2.as_str()).collect::<Vec<_>>();
+                                let targets_hint = if !pinned_agent {
+                                    let baseline = routes.worker_target.as_ref().unwrap_or(&target);
+                                    let baseline_launcher = if *baseline == target {
+                                        launcher.clone()
+                                    } else {
+                                        installed(&s, baseline).ok().flatten()
+                                    };
+                                    targets::available_targets_hint(
+                                        &s,
+                                        baseline,
+                                        baseline_launcher.as_ref(),
+                                    )
+                                } else {
+                                    None
+                                };
+                                routes.targets_hint = targets_hint.clone();
                                 let notes = [
                                     pref_summary.as_str(),
                                     routes.context.as_str(),
@@ -3611,7 +4039,17 @@ fn spawn_task(
                                     text: &msg,
                                     dictated: latest_dictated,
                                 };
-                                cli::main_prompt(&ctx, marker, &subjects, routes.capacity)
+                                if routes.voice_chat {
+                                    cli::voice_prompt(&ctx, marker)
+                                } else {
+                                    cli::main_prompt_with_targets(
+                                        &ctx,
+                                        marker,
+                                        &subjects,
+                                        routes.capacity,
+                                        targets_hint.as_deref(),
+                                    )
+                                }
                             }
                             None => {
                                 let notes = [
@@ -3632,11 +4070,11 @@ fn spawn_task(
                     }
                 };
                 let state = s.clone();
-                let idle_paused = s
-                    .chat_runs
-                    .lock()
-                    .get(&key)
-                    .map(|run| run.idle_paused.subscribe());
+                let voice_target = if routes.voice_chat {
+                    cli::voice_target(pass_target, pass_launcher).await
+                } else {
+                    None
+                };
                 cli::run(
                     cli::Session {
                         port: s.port,
@@ -3653,13 +4091,15 @@ fn spawn_task(
                         task: task_id,
                         updates,
                         idle_paused,
+                        fallback_target: voice_target.is_some().then(|| pass_target.clone()),
+                        restart: restart_rx,
                         take_update: Box::new(move || {
                             state.chat_runs.lock().get_mut(&key)
                                 .ok_or_else(|| anyhow::anyhow!("Task stopped"))?
                                 .take_update()
                         }),
                     },
-                    pass_target,
+                    voice_target.as_ref().unwrap_or(pass_target),
                     pass_launcher,
                     &dir,
                     &prompt,
@@ -3827,6 +4267,33 @@ fn spawn_task(
                 Ok(status) => (status, None),
                 Err(e) => (ReplyStatus::Failed, Some(e.to_string())),
             };
+            let limit_info = if status == ReplyStatus::Failed {
+                let info = limits::classify_limit_error(
+                    error.as_deref(),
+                    (!reply_buf.is_empty()).then_some(reply_buf.as_str()),
+                );
+                if let Some(ref info) = info {
+                    let snap = s.target_limits.record(pass_target, info);
+                    s.push_log(
+                        "limits",
+                        "warn",
+                        format!(
+                            "Recorded {:?} cooldown ({}s) for {}",
+                            snap.kind,
+                            snap.remaining_secs,
+                            targets::describe_target(pass_target)
+                        ),
+                    );
+                }
+                info
+            } else {
+                if status == ReplyStatus::Completed
+                    && (has_content || !prefix.trim().is_empty() || !check_prefix.trim().is_empty())
+                {
+                    s.target_limits.clear(pass_target);
+                }
+                None
+            };
             let consult_plan = {
                 let mut runs = s.chat_runs.lock();
                 let Some(run) = runs.get_mut(&key) else {
@@ -3849,6 +4316,8 @@ fn spawn_task(
                             launcher: launcher.clone(),
                             orchestrator_target: orchestrator_target.clone(),
                             orchestrator_launcher: orchestrator_launcher.clone(),
+                            dynamic_target: false,
+                            orchestrator_hops: 0,
                             text: latest_request_text.clone(),
                             dictated: latest_dictated,
                             instructions: latest_instructions.clone(),
@@ -3881,10 +4350,11 @@ fn spawn_task(
                     return;
                 };
                 if let Some(replacement) = run.unacknowledged() {
-                    // A one-shot CLI has been cancelled and reaped, or a native
-                    // turn ended before it could acknowledge the new input.
+                    // A one-shot CLI has been cancelled and reaped, a live worker is
+                    // switching targets, or a turn ended before acknowledging new input.
                     if run.cancel.is_some()
                         && (!cli::supports_steering(pass_target)
+                            || replacement.target != *pass_target
                             || status == ReplyStatus::Completed)
                     {
                         let (schedule, cancelled) = (run.schedule, run.countdown_cancelled);
@@ -3919,7 +4389,20 @@ fn spawn_task(
                     latest_assume_intent = latest.assume_intent;
                     preferences = preferences_for(latest_assume_intent, latest_history_before);
                 }
-                // Branch A: Orchestrator-led Auto-check requested the subagent to continue.
+                let current_chat = find(&s, id).ok();
+                let baseline_target = current_chat
+                    .as_ref()
+                    .map(|c| c.effective_subagent_target().clone())
+                    .unwrap_or_else(|| orchestrator_target.clone());
+                let baseline_launcher = if baseline_target == orchestrator_target {
+                    orchestrator_launcher.clone()
+                } else if baseline_target == target {
+                    launcher.clone()
+                } else {
+                    installed(&s, &baseline_target).ok().flatten()
+                };
+                // Branch A: Orchestrator-led Auto-check requested the subagent to continue
+                // (optionally switching to a different enabled, permission-capped target).
                 if is_check
                     && let Some(marker) = send_back_marker
                     && offset == 0
@@ -3928,32 +4411,91 @@ fn spawn_task(
                     && run.cancel.is_some()
                 {
                     let trimmed_check = check_prefix.trim_start();
-                    if let Some(rest) = trimmed_check.strip_prefix(&marker)
-                        && rest.starts_with(char::is_whitespace)
-                        && let followup_instructions = rest.trim()
+                    let next_dispatch = if let Some(rest) = trimmed_check.strip_prefix(&marker)
+                        && let Ok((maybe_choice, followup_instructions)) =
+                            targets::parse_marker_directive(rest)
                         && safe_directive(followup_instructions)
                         && orchestrator_hops < MAX_ORCHESTRATOR_HOPS
                         && let Some(tid) = task_id
-                        && installed(&s, &target).is_ok_and(|now| now == launcher)
                     {
-                        let review_note = format!(
-                            "Orchestrator sent subagent back to continue:\n\n{followup_instructions}"
-                        );
+                        if let Some(choice) = maybe_choice {
+                            if !run.pinned_agent() {
+                                targets::resolve_target_choice(
+                                    &s,
+                                    &baseline_target,
+                                    baseline_launcher.as_ref(),
+                                    &choice,
+                                )
+                                .ok()
+                                .map(|resolved| {
+                                    let switched = resolved.target != target;
+                                    (
+                                        tid,
+                                        followup_instructions,
+                                        resolved.target,
+                                        resolved.launcher,
+                                        switched,
+                                    )
+                                })
+                            } else {
+                                None
+                            }
+                        } else if installed(&s, &target).is_ok_and(|now| now == launcher) {
+                            Some((
+                                tid,
+                                followup_instructions,
+                                target.clone(),
+                                launcher.clone(),
+                                false,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((
+                        tid,
+                        followup_instructions,
+                        next_target,
+                        next_launcher,
+                        switched,
+                    )) = next_dispatch
+                    {
+                        let review_note = if switched {
+                            format!(
+                                "Orchestrator switched subagent to {} and sent it back to continue:\n\n{followup_instructions}",
+                                targets::describe_target(&next_target)
+                            )
+                        } else {
+                            format!(
+                                "Orchestrator sent subagent back to continue:\n\n{followup_instructions}"
+                            )
+                        };
                         match s.store.continue_task_after_check(
                             id,
                             message,
                             tid,
-                            &target,
+                            &next_target,
                             &review_note,
                         ) {
                             Ok(next_reply) => {
+                                target = next_target;
+                                launcher = next_launcher;
+                                if switched {
+                                    dynamic_target = true;
+                                    run.dynamic_target = true;
+                                }
+                                run.target = target.clone();
                                 orchestrator_hops += 1;
+                                run.orchestrator_hops = orchestrator_hops;
                                 let (tx, rx) = oneshot::channel();
                                 let (send_upd, input_upd) = mpsc::channel(1);
                                 run.cancel = Some(tx);
                                 run.checking = false;
                                 run.message = next_reply;
                                 run.activity = None;
+                                run.restart_signal = watch::channel(false).0;
                                 run.updates = send_upd;
                                 // Pass `message` (the just-completed check ID) as `before` so
                                 // history includes the worker's prior exchange without duplicating
@@ -3984,8 +4526,9 @@ fn spawn_task(
                                     "orchestrator",
                                     "info",
                                     format!(
-                                        "Auto-check sent task {} back to subagent (hop {orchestrator_hops}/{MAX_ORCHESTRATOR_HOPS})",
-                                        &tid.to_string()[..6]
+                                        "Auto-check sent task {} back to subagent {} (hop {orchestrator_hops}/{MAX_ORCHESTRATOR_HOPS})",
+                                        &tid.to_string()[..6],
+                                        targets::describe_target(&target)
                                     ),
                                 );
                                 next = Some((
@@ -4027,9 +4570,9 @@ fn spawn_task(
                         has_ace_ui = true;
                     }
                 }
-                let current_chat = find(&s, id).ok();
                 // Branch B: Subagent paused with a routine question or blocker — ask
-                // the main-thread orchestrator if it can answer and send the subagent back.
+                // the main-thread orchestrator if it can answer (and optionally switch
+                // targets) and send the subagent back.
                 let should_consult_orchestrator = next.is_none()
                     && !is_check
                     && status == ReplyStatus::Completed
@@ -4050,13 +4593,37 @@ fn spawn_task(
                     }
                     && installed(&s, &orchestrator_target)
                         .is_ok_and(|now| now == orchestrator_launcher);
-                if should_consult_orchestrator && let Some(tid) = task_id {
+
+                // Branch C: Subagent failed due to a rate/quota/capacity limit — ask
+                // the main-thread orchestrator to pick an alternate enabled target.
+                let should_fallback_limit = next.is_none()
+                    && !should_consult_orchestrator
+                    && !is_check
+                    && status == ReplyStatus::Failed
+                    && limit_info.is_some()
+                    && run.cancel.is_some()
+                    && task_id.is_some()
+                    && !run.pinned_agent()
+                    && orchestrator_hops < MAX_ORCHESTRATOR_HOPS
+                    && installed(&s, &orchestrator_target)
+                        .is_ok_and(|now| now == orchestrator_launcher)
+                    && s.target_limits.active_for(&orchestrator_target).is_none()
+                    && targets::has_alternate_target(
+                        &s,
+                        &baseline_target,
+                        baseline_launcher.as_ref(),
+                        &target,
+                    );
+
+                if (should_consult_orchestrator || should_fallback_limit)
+                    && let Some(tid) = task_id
+                {
                     let chat_title = current_chat
                         .as_ref()
                         .map(|c| c.title.clone())
                         .unwrap_or_default();
                     let stop_rx = run.stop_signal.subscribe();
-                    run.consulting = true;
+                    let pinned_agent = run.pinned_agent();
                     // The main transcript omits adjusted replies. Include the
                     // original objective when the latest instruction is a correction.
                     let request = if run.adjustment.is_some() {
@@ -4067,32 +4634,81 @@ fn spawn_task(
                     } else {
                         latest_request_text.clone()
                     };
-                    let active_tasks: Vec<String> = runs
-                        .iter()
-                        .filter(|((cid, rkey), r)| {
-                            *cid == id && *rkey != RunId::Task(tid) && r.cancel.is_some()
+                    let targets_hint = (!pinned_agent)
+                        .then(|| {
+                            targets::available_targets_hint(
+                                &s,
+                                &baseline_target,
+                                baseline_launcher.as_ref(),
+                            )
                         })
-                        .map(|(_, r)| task_subject(&r.subject, 240))
-                        .collect();
-                    Some((tid, chat_title, active_tasks, request, stop_rx))
+                        .flatten();
+                    if should_consult_orchestrator || targets_hint.is_some() {
+                        run.consulting = true;
+                        let active_tasks: Vec<String> = runs
+                            .iter()
+                            .filter(|((cid, rkey), r)| {
+                                *cid == id && *rkey != RunId::Task(tid) && r.cancel.is_some()
+                            })
+                            .map(|(_, r)| task_subject(&r.subject, 240))
+                            .collect();
+                        if should_consult_orchestrator {
+                            Some(ConsultationPlan::AnswerBlocker {
+                                tid,
+                                chat_title,
+                                active_tasks,
+                                request,
+                                targets_hint,
+                                pinned_agent,
+                                stop_rx,
+                            })
+                        } else {
+                            let failure_error = limit_info
+                                .as_ref()
+                                .map(|i| i.reason.clone())
+                                .or_else(|| error.clone())
+                                .unwrap_or_else(|| "Provider rate or quota limit reached.".into());
+                            Some(ConsultationPlan::LimitFallback {
+                                tid,
+                                chat_title,
+                                active_tasks,
+                                request,
+                                failed_target_desc: targets::describe_target(&target),
+                                failure_error,
+                                targets_hint: targets_hint.unwrap(),
+                                stop_rx,
+                            })
+                        }
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
             };
 
-            let consult_outcome =
-                if let Some((tid, chat_title, active_tasks, request, mut stop_rx)) = consult_plan {
+            let consult_outcome = match consult_plan {
+                Some(ConsultationPlan::AnswerBlocker {
+                    tid,
+                    chat_title,
+                    active_tasks,
+                    request,
+                    targets_hint,
+                    pinned_agent,
+                    mut stop_rx,
+                }) => {
                     let answer_marker = format!("[[ACE_ORCH_ANSWER_{}]]", Uuid::new_v4().simple());
                     let escalate_marker =
                         format!("[[ACE_ORCH_ESCALATE_{}]]", Uuid::new_v4().simple());
                     let main_history = s.store.context(id).unwrap_or_default();
-                    let orch_prompt = cli::orchestrator_answer_prompt(
+                    let orch_prompt = cli::orchestrator_answer_prompt_with_targets(
                         &main_history,
                         &active_tasks,
                         &request,
                         &reply_buf,
                         &answer_marker,
                         &escalate_marker,
+                        targets_hint.as_deref(),
                     );
                     let decision = run_orchestrator_consultation(
                         &s,
@@ -4109,17 +4725,107 @@ fn spawn_task(
                         &mut stop_rx,
                     )
                     .await;
-                    Some((tid, answer_marker, decision))
-                } else {
-                    None
-                };
+                    match &decision {
+                        Ok(Some(raw)) if !raw.trim().is_empty() => {
+                            s.target_limits.clear(&orchestrator_target);
+                        }
+                        Err(e) => {
+                            if let Some(info) =
+                                limits::classify_limit_error(Some(&e.to_string()), None)
+                            {
+                                s.target_limits.record(&orchestrator_target, &info);
+                            }
+                        }
+                        _ => {}
+                    }
+                    Some(ConsultationOutcome::AnswerBlocker {
+                        tid,
+                        answer_marker,
+                        pinned_agent,
+                        decision,
+                    })
+                }
+                Some(ConsultationPlan::LimitFallback {
+                    tid,
+                    chat_title,
+                    active_tasks,
+                    request,
+                    failed_target_desc,
+                    failure_error,
+                    targets_hint,
+                    mut stop_rx,
+                }) => {
+                    let switch_marker = format!("[[ACE_ORCH_SWITCH_{}]]", Uuid::new_v4().simple());
+                    let abort_marker = format!("[[ACE_ORCH_ABORT_{}]]", Uuid::new_v4().simple());
+                    let main_history = s.store.context(id).unwrap_or_default();
+                    let orch_prompt = cli::orchestrator_fallback_prompt(
+                        &main_history,
+                        &active_tasks,
+                        &request,
+                        &failed_target_desc,
+                        &failure_error,
+                        &reply_buf,
+                        &targets_hint,
+                        &switch_marker,
+                        &abort_marker,
+                    );
+                    let decision = run_orchestrator_consultation(
+                        &s,
+                        OrchestratorContext {
+                            chat_id: id,
+                            task_id: Some(tid),
+                            message_id: message,
+                            chat_title: &chat_title,
+                            dir: &dir,
+                            target: &orchestrator_target,
+                            launcher: orchestrator_launcher.as_ref(),
+                        },
+                        &orch_prompt,
+                        &mut stop_rx,
+                    )
+                    .await;
+                    match &decision {
+                        Ok(Some(raw)) if !raw.trim().is_empty() => {
+                            s.target_limits.clear(&orchestrator_target);
+                        }
+                        Err(e) => {
+                            if let Some(info) =
+                                limits::classify_limit_error(Some(&e.to_string()), None)
+                            {
+                                s.target_limits.record(&orchestrator_target, &info);
+                            }
+                        }
+                        _ => {}
+                    }
+                    Some(ConsultationOutcome::LimitFallback {
+                        tid,
+                        switch_marker,
+                        failed_target_desc,
+                        failure_error,
+                        decision,
+                    })
+                }
+                None => None,
+            };
 
             let mut runs = s.chat_runs.lock();
-            if let Some((tid, answer_marker, decision)) = consult_outcome {
+            if let Some(outcome) = consult_outcome {
                 let Some(run) = runs.get_mut(&key) else {
                     return;
                 };
                 run.consulting = false;
+                let current_chat_for_consult = find(&s, id).ok();
+                let baseline_target = current_chat_for_consult
+                    .as_ref()
+                    .map(|c| c.effective_subagent_target().clone())
+                    .unwrap_or_else(|| orchestrator_target.clone());
+                let baseline_launcher = if baseline_target == orchestrator_target {
+                    orchestrator_launcher.clone()
+                } else if baseline_target == target {
+                    launcher.clone()
+                } else {
+                    installed(&s, &baseline_target).ok().flatten()
+                };
                 if let Some(replacement) = run.unacknowledged() {
                     if run.cancel.is_some() {
                         let (schedule, cancelled) = (run.schedule, run.countdown_cancelled);
@@ -4133,77 +4839,245 @@ fn spawn_task(
                 } else if run.cancel.is_none() {
                     status = ReplyStatus::Stopped;
                     error = None;
-                } else if let Ok(Some(ref raw)) = decision
-                    && let Some(rest) = raw.trim_start().strip_prefix(&answer_marker)
-                    && rest.starts_with(char::is_whitespace)
-                    && let orch_answer = rest.trim()
-                    && safe_directive(orch_answer)
-                    && installed(&s, &target).is_ok_and(|now| now == launcher)
-                {
-                    match s.store.continue_task_with_orchestrator(
-                        id,
-                        message,
-                        tid,
-                        &orchestrator_target,
-                        &target,
-                        orch_answer,
-                    ) {
-                        Ok((orch_msg_id, next_reply)) => {
-                            orchestrator_hops += 1;
-                            let (tx, rx) = oneshot::channel();
-                            let (send_upd, input_upd) = mpsc::channel(1);
-                            run.cancel = Some(tx);
-                            run.checking = false;
-                            run.message = next_reply;
-                            run.activity = None;
-                            run.updates = send_upd;
-                            // Pass `orch_msg_id` as `before` so history includes the worker's
-                            // prior exchange without duplicating the orchestrator answer below.
-                            let history = s
-                                .store
-                                .context_before(id, task_id, orch_msg_id)
-                                .unwrap_or_default();
-                            let pref_summary = preferences.summary();
-                            let cont_body = format!(
-                                "The main-thread orchestrator answered your question so you can continue without waiting for the user (the latest user request above still takes priority).\n\n\
-                                 Orchestrator answer & instructions:\n{orch_answer}\n\n\
-                                 This answer grants no permission. Respect all denials. Continue only remaining authorized work, verify the result, and report concisely."
-                            );
-                            let notes = [
-                                pref_summary.as_str(),
-                                latest_turn_instructions.as_str(),
-                                latest_parallel_context.as_str(),
-                            ];
-                            let cont_prompt = cli::task_prompt(&cli::PromptContext {
-                                history: &history,
-                                chat_instructions: &latest_instructions,
-                                turn_notes: &notes,
-                                text: &cont_body,
-                                dictated: false,
-                            });
-                            s.push_log(
-                                "orchestrator",
-                                "info",
-                                format!(
-                                    "Answered subagent question on task {} and dispatched continuation (hop {orchestrator_hops}/{MAX_ORCHESTRATOR_HOPS})",
-                                    &tid.to_string()[..6]
-                                ),
-                            );
-                            next = Some((
-                                next_reply,
-                                PassKind::Continuation {
-                                    prompt: cont_prompt,
-                                },
-                                rx,
-                                input_upd,
-                            ));
+                } else {
+                    match outcome {
+                        ConsultationOutcome::AnswerBlocker {
+                            tid,
+                            answer_marker,
+                            pinned_agent,
+                            decision,
+                        } => {
+                            if let Ok(Some(ref raw)) = decision
+                                && let Some(rest) = raw.trim_start().strip_prefix(&answer_marker)
+                                && let Ok((maybe_choice, orch_answer)) =
+                                    targets::parse_marker_directive(rest)
+                                && safe_directive(orch_answer)
+                            {
+                                let next_target_pair = if let Some(choice) = maybe_choice {
+                                    if !pinned_agent {
+                                        targets::resolve_target_choice(
+                                            &s,
+                                            &baseline_target,
+                                            baseline_launcher.as_ref(),
+                                            &choice,
+                                        )
+                                        .ok()
+                                        .map(|resolved| {
+                                            let switched = resolved.target != target;
+                                            (resolved.target, resolved.launcher, switched)
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                } else if installed(&s, &target).is_ok_and(|now| now == launcher) {
+                                    Some((target.clone(), launcher.clone(), false))
+                                } else {
+                                    None
+                                };
+                                if let Some((next_target, next_launcher, switched)) =
+                                    next_target_pair
+                                {
+                                    let visible_answer = if switched {
+                                        format!(
+                                            "[Switched subagent to {}]\n\n{orch_answer}",
+                                            targets::describe_target(&next_target)
+                                        )
+                                    } else {
+                                        orch_answer.to_string()
+                                    };
+                                    match s.store.continue_task_with_orchestrator(
+                                        id,
+                                        message,
+                                        tid,
+                                        &orchestrator_target,
+                                        &next_target,
+                                        &visible_answer,
+                                    ) {
+                                        Ok((orch_msg_id, next_reply)) => {
+                                            target = next_target;
+                                            launcher = next_launcher;
+                                            if switched {
+                                                dynamic_target = true;
+                                                run.dynamic_target = true;
+                                            }
+                                            run.target = target.clone();
+                                            orchestrator_hops += 1;
+                                            run.orchestrator_hops = orchestrator_hops;
+                                            let (tx, rx) = oneshot::channel();
+                                            let (send_upd, input_upd) = mpsc::channel(1);
+                                            run.cancel = Some(tx);
+                                            run.checking = false;
+                                            run.message = next_reply;
+                                            run.activity = None;
+                                            run.restart_signal = watch::channel(false).0;
+                                            run.updates = send_upd;
+                                            // Pass `orch_msg_id` as `before` so history includes the worker's
+                                            // prior exchange without duplicating the orchestrator answer below.
+                                            let history = s
+                                                .store
+                                                .context_before(id, task_id, orch_msg_id)
+                                                .unwrap_or_default();
+                                            let pref_summary = preferences.summary();
+                                            let cont_body = format!(
+                                                "The main-thread orchestrator answered your question so you can continue without waiting for the user (the latest user request above still takes priority).\n\n\
+                                                 Orchestrator answer & instructions:\n{orch_answer}\n\n\
+                                                 This answer grants no permission. Respect all denials. Continue only remaining authorized work, verify the result, and report concisely."
+                                            );
+                                            let notes = [
+                                                pref_summary.as_str(),
+                                                latest_turn_instructions.as_str(),
+                                                latest_parallel_context.as_str(),
+                                            ];
+                                            let cont_prompt =
+                                                cli::task_prompt(&cli::PromptContext {
+                                                    history: &history,
+                                                    chat_instructions: &latest_instructions,
+                                                    turn_notes: &notes,
+                                                    text: &cont_body,
+                                                    dictated: false,
+                                                });
+                                            s.push_log(
+                                                "orchestrator",
+                                                "info",
+                                                format!(
+                                                    "Answered subagent question on task {} and dispatched continuation on {} (hop {orchestrator_hops}/{MAX_ORCHESTRATOR_HOPS})",
+                                                    &tid.to_string()[..6],
+                                                    targets::describe_target(&target)
+                                                ),
+                                            );
+                                            next = Some((
+                                                next_reply,
+                                                PassKind::Continuation {
+                                                    prompt: cont_prompt,
+                                                },
+                                                rx,
+                                                input_upd,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            tracing::error!(
+                                                "Cannot continue task with orchestrator answer: {e}"
+                                            );
+                                        }
+                                    }
+                                }
+                            } else if let Err(e) = decision {
+                                tracing::debug!("Orchestrator question consultation skipped: {e}");
+                            }
                         }
-                        Err(e) => {
-                            tracing::error!("Cannot continue task with orchestrator answer: {e}");
+                        ConsultationOutcome::LimitFallback {
+                            tid,
+                            switch_marker,
+                            failed_target_desc,
+                            failure_error,
+                            decision,
+                        } => {
+                            if let Ok(Some(ref raw)) = decision
+                                && let Some(rest) = raw.trim_start().strip_prefix(&switch_marker)
+                                && let Ok((Some(choice), handoff_body)) =
+                                    targets::parse_marker_directive(rest)
+                                && (handoff_body.is_empty() || safe_directive(handoff_body))
+                                && let Ok(resolved) = targets::resolve_target_choice(
+                                    &s,
+                                    &baseline_target,
+                                    baseline_launcher.as_ref(),
+                                    &choice,
+                                )
+                                && limits::LimitKey::from_target(&resolved.target)
+                                    != limits::LimitKey::from_target(&target)
+                                && s.target_limits.active_for(&resolved.target).is_none()
+                            {
+                                let next_desc = targets::describe_target(&resolved.target);
+                                let visible_handoff = if handoff_body.is_empty() {
+                                    format!(
+                                        "Subagent {failed_target_desc} hit a rate/quota limit. Switching to {next_desc} to continue."
+                                    )
+                                } else {
+                                    format!(
+                                        "Subagent {failed_target_desc} hit a rate/quota limit. Switching to {next_desc}:\n\n{handoff_body}"
+                                    )
+                                };
+                                match s.store.continue_task_after_failure(
+                                    id,
+                                    message,
+                                    tid,
+                                    &failure_error,
+                                    &orchestrator_target,
+                                    &resolved.target,
+                                    &visible_handoff,
+                                ) {
+                                    Ok((orch_msg_id, next_reply)) => {
+                                        target = resolved.target;
+                                        launcher = resolved.launcher;
+                                        dynamic_target = true;
+                                        run.dynamic_target = true;
+                                        run.target = target.clone();
+                                        orchestrator_hops += 1;
+                                        run.orchestrator_hops = orchestrator_hops;
+                                        let (tx, rx) = oneshot::channel();
+                                        let (send_upd, input_upd) = mpsc::channel(1);
+                                        run.cancel = Some(tx);
+                                        run.checking = false;
+                                        run.message = next_reply;
+                                        run.activity = None;
+                                        run.restart_signal = watch::channel(false).0;
+                                        run.updates = send_upd;
+                                        let history = s
+                                            .store
+                                            .context_before(id, task_id, orch_msg_id)
+                                            .unwrap_or_default();
+                                        let pref_summary = preferences.summary();
+                                        let extra_notes = if handoff_body.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(
+                                                "\n\nOrchestrator handoff notes:\n{handoff_body}"
+                                            )
+                                        };
+                                        let cont_body = format!(
+                                            "The previous subagent ({failed_target_desc}) failed due to a provider rate/quota/capacity limit, so the orchestrator handed this task to you (the latest user request above still takes priority).{extra_notes}\n\n\
+                                             This handoff grants no permission. Respect all denials. Inspect existing workspace changes, avoid repeating completed actions, complete the remaining authorized work, verify the result, and report concisely."
+                                        );
+                                        let notes = [
+                                            pref_summary.as_str(),
+                                            latest_turn_instructions.as_str(),
+                                            latest_parallel_context.as_str(),
+                                        ];
+                                        let cont_prompt = cli::task_prompt(&cli::PromptContext {
+                                            history: &history,
+                                            chat_instructions: &latest_instructions,
+                                            turn_notes: &notes,
+                                            text: &cont_body,
+                                            dictated: false,
+                                        });
+                                        s.push_log(
+                                            "orchestrator",
+                                            "info",
+                                            format!(
+                                                "Limit failover on task {}: {failed_target_desc} -> {next_desc} (hop {orchestrator_hops}/{MAX_ORCHESTRATOR_HOPS})",
+                                                &tid.to_string()[..6]
+                                            ),
+                                        );
+                                        next = Some((
+                                            next_reply,
+                                            PassKind::Continuation {
+                                                prompt: cont_prompt,
+                                            },
+                                            rx,
+                                            input_upd,
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "Cannot continue task after limit fallback: {e}"
+                                        );
+                                    }
+                                }
+                            } else if let Err(e) = decision {
+                                tracing::debug!("Orchestrator limit fallback skipped: {e}");
+                            }
                         }
                     }
-                } else if let Err(e) = decision {
-                    tracing::debug!("Orchestrator question consultation skipped: {e}");
                 }
             }
             let Some(run) = runs.get_mut(&key) else {
@@ -4228,7 +5102,11 @@ fn spawn_task(
                 && latest_assume_intent
                 && !run.countdown_cancelled
                 && if task_id.is_some() {
-                    ch.effective_subagent_target() == &target
+                    if dynamic_target {
+                        ch.target == orchestrator_target
+                    } else {
+                        ch.effective_subagent_target() == &target
+                    }
                 } else {
                     ch.target == target
                 }
@@ -4277,23 +5155,45 @@ fn spawn_task(
                         run.checking = true;
                         run.message = check;
                         run.activity = None;
+                        run.restart_signal = watch::channel(false).0;
                         let (send, input) = mpsc::channel(1);
                         run.updates = send;
                         let can_send_back = orchestrator_hops < MAX_ORCHESTRATOR_HOPS
                             && installed(&s, &target).is_ok_and(|now| now == launcher);
                         let marker = can_send_back
                             .then(|| format!("[[ACE_ORCH_CONTINUE_{}]]", Uuid::new_v4().simple()));
+                        let check_targets_hint = if can_send_back && !run.pinned_agent() {
+                            let baseline = current_chat
+                                .as_ref()
+                                .map(|c| c.effective_subagent_target().clone())
+                                .unwrap_or_else(|| orchestrator_target.clone());
+                            let baseline_launcher = if baseline == orchestrator_target {
+                                orchestrator_launcher.clone()
+                            } else if baseline == target {
+                                launcher.clone()
+                            } else {
+                                installed(&s, &baseline).ok().flatten()
+                            };
+                            targets::available_targets_hint(
+                                &s,
+                                &baseline,
+                                baseline_launcher.as_ref(),
+                            )
+                        } else {
+                            None
+                        };
                         let recent_context = s
                             .store
                             .context_before_budget(id, task_id, latest_history_before, 4096)
                             .unwrap_or_default();
-                        let followup = cli::completion_check_prompt(
+                        let followup = cli::completion_check_prompt_with_targets(
                             &recent_context,
                             &latest_request_text,
                             &latest_parallel_context,
                             &tail,
                             separate_reviewer,
                             marker.as_deref(),
+                            check_targets_hint.as_deref(),
                         );
                         next = Some((
                             check,
@@ -5451,6 +6351,199 @@ mod tests {
                     }
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn voice_retries_preserve_the_original_request_and_approval() {
+            let f = Fixture::new().await;
+            let request = Uuid::new_v4();
+            let mut events = f.state.events.subscribe();
+            let submit = || {
+                voice_turn(
+                State(f.state.clone()), Path(f.chat.id),
+                Json(serde_json::from_value(json!({
+                    "provider":"custom", "launcher":"fixture", "text":"Prepare proposal", "request_id":request
+                })).unwrap()),
+            )
+            };
+            let reply = submit().await.unwrap().0;
+            let h = f.wait_for(|h| h[1].status == ReplyStatus::Completed).await;
+            assert!(h[0].dictated && h[1].task_id.is_some());
+            assert_eq!(h[0].text, "Prepare proposal");
+            assert!(
+                find(&f.state, f.chat.id)
+                    .unwrap()
+                    .pending_inputs
+                    .iter()
+                    .any(|p| p.requires_approval)
+            );
+            let retry = submit().await.unwrap().0;
+            assert_eq!(retry["message_id"], reply["message_id"]);
+            assert_eq!(f.state.store.messages(f.chat.id, None).unwrap().len(), 2);
+            let mut plans = 0;
+            while let Ok(evt) = events.try_recv() {
+                if let ServerEvent::ChatVoicePlan {
+                    request_id,
+                    message_id,
+                    ..
+                } = evt
+                {
+                    assert_eq!(request_id, request);
+                    assert_eq!(message_id, h[1].id);
+                    plans += 1;
+                }
+            }
+            assert_eq!(plans, 1);
+        }
+
+        #[tokio::test]
+        async fn voice_turns_step_down_custom_launcher_effort_without_changing_workers_or_fallback()
+        {
+            let f = Fixture::new().await;
+            let script_path = f.dir.join("effort-agent.sh");
+            std::fs::write(
+                &script_path,
+                r#"#!/bin/sh
+budget=""
+prompt=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --budget) budget="$2"; shift 2 ;;
+        *) prompt="$1"; shift ;;
+    esac
+done
+printf '%s|%s\n' "${ACE_TASK_ID:-main}" "${budget:-default}" >> "$0.log"
+case "$prompt" in
+    *"[ACE voice chat]"*"Run heavy job"*)
+        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p')
+        printf '%s{"say":"I will run the heavy job."}\n' "$marker"
+        ;;
+    *"Run heavy job"*)
+        echo "Worker finished at ${budget:-default}."
+        ;;
+    *)
+        echo "Answered at ${budget:-default}."
+        ;;
+esac
+"#,
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            for (id, efforts) in [("with_low", vec!["low", "deep"]), ("no_low", vec!["deep"])] {
+                f.state.launchers.lock().insert(
+                    id.into(),
+                    serde_json::from_value(json!({
+                        "provider": "custom",
+                        "label": id,
+                        "command": [script_path.display().to_string()],
+                        "effort_flag": "--budget",
+                        "efforts": efforts,
+                    }))
+                    .unwrap(),
+                );
+            }
+
+            // 1. Custom launcher declaring "low": voice turn steps down to "low",
+            // delegated worker keeps "deep", stored chat effort stays "deep".
+            let c1 = create(
+                State(f.state.clone()),
+                Json(
+                    serde_json::from_value(json!({
+                        "workspace_id": f.state.scratch_id,
+                        "provider": "custom", "launcher": "with_low", "effort": "deep",
+                        "completion_check": false
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap()
+            .0;
+            let _ = voice_turn(
+                State(f.state.clone()),
+                Path(c1.id),
+                Json(
+                    serde_json::from_value(json!({
+                        "provider": "custom", "launcher": "with_low", "effort": "deep",
+                        "text": "Run heavy job", "request_id": Uuid::new_v4()
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+            let mut h1 = vec![];
+            for _ in 0..100 {
+                h1 = f.state.store.messages(c1.id, None).unwrap();
+                if h1.len() == 2 && h1[1].status == ReplyStatus::Completed {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert_eq!(h1[1].status, ReplyStatus::Completed);
+            assert!(h1[1].task_id.is_some());
+            assert_eq!(h1[1].text.trim(), "Worker finished at deep.");
+            assert_eq!(
+                find(&f.state, c1.id)
+                    .unwrap()
+                    .target
+                    .options
+                    .effort
+                    .as_deref(),
+                Some("deep")
+            );
+
+            // 2. Custom launcher without "low": voice turn falls back cleanly to "deep".
+            let c2 = create(
+                State(f.state.clone()),
+                Json(
+                    serde_json::from_value(json!({
+                        "workspace_id": f.state.scratch_id,
+                        "provider": "custom", "launcher": "no_low", "effort": "deep",
+                        "completion_check": false
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap()
+            .0;
+            let _ = voice_turn(
+                State(f.state.clone()),
+                Path(c2.id),
+                Json(
+                    serde_json::from_value(json!({
+                        "provider": "custom", "launcher": "no_low", "effort": "deep",
+                        "text": "Quick status", "request_id": Uuid::new_v4()
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+            let mut h2 = vec![];
+            for _ in 0..100 {
+                h2 = f.state.store.messages(c2.id, None).unwrap();
+                if h2.len() == 2 && h2[1].status == ReplyStatus::Completed {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert_eq!(h2[1].status, ReplyStatus::Completed);
+            assert_eq!(h2[1].text.trim(), "Answered at deep.");
+
+            let log = std::fs::read_to_string(format!("{}.log", script_path.display())).unwrap();
+            let rows: Vec<(&str, &str)> = log.lines().map(|l| l.split_once('|').unwrap()).collect();
+            assert_eq!(rows.len(), 3, "{rows:?}");
+            assert_eq!(rows[0], ("main", "low"));
+            assert_ne!(rows[1].0, "main");
+            assert_eq!(rows[1].1, "deep");
+            assert_eq!(rows[2], ("main", "deep"));
         }
 
         #[tokio::test]
@@ -8117,6 +9210,1161 @@ esac"#;
         let _ = state.loops.stop(loop_id, &noop);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    mod dynamic_routing {
+        use super::*;
+        use ace_protocol::AgentProfile;
+        use std::time::Duration;
+
+        async fn wait_idle(state: &Arc<AppState>, chat_id: Uuid) -> Vec<ace_protocol::ChatMessage> {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let active = state
+                        .chat_runs
+                        .lock()
+                        .keys()
+                        .any(|(cid, _)| *cid == chat_id);
+                    if !active {
+                        return state.store.messages(chat_id, None).unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+
+        #[tokio::test]
+        async fn dynamic_per_subagent_routing_split_targets_profiles_and_guards() {
+            let dir = std::env::temp_dir().join(format!("ace-dyn-route-{}", Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let state =
+                AppState::initialize(&dir.join("test.db"), 0, dir.display().to_string(), None)
+                    .unwrap();
+            // Isolate completely from host PATH providers.
+            state.providers.lock().clear();
+
+            let prompt_dump = dir.join("main-prompt.txt");
+            let orch_script = format!(
+                r#"prompt=""
+                for arg in "$@"; do prompt="$arg"; done
+                case "$prompt" in
+                    *"main ACE chat"*"Use saved profile"*)
+                        printf '%s' "$prompt" > '{dump}'
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {{"target":{{"profile":"Fast Cheap"}}}}\n' "$marker" ;;
+                    *"main ACE chat"*"Sort contacts. Audit logs."*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {{"split_before":["Audit logs."],"targets":[{{"launcher":"cheap","model":"mini","effort":"low"}},{{"launcher":"strong","model":"pro","effort":"high"}}]}}\n' "$marker" ;;
+                    *"main ACE chat"*"Try disabled worker"*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {{"target":{{"launcher":"off"}}}}\n' "$marker" ;;
+                    *"main ACE chat"*"Escalate mode"*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {{"target":{{"launcher":"boxed","mode":"full-access"}}}}\n' "$marker" ;;
+                    *"main ACE chat"*"Safe boxed work"*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {{"target":{{"launcher":"boxed"}}}}\n' "$marker" ;;
+                    *"main ACE chat"*"Pinned override"*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {{"target":{{"launcher":"cheap"}}}}\n' "$marker" ;;
+                    *) echo "orch-reply" ;;
+                esac"#,
+                dump = prompt_dump.display(),
+            );
+
+            // Echo received flags (--model/--mode/--effort) so tests assert exact CLI args.
+            let worker_echo = r#"tag="$0"; model=""; mode=""; effort=""; prompt=""
+                while [ "$#" -gt 0 ]; do
+                    case "$1" in
+                        --model) model="$2"; shift 2 ;;
+                        --mode) mode="$2"; shift 2 ;;
+                        --effort) effort="$2"; shift 2 ;;
+                        *) prompt="$1"; shift ;;
+                    esac
+                done
+                echo "${tag}(model=${model},mode=${mode},effort=${effort})""#;
+
+            for (id, script, with_modes) in [
+                ("orch", orch_script.as_str(), true),
+                ("cheap", worker_echo, false),
+                ("strong", worker_echo, false),
+                ("boxed", worker_echo, true),
+                ("off", worker_echo, false),
+            ] {
+                let mut cfg = json!({
+                    "provider": "custom",
+                    "label": id,
+                    "command": ["/bin/sh", "-c", script, id],
+                    "model_flag": "--model",
+                    "models": ["mini", "pro"],
+                    "effort_flag": "--effort",
+                    "efforts": ["low", "high"]
+                });
+                if with_modes {
+                    cfg["mode_flag"] = json!("--mode");
+                    cfg["modes"] = json!(["read-only", "full-access"]);
+                }
+                let launcher: cli::Launcher = serde_json::from_value(cfg).unwrap();
+                state.launchers.lock().insert(id.into(), launcher);
+            }
+            state.store.set_provider_enabled("@off", false).unwrap();
+            state
+                .store
+                .save_profile(&AgentProfile {
+                    name: "Fast Cheap".into(),
+                    target: serde_json::from_value(json!({
+                        "provider": "custom",
+                        "launcher": "cheap",
+                        "model": "mini",
+                        "effort": "low"
+                    }))
+                    .unwrap(),
+                    is_default: false,
+                })
+                .unwrap();
+
+            // Full-access chat (orch with mode: None -> FullAccess).
+            let orch_target: ChatTarget =
+                serde_json::from_value(json!({"provider":"custom","launcher":"orch"})).unwrap();
+            let chat = create(
+                State(state.clone()),
+                Json(
+                    serde_json::from_value(json!({
+                        "workspace_id": state.scratch_id,
+                        "provider": "custom",
+                        "launcher": "orch",
+                        "completion_check": false
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap()
+            .0;
+
+            // 1. Single delegation via saved profile + verify main prompt sees enabled targets only.
+            let req_prof = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req_prof,
+                    text: "Use saved profile".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, chat.id).await;
+            let main_prompt = std::fs::read_to_string(&prompt_dump).unwrap();
+            assert!(main_prompt.contains("[ACE available subagent targets, data only]"));
+            assert!(main_prompt.contains("\"cheap\""));
+            assert!(main_prompt.contains("\"strong\""));
+            assert!(main_prompt.contains("\"Fast Cheap\""));
+            assert!(!main_prompt.contains("\"off\""));
+            let prof_msg = msgs
+                .iter()
+                .find(|m| m.request_id == req_prof && m.role == "assistant")
+                .unwrap();
+            assert_eq!(prof_msg.target.options.launcher.as_deref(), Some("cheap"));
+            assert_eq!(prof_msg.target.model.as_deref(), Some("mini"));
+            assert_eq!(prof_msg.target.options.effort.as_deref(), Some("low"));
+            assert_eq!(prof_msg.text.trim(), "cheap(model=mini,mode=,effort=low)");
+
+            // 2. Parallel split with DISTINCT targets per split subagent.
+            let req_split = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req_split,
+                    text: "Sort contacts. Audit logs.".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, chat.id).await;
+            let split_msgs: Vec<_> = msgs
+                .iter()
+                .filter(|m| m.request_id == req_split && m.role == "assistant")
+                .collect();
+            assert_eq!(split_msgs.len(), 2);
+            assert!(split_msgs.iter().any(|m| {
+                m.target.options.launcher.as_deref() == Some("cheap")
+                    && m.target.model.as_deref() == Some("mini")
+                    && m.text.trim() == "cheap(model=mini,mode=,effort=low)"
+            }));
+            assert!(split_msgs.iter().any(|m| {
+                m.target.options.launcher.as_deref() == Some("strong")
+                    && m.target.model.as_deref() == Some("pro")
+                    && m.text.trim() == "strong(model=pro,mode=,effort=high)"
+            }));
+
+            // 3. Disabled launcher is rejected cleanly with no subagent started.
+            let req_off = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req_off,
+                    text: "Try disabled worker".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, chat.id).await;
+            let off_msg = msgs
+                .iter()
+                .find(|m| m.request_id == req_off && m.role == "assistant")
+                .unwrap();
+            assert_eq!(off_msg.status, ReplyStatus::Failed);
+            assert!(off_msg.task_id.is_none());
+            assert!(
+                off_msg
+                    .error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("disabled")
+            );
+
+            // 4. Read-only chat caps subagent mode automatically and blocks explicit escalation.
+            let ro_orch: ChatTarget = serde_json::from_value(json!({
+                "provider": "custom",
+                "launcher": "orch",
+                "mode": "read-only"
+            }))
+            .unwrap();
+            let ro_chat = create(
+                State(state.clone()),
+                Json(
+                    serde_json::from_value(json!({
+                        "workspace_id": state.scratch_id,
+                        "provider": "custom",
+                        "launcher": "orch",
+                        "mode": "read-only",
+                        "completion_check": false
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap()
+            .0;
+
+            let req_esc = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                ro_chat.id,
+                Send {
+                    workspace_id: None,
+                    target: ro_orch.clone(),
+                    request_id: req_esc,
+                    text: "Escalate mode".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, ro_chat.id).await;
+            let esc_msg = msgs
+                .iter()
+                .find(|m| m.request_id == req_esc && m.role == "assistant")
+                .unwrap();
+            assert_eq!(esc_msg.status, ReplyStatus::Failed);
+            assert!(
+                esc_msg
+                    .error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("permission mode")
+            );
+
+            let req_safe = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                ro_chat.id,
+                Send {
+                    workspace_id: None,
+                    target: ro_orch.clone(),
+                    request_id: req_safe,
+                    text: "Safe boxed work".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, ro_chat.id).await;
+            let safe_msg = msgs
+                .iter()
+                .find(|m| m.request_id == req_safe && m.role == "assistant")
+                .unwrap();
+            assert_eq!(safe_msg.status, ReplyStatus::Completed);
+            assert_eq!(safe_msg.target.options.launcher.as_deref(), Some("boxed"));
+            assert_eq!(safe_msg.target.options.mode.as_deref(), Some("read-only"));
+            assert_eq!(safe_msg.text.trim(), "boxed(model=,mode=read-only,effort=)");
+
+            // 5. Pinned scheduled heartbeat cannot dynamically override its agent.
+            let pinned_job: ace_core::store::Schedule = serde_json::from_value(json!({
+                "id": Uuid::new_v4(),
+                "kind": "heartbeat",
+                "revision": 1,
+                "chat_id": chat.id,
+                "workspace_id": state.scratch_id,
+                "target": orch_target,
+                "run_target": {"provider": "custom", "launcher": "orch"},
+                "name": "Pinned check",
+                "prompt": "Pinned override",
+                "cron": "*/5 * * * *",
+                "timezone": "UTC",
+                "next_run": Utc::now(),
+                "paused": false,
+                "max_runs": 1,
+                "request_id": Uuid::new_v4()
+            }))
+            .unwrap();
+            state.store.create_schedule(&pinned_job, None).unwrap();
+            schedules::tick(&state).await;
+            let msgs = wait_idle(&state, chat.id).await;
+            let last = msgs.last().unwrap();
+            assert_eq!(last.status, ReplyStatus::Failed);
+            assert!(
+                last.error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Pinned scheduled")
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn mid_run_and_retry_target_switching_across_check_consultation_and_live_query() {
+            let dir = std::env::temp_dir().join(format!("ace-dyn-switch-{}", Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let state =
+                AppState::initialize(&dir.join("test.db"), 0, dir.display().to_string(), None)
+                    .unwrap();
+            state.providers.lock().clear();
+
+            let hold_started = dir.join("hold-started");
+            let hold_release = dir.join("hold-release");
+            let adjust_started = dir.join("adjust-started");
+            let adjust_release = dir.join("adjust-release");
+
+            let orch_script = r#"prompt=""
+                for arg in "$@"; do prompt="$arg"; done
+                case "$prompt" in
+                    *"You are the ACE main-thread orchestrator answering a live read-only question"*"Need heavy lifting"*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_ORCH_SWITCH_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {"target":{"launcher":"strong","model":"pro"}}\nTake over and finish the heavy refactor.\n' "$marker" ;;
+                    *"You are the ACE main-thread orchestrator supervising a delegated subagent"*"Stuck blocker"*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_ORCH_ANSWER_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {"target":{"launcher":"strong","model":"pro"}}\nUse WAL mode and complete the migration.\n' "$marker" ;;
+                    *"ACE completion check:"*)
+                        prev=$(printf '%s\n' "$prompt" | awk '/^Previous response \(possibly truncated\):$/{f=1;b="";next} /^ACE completion check:/{f=0} f{b=b $0 "\n"} END{printf "%s",b}')
+                        case "$prev" in
+                            *"CHEAP_GAP"*)
+                                marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_ORCH_CONTINUE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                                printf '%s {"target":{"launcher":"strong","model":"pro"}}\nFix the missed edge case with tests.\n' "$marker" ;;
+                            *) echo "check-ok" ;;
+                        esac ;;
+                    *"main ACE chat"*"Start cheap then"*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {"target":{"launcher":"cheap","model":"mini"}}\n' "$marker" ;;
+                    *) echo "orch-default" ;;
+                esac"#;
+
+            let cheap_script = format!(
+                r#"model=""; prompt=""
+                while [ "$#" -gt 0 ]; do
+                    case "$1" in
+                        --model) model="$2"; shift 2 ;;
+                        *) prompt="$1"; shift ;;
+                    esac
+                done
+                current=$(printf '%s\n' "$prompt" | awk '/^(Current user|User) message:$/{{f=1;b="";next}} f{{b=b $0 "\n"}} END{{printf "%s",b}}')
+                case "$current" in
+                    *"Start cheap then check upgrade"*) echo "CHEAP_GAP($model)" ;;
+                    *"Start cheap then blocker upgrade"*) echo "Stuck blocker: Before I proceed, which journal mode should I use?" ;;
+                    *"Start cheap then live switch"*)
+                        : > '{hold_started}'
+                        i=0
+                        while [ ! -f '{hold_release}' ] && [ "$i" -lt 400 ]; do
+                            sleep 0.02
+                            i=$((i + 1))
+                        done
+                        echo "cheap-released($model)" ;;
+                    *"Adjust dynamic worker"*)
+                        echo "cheap-adjusted($model)" ;;
+                    *"Start cheap then adjust"*)
+                        : > '{adjust_started}'
+                        i=0
+                        while [ ! -f '{adjust_release}' ] && [ "$i" -lt 400 ]; do
+                            sleep 0.02
+                            i=$((i + 1))
+                        done
+                        echo "cheap-initial($model)" ;;
+                    *) echo "cheap-other($model)" ;;
+                esac"#,
+                hold_started = hold_started.display(),
+                hold_release = hold_release.display(),
+                adjust_started = adjust_started.display(),
+                adjust_release = adjust_release.display(),
+            );
+
+            let strong_script = r#"model=""; prompt=""
+                while [ "$#" -gt 0 ]; do
+                    case "$1" in
+                        --model) model="$2"; shift 2 ;;
+                        *) prompt="$1"; shift ;;
+                    esac
+                done
+                current=$(printf '%s\n' "$prompt" | awk '/^(Current user|User) message:$/{f=1;b="";next} f{b=b $0 "\n"} END{printf "%s",b}')
+                case "$current" in
+                    *"Fix the missed edge case"*) echo "strong-fixed-check($model)" ;;
+                    *"Use WAL mode and complete"*) echo "strong-resolved-blocker($model)" ;;
+                    *"Take over and finish the heavy refactor"*) echo "strong-took-over-live($model)" ;;
+                    *) echo "strong-other($model)" ;;
+                esac"#;
+
+            for (id, script) in [
+                ("orch", orch_script),
+                ("cheap", cheap_script.as_str()),
+                ("strong", strong_script),
+            ] {
+                let launcher: cli::Launcher = serde_json::from_value(json!({
+                    "provider": "custom",
+                    "label": id,
+                    "command": ["/bin/sh", "-c", script, id],
+                    "model_flag": "--model",
+                    "models": ["mini", "pro"]
+                }))
+                .unwrap();
+                state.launchers.lock().insert(id.into(), launcher);
+            }
+
+            let orch_target: ChatTarget =
+                serde_json::from_value(json!({"provider":"custom","launcher":"orch"})).unwrap();
+            let chat = create(
+                State(state.clone()),
+                Json(
+                    serde_json::from_value(json!({
+                        "workspace_id": state.scratch_id,
+                        "provider": "custom",
+                        "launcher": "orch",
+                        "completion_check": true
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap()
+            .0;
+
+            // 1. Completion check upgrades subagent from cheap/mini -> strong/pro.
+            let req_check = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req_check,
+                    text: "Start cheap then check upgrade".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, chat.id).await;
+            let turn: Vec<_> = msgs.iter().filter(|m| m.request_id == req_check).collect();
+            assert!(turn.iter().any(|m| {
+                m.role == "assistant"
+                    && m.target.options.launcher.as_deref() == Some("cheap")
+                    && m.text.contains("CHEAP_GAP(mini)")
+            }));
+            assert!(turn.iter().any(|m| {
+                m.role == "check" && m.text.contains("switched subagent to @strong/pro")
+            }));
+            assert!(turn.iter().any(|m| {
+                m.role == "assistant"
+                    && m.target.options.launcher.as_deref() == Some("strong")
+                    && m.target.model.as_deref() == Some("pro")
+                    && m.text.contains("strong-fixed-check(pro)")
+            }));
+
+            // 2. Blocker consultation answers AND upgrades subagent from cheap/mini -> strong/pro.
+            let req_blocker = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req_blocker,
+                    text: "Start cheap then blocker upgrade".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, chat.id).await;
+            let turn: Vec<_> = msgs
+                .iter()
+                .filter(|m| m.request_id == req_blocker)
+                .collect();
+            assert!(turn.iter().any(|m| {
+                m.role == "orchestrator" && m.text.contains("[Switched subagent to @strong/pro]")
+            }));
+            assert!(turn.iter().any(|m| {
+                m.role == "assistant"
+                    && m.target.options.launcher.as_deref() == Some("strong")
+                    && m.target.model.as_deref() == Some("pro")
+                    && m.text.contains("strong-resolved-blocker(pro)")
+            }));
+
+            // 3. Live mid-run orchestrator_query switches cheap/mini -> strong/pro while running.
+            state.store.set_completion_check(chat.id, false).unwrap();
+            let req_live = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req_live,
+                    text: "Start cheap then live switch".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !hold_started.exists() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let live_task_id = state
+                .chat_runs
+                .lock()
+                .keys()
+                .find_map(|(cid, key)| match (*cid == chat.id, key) {
+                    (true, RunId::Task(tid)) => Some(*tid),
+                    _ => None,
+                })
+                .unwrap();
+            let res = orchestrator_query(
+                State(state.clone()),
+                Path(chat.id),
+                Json(OrchestratorQuery {
+                    question: "Need heavy lifting on borrow checker".into(),
+                    task_id: Some(live_task_id),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(res["action"], "switched");
+            assert_eq!(res["target"]["launcher"], "strong");
+            assert_eq!(res["target"]["model"], "pro");
+            let msgs = wait_idle(&state, chat.id).await;
+            let live_msgs: Vec<_> = msgs
+                .iter()
+                .filter(|m| m.task_id == Some(live_task_id))
+                .collect();
+            assert!(live_msgs.iter().any(|m| {
+                m.target.options.launcher.as_deref() == Some("cheap")
+                    && m.status == ReplyStatus::Adjusted
+            }));
+            assert!(live_msgs.iter().any(|m| {
+                m.target.options.launcher.as_deref() == Some("strong")
+                    && m.status == ReplyStatus::Completed
+                    && m.text.contains("strong-took-over-live(pro)")
+            }));
+
+            // 4. User adjustment of a dynamically-routed worker succeeds without 409 mismatch.
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: Uuid::new_v4(),
+                    text: "Start cheap then adjust".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !adjust_started.exists() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let (adj_task, adj_msg_id) = {
+                let runs = state.chat_runs.lock();
+                runs.iter()
+                    .find_map(|((cid, key), run)| match (*cid == chat.id, key) {
+                        (true, RunId::Task(tid)) => Some((*tid, run.message)),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let adj_res = dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: Uuid::new_v4(),
+                    text: "Adjust dynamic worker".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: Some(adj_task),
+                    new_task: false,
+                    replace_message_id: Some(adj_msg_id),
+                },
+            )
+            .unwrap();
+            assert_eq!(adj_res["task_id"], json!(adj_task));
+            let msgs = wait_idle(&state, chat.id).await;
+            let final_adj = msgs
+                .iter()
+                .rfind(|m| m.task_id == Some(adj_task) && m.role == "assistant")
+                .unwrap();
+            assert_eq!(final_adj.status, ReplyStatus::Completed);
+            assert_eq!(final_adj.target.options.launcher.as_deref(), Some("cheap"));
+            assert_eq!(final_adj.text.trim(), "cheap-adjusted(mini)");
+
+            // 5. Mid-run route_reply adjust with {"adjust":1,"target":...} restarts live worker on new target.
+            let switch_started = dir.join("route-switch-started");
+            let switch_release = dir.join("route-switch-release");
+            let hold_launcher: cli::Launcher = serde_json::from_value(json!({
+                "provider": "custom",
+                "label": "hold_cheap",
+                "command": ["/bin/sh", "-c", format!(
+                    r#": > '{}'
+                    i=0
+                    while [ ! -f '{}' ] && [ "$i" -lt 400 ]; do
+                        sleep 0.02
+                        i=$((i + 1))
+                    done
+                    echo "hold-finished""#,
+                    switch_started.display(),
+                    switch_release.display()
+                ), "hold_cheap"]
+            }))
+            .unwrap();
+            state
+                .launchers
+                .lock()
+                .insert("hold_cheap".into(), hold_launcher);
+            let hold_target: ChatTarget = serde_json::from_value(json!({
+                "provider": "custom",
+                "launcher": "hold_cheap"
+            }))
+            .unwrap();
+            let switch_chat = create(
+                State(state.clone()),
+                Json(
+                    serde_json::from_value(json!({
+                        "workspace_id": state.scratch_id,
+                        "provider": "custom",
+                        "launcher": "orch",
+                        "subagent_target": hold_target,
+                        "completion_check": false
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap()
+            .0;
+            let initial = dispatch_turn(
+                state.clone(),
+                switch_chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: Uuid::new_v4(),
+                    text: "Hold task for route switch".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: true,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let hold_tid: Uuid = serde_json::from_value(initial["task_id"].clone()).unwrap();
+            let hold_msg_id = initial["message_id"].as_i64().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !switch_started.exists() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // Prepare a main-turn reply and run route_reply with {"adjust":1,"target":{"launcher":"strong","model":"pro"}}.
+            let adj_req = Uuid::new_v4();
+            let main_reply = state
+                .store
+                .save_turn(
+                    switch_chat.id,
+                    &orch_target,
+                    adj_req,
+                    "Take over and finish the heavy refactor",
+                    Assignment::default(),
+                )
+                .unwrap();
+            let orch_launcher = installed(&state, &orch_target).unwrap();
+            let switch_dir = PathBuf::from(&switch_chat.workspace_path);
+            {
+                let mut runs = state.chat_runs.lock();
+                let (cancel_tx, _cancel_rx) = oneshot::channel();
+                let (upd_tx, _upd_rx) = mpsc::channel(1);
+                runs.insert(
+                    (switch_chat.id, RunId::Main(main_reply)),
+                    Run {
+                        request: watch::channel(adj_req).0,
+                        message: main_reply,
+                        schedule: None,
+                        countdown_cancelled: false,
+                        activity: None,
+                        adjustment: None,
+                        checking: false,
+                        consulting: false,
+                        waiting_approval: None,
+                        #[cfg(unix)]
+                        browser: None,
+                        target: orch_target.clone(),
+                        orchestrator_target: orch_target.clone(),
+                        orchestrator_launcher: orch_launcher.clone(),
+                        dynamic_target: false,
+                        context: Default::default(),
+                        dir: switch_dir.clone(),
+                        orchestrator_queries: 0,
+                        orchestrator_hops: 0,
+                        subject: "route switch".into(),
+                        cancel: Some(cancel_tx),
+                        stop_signal: watch::channel(false).0,
+                        idle_paused: watch::channel(false).0,
+                        restart_signal: watch::channel(false).0,
+                        updates: upd_tx,
+                        pending: None,
+                        in_flight: None,
+                    },
+                );
+                let main_task = Task {
+                    request_id: adj_req,
+                    routes: routing::Options {
+                        active: vec![(hold_tid, hold_msg_id, "Hold task".into())],
+                        capacity: 2,
+                        worker_target: Some(hold_target.clone()),
+                        context: String::new(),
+                        targets_hint: None,
+                        ..Default::default()
+                    },
+                    id: None,
+                    reply: main_reply,
+                    history_before: main_reply,
+                    target: orch_target.clone(),
+                    launcher: orch_launcher.clone(),
+                    orchestrator_target: orch_target.clone(),
+                    orchestrator_launcher: orch_launcher.clone(),
+                    dynamic_target: false,
+                    orchestrator_hops: 0,
+                    text: "Take over and finish the heavy refactor".into(),
+                    dictated: false,
+                    instructions: String::new(),
+                    turn_instructions: String::new(),
+                    parallel_context: String::new(),
+                    assume_intent: false,
+                    adjustment: false,
+                };
+                route_reply(
+                    &state,
+                    switch_chat.id,
+                    &switch_dir,
+                    main_task,
+                    r#"{"adjust":1,"target":{"launcher":"strong","model":"pro"}}"#,
+                    &mut runs,
+                )
+                .unwrap();
+            }
+            let msgs = wait_idle(&state, switch_chat.id).await;
+            let switched_msgs: Vec<_> = msgs
+                .iter()
+                .filter(|m| m.task_id == Some(hold_tid) && m.role == "assistant")
+                .collect();
+            assert!(
+                switched_msgs
+                    .iter()
+                    .any(|m| { m.id == hold_msg_id && m.status == ReplyStatus::Adjusted })
+            );
+            assert!(switched_msgs.iter().any(|m| {
+                m.target.options.launcher.as_deref() == Some("strong")
+                    && m.target.model.as_deref() == Some("pro")
+                    && m.status == ReplyStatus::Completed
+                    && m.text.contains("strong-took-over-live(pro)")
+            }));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn rate_and_quota_limit_cooldown_and_automatic_orchestrator_fallback() {
+            let dir = std::env::temp_dir().join(format!("ace-dyn-limit-{}", Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let state =
+                AppState::initialize(&dir.join("test.db"), 0, dir.display().to_string(), None)
+                    .unwrap();
+            state.providers.lock().clear();
+
+            let flaky_flag = dir.join("flaky-recover");
+            let fallback_dump = dir.join("fallback-prompt.txt");
+            let next_turn_dump = dir.join("next-turn-prompt.txt");
+
+            let orch_script = format!(
+                r#"prompt=""
+                for arg in "$@"; do prompt="$arg"; done
+                case "$prompt" in
+                    *"handling a provider rate, quota, or capacity limit failure"*)
+                        printf '%s' "$prompt" > '{fb_dump}'
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_ORCH_SWITCH_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        abort=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_ORCH_ABORT_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        case "$prompt" in
+                            *"Abort fallback test"*)
+                                printf '%s\nNo alternate provider suitable.\n' "$abort" ;;
+                            *"Stubborn cooled retry"*)
+                                printf '%s {{"target":{{"launcher":"flaky"}}}}\nTry flaky again.\n' "$marker" ;;
+                            *"Chained failover"*)
+                                if printf '%s' "$prompt" | grep -q 'Failed subagent target: @flaky'; then
+                                    printf '%s {{"target":{{"launcher":"quota_hit"}}}}\nTry quota_hit next.\n' "$marker"
+                                else
+                                    printf '%s {{"target":{{"launcher":"backup"}}}}\nQuota hit too; use backup.\n' "$marker"
+                                fi ;;
+                            *)
+                                printf '%s {{"target":{{"launcher":"backup"}}}}\nContinue from workspace state on backup.\n' "$marker" ;;
+                        esac ;;
+                    *"main ACE chat"*"Single failover"*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {{"target":{{"launcher":"flaky"}}}}\n' "$marker" ;;
+                    *"main ACE chat"*"Next turn after cooldown"*)
+                        printf '%s' "$prompt" > '{next_dump}'
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        if printf '%s' "$prompt" | grep -q '"cooldowns"' && printf '%s' "$prompt" | grep -q '"flaky"'; then
+                            printf '%s {{"target":{{"launcher":"backup"}}}}\n' "$marker"
+                        else
+                            printf '%s {{"target":{{"launcher":"flaky"}}}}\n' "$marker"
+                        fi ;;
+                    *"main ACE chat"*"Chained failover"*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {{"target":{{"launcher":"flaky"}}}}\n' "$marker" ;;
+                    *"main ACE chat"*"Non limit crash"*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {{"target":{{"launcher":"broken"}}}}\n' "$marker" ;;
+                    *"main ACE chat"*"Abort fallback test"*|*"main ACE chat"*"Stubborn cooled retry"*|*"main ACE chat"*"Recover flaky"*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {{"target":{{"launcher":"flaky"}}}}\n' "$marker" ;;
+                    *) echo "orch-ok" ;;
+                esac"#,
+                fb_dump = fallback_dump.display(),
+                next_dump = next_turn_dump.display(),
+            );
+
+            let flaky_script = format!(
+                r#"if [ -f '{recover}' ]; then
+                    echo "flaky-recovered"
+                    exit 0
+                fi
+                echo "HTTP 429 Too Many Requests: rate_limit_exceeded. Retry after 45 seconds." >&2
+                exit 1"#,
+                recover = flaky_flag.display(),
+            );
+            let quota_script = r#"echo "RESOURCE_EXHAUSTED: daily quota exceeded"
+                exit 1"#;
+            let broken_script = r#"echo "SyntaxError: unexpected token on line 429" >&2
+                exit 1"#;
+            let backup_script = r#"echo "backup-completed""#;
+
+            for (id, script) in [
+                ("orch", orch_script.as_str()),
+                ("flaky", flaky_script.as_str()),
+                ("quota_hit", quota_script),
+                ("broken", broken_script),
+                ("backup", backup_script),
+            ] {
+                let launcher: cli::Launcher = serde_json::from_value(json!({
+                    "provider": "custom",
+                    "label": id,
+                    "command": ["/bin/sh", "-c", script, id]
+                }))
+                .unwrap();
+                state.launchers.lock().insert(id.into(), launcher);
+            }
+
+            let orch_target: ChatTarget =
+                serde_json::from_value(json!({"provider":"custom","launcher":"orch"})).unwrap();
+            let flaky_target: ChatTarget =
+                serde_json::from_value(json!({"provider":"custom","launcher":"flaky"})).unwrap();
+            let quota_target: ChatTarget =
+                serde_json::from_value(json!({"provider":"custom","launcher":"quota_hit"}))
+                    .unwrap();
+            let broken_target: ChatTarget =
+                serde_json::from_value(json!({"provider":"custom","launcher":"broken"})).unwrap();
+
+            let chat = create(
+                State(state.clone()),
+                Json(
+                    serde_json::from_value(json!({
+                        "workspace_id": state.scratch_id,
+                        "provider": "custom",
+                        "launcher": "orch",
+                        "completion_check": false
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap()
+            .0;
+
+            // 1. Single 429 rate-limit failure -> cooldown recorded + orchestrator automatically fails over to backup!
+            let req1 = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req1,
+                    text: "Single failover".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, chat.id).await;
+            let turn1: Vec<_> = msgs.iter().filter(|m| m.request_id == req1).collect();
+            assert!(turn1.iter().any(|m| {
+                m.role == "assistant" && m.target == flaky_target && m.status == ReplyStatus::Failed
+            }));
+            assert!(
+                turn1.iter().any(|m| {
+                    m.role == "orchestrator" && m.text.contains("Switching to @backup")
+                })
+            );
+            assert!(turn1.iter().any(|m| {
+                m.role == "assistant"
+                    && m.target.options.launcher.as_deref() == Some("backup")
+                    && m.status == ReplyStatus::Completed
+                    && m.text.trim() == "backup-completed"
+            }));
+            // Cooldown recorded on flaky, NOT on backup, and no unresolved Error attention.
+            let cool = state.target_limits.active_for(&flaky_target).unwrap();
+            assert_eq!(cool.kind, limits::LimitKind::RateLimit);
+            assert!(cool.remaining_secs <= 45);
+            assert_ne!(
+                find(&state, chat.id).unwrap().attention,
+                Some(ace_protocol::ChatAttention::Error)
+            );
+            let fb_prompt = std::fs::read_to_string(&fallback_dump).unwrap();
+            assert!(fb_prompt.contains("Failed subagent target: @flaky"));
+            assert!(fb_prompt.contains("\"cooldowns\""));
+
+            // 2. Subsequent turn sees flaky's cooldown in the routing prompt and picks backup directly.
+            let req2 = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req2,
+                    text: "Next turn after cooldown".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, chat.id).await;
+            let next_prompt = std::fs::read_to_string(&next_turn_dump).unwrap();
+            assert!(next_prompt.contains("\"cooldowns\""));
+            assert!(next_prompt.contains("\"flaky\""));
+            let turn2: Vec<_> = msgs
+                .iter()
+                .filter(|m| m.request_id == req2 && m.role == "assistant")
+                .collect();
+            assert_eq!(turn2.len(), 1);
+            assert_eq!(turn2[0].target.options.launcher.as_deref(), Some("backup"));
+            assert_eq!(turn2[0].status, ReplyStatus::Completed);
+
+            // 3. Chained failover: flaky (429) -> quota_hit (RESOURCE_EXHAUSTED on stdout) -> backup (Completed).
+            state.target_limits.clear(&flaky_target);
+            let req3 = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req3,
+                    text: "Chained failover".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, chat.id).await;
+            let turn3: Vec<_> = msgs.iter().filter(|m| m.request_id == req3).collect();
+            assert_eq!(turn3.iter().filter(|m| m.role == "orchestrator").count(), 2);
+            assert!(turn3.iter().any(|m| {
+                m.role == "assistant"
+                    && m.target.options.launcher.as_deref() == Some("backup")
+                    && m.status == ReplyStatus::Completed
+            }));
+            assert!(state.target_limits.active_for(&flaky_target).is_some());
+            assert_eq!(
+                state.target_limits.active_for(&quota_target).unwrap().kind,
+                limits::LimitKind::QuotaExceeded
+            );
+
+            // 4. Orchestrator abort OR stubborn attempt to re-select cooled-down target ends cleanly in Failed.
+            for prompt in ["Abort fallback test", "Stubborn cooled retry"] {
+                let req = Uuid::new_v4();
+                dispatch_turn(
+                    state.clone(),
+                    chat.id,
+                    Send {
+                        workspace_id: None,
+                        target: orch_target.clone(),
+                        request_id: req,
+                        text: prompt.into(),
+                        answer_to: None,
+                        dictated: false,
+                        task_id: None,
+                        new_task: false,
+                        replace_message_id: None,
+                    },
+                )
+                .unwrap();
+                let msgs = wait_idle(&state, chat.id).await;
+                let turn: Vec<_> = msgs
+                    .iter()
+                    .filter(|m| m.request_id == req && m.role == "assistant")
+                    .collect();
+                assert_eq!(turn.len(), 1, "{prompt} must not loop");
+                assert_eq!(turn[0].status, ReplyStatus::Failed);
+            }
+
+            // 5. Non-limit error neither records cooldown nor triggers limit fallback.
+            let req_err = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req_err,
+                    text: "Non limit crash".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, chat.id).await;
+            let err_turn: Vec<_> = msgs.iter().filter(|m| m.request_id == req_err).collect();
+            assert!(!err_turn.iter().any(|m| m.role == "orchestrator"));
+            assert!(state.target_limits.active_for(&broken_target).is_none());
+
+            // 6. When flaky later succeeds, its cooldown clears automatically.
+            std::fs::write(&flaky_flag, "").unwrap();
+            assert!(state.target_limits.active_for(&flaky_target).is_some());
+            let req_rec = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req_rec,
+                    text: "Recover flaky".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, chat.id).await;
+            let rec = msgs
+                .iter()
+                .find(|m| m.request_id == req_rec && m.role == "assistant")
+                .unwrap();
+            assert_eq!(rec.status, ReplyStatus::Completed);
+            assert_eq!(rec.text.trim(), "flaky-recovered");
+            assert!(state.target_limits.active_for(&flaky_target).is_none());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 #[derive(Deserialize)]

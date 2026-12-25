@@ -65,6 +65,16 @@ impl ModelCache {
         self.inner.lock().entries.clear();
     }
 
+    /// Non-blocking cache lookup for warm, non-expired model catalogs.
+    pub fn peek(&self, key: &str) -> Option<Arc<ace_agents::chat::ModelCatalog>> {
+        let inner = self.inner.lock();
+        inner
+            .entries
+            .get(key)
+            .filter(|(saved_at, _)| saved_at.elapsed() < MODEL_CACHE_TTL)
+            .map(|(_, catalog)| Arc::clone(catalog))
+    }
+
     pub async fn get_or_load<F, Fut>(
         &self,
         key: &str,
@@ -132,6 +142,7 @@ pub struct AppState {
     pub prism_state: Mutex<PrismState>,
     pub permissions: Arc<ace_agents::chat::permissions::Permissions>,
     pub subagent_approvals: Arc<crate::chats::subagent_approvals::SubagentApprovals>,
+    pub target_limits: Arc<crate::chats::limits::TargetLimits>,
     pub chat_runs: crate::chats::Runs,
     pub device_changes: tokio::sync::watch::Sender<u64>,
     pub started_at: Instant,
@@ -169,6 +180,7 @@ impl AppState {
         let permissions = ace_agents::chat::permissions::Permissions::new(events.clone());
         let subagent_approvals =
             Arc::new(crate::chats::subagent_approvals::SubagentApprovals::new());
+        let target_limits = Arc::new(crate::chats::limits::TargetLimits::new());
         let agents = Arc::new(AgentManager::new(existing_agents, permissions.clone()));
         let terminals = Arc::new(TerminalManager::new());
         store.recover_chats()?;
@@ -240,6 +252,7 @@ impl AppState {
                 prism_state: Mutex::new(PrismState::Idle),
                 permissions,
                 subagent_approvals,
+                target_limits,
                 chat_runs: Default::default(),
                 device_changes: tokio::sync::watch::channel(0).0,
                 started_at: Instant::now(),

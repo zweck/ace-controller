@@ -1,3 +1,5 @@
+import { sharedWeb } from "./web-link.js";
+import { peerCall } from "./peer.js";
 import { openPanel, closePanel, isHostActive } from "./panel.js";
 import { openCurrentHost } from "./hosts.js";
 import { localDashboard as localHost } from "./pwa.js";
@@ -51,6 +53,14 @@ export function setDirectFocus({ chatId, terminalId } = {}) {
 }
 
 export async function request(url, init = {}, timeout = 30000) {
+  if (sharedWeb) {
+    if (!url.startsWith("/api/")) throw Error("Unsupported web request.");
+    const packet = await peerCall(url.slice(5), init.body ? JSON.parse(init.body) : undefined,
+      init.method || "GET", { signal: init.signal, timeoutMs: timeout });
+    return new Response(packet.status === 204 ? null : JSON.stringify(packet.body), {
+      status: packet.status, headers: { "Content-Type": "application/json" },
+    });
+  }
   if (!internet) {
     pendingRequests++;
     try {
@@ -240,7 +250,7 @@ if (localHost) {
     openPanel("host", { trigger: $("phoneSetup"), scrollTop: true });
     openCurrentHost();
   };
-  if (["phone", "iphone"].includes(new URLSearchParams(location.search).get("setup"))) {
+  if (["phone", "iphone", "web"].includes(new URLSearchParams(location.search).get("setup"))) {
     window.addEventListener("DOMContentLoaded", () => $("phoneSetup").click(), { once: true });
   }
 }

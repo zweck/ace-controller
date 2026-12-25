@@ -102,6 +102,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/devices/{id}", delete(pairing::revoke))
         .route("/api/health", get(get_health))
         .route("/api/pair", get(get_pair))
+        .route(
+            "/api/pwa/link",
+            get(crate::link::status)
+                .post(crate::link::invite)
+                .delete(crate::link::cancel),
+        )
         .route("/api/pwa", get(pwa::status))
         .route("/api/pwa/pair", get(pwa::pair))
         .route(
@@ -130,6 +136,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
             "Use --address with a LAN or VPN address and the default localhost binding"
         );
     }
+    let web_origin = crate::link::configured_origin(addr)?;
     // Recovery marks unfinished replies interrupted. Own both the endpoint
     // and the data directory before opening SQLite or starting any workers.
     let listener = tokio::net::TcpListener::bind(addr)
@@ -218,7 +225,10 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         println!("{}", render_terminal_qr(&pair.pair_url));
     }
 
-    let app = build_router(state.clone()).layer(Extension(pwa_status));
+    let link = crate::link::start(state.clone(), web_origin)?;
+    let app = build_router(state.clone())
+        .layer(Extension(pwa_status))
+        .layer(Extension(link));
     if let Some(listener) = https {
         if opts.print_qr {
             println!(

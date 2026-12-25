@@ -1,5 +1,6 @@
 //! A paired browser and the agent host are the two WebRTC peers. The authenticated
 //! offer exchanges fingerprints. All chat traffic then uses the ordered channel.
+mod network;
 use crate::{
     chats::{self, Error, err},
     pairing::Access,
@@ -18,6 +19,8 @@ use futures_util::{
     future::{AbortHandle, abortable},
     stream::FuturesUnordered,
 };
+use network::Sockets;
+pub(crate) use network::{ConnectionIssue, LanUdp, preferred_lan};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -52,6 +55,7 @@ pub fn is_chat(event: &ServerEvent) -> bool {
             | ServerEvent::ChatSchedulesChanged
             | ServerEvent::ChatPermissionsChanged { .. }
             | ServerEvent::ChatUpdated(_)
+            | ServerEvent::ChatVoicePlan { .. }
             | ServerEvent::ChatDelta { .. }
             | ServerEvent::ChatActivity { .. }
             | ServerEvent::ChatAdjustment { .. }
@@ -81,7 +85,8 @@ pub(crate) fn should_deliver_event(event: &ServerEvent, focus: Option<&Focus>) -
         return true;
     };
     match event {
-        ServerEvent::ChatDelta { chat_id, .. }
+        ServerEvent::ChatVoicePlan { chat_id, .. }
+        | ServerEvent::ChatDelta { chat_id, .. }
         | ServerEvent::ChatActivity { chat_id, .. }
         | ServerEvent::ChatSummary { chat_id, .. }
         | ServerEvent::ChatAdjustment { chat_id, .. } => focus.chat_id == Some(*chat_id),
@@ -312,13 +317,49 @@ pub async fn offer(
         .sdp_api()
         .accept_offer(offer)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "Unsupported WebRTC offer"))?;
+    let sockets = Sockets::single(socket).map_err(unavailable)?;
     tokio::spawn(async move {
         let _slot = slot;
-        if let Err(reason) = drive(state, access, rtc, socket).await {
+        if let Err(reason) = drive(state, access, rtc, sockets, Mode::Dashboard).await {
             tracing::debug!("Direct connection ended: {reason}");
         }
     });
     Ok(Json(answer))
+}
+
+enum Mode {
+    Dashboard,
+    Web(Option<crate::link::Enrollment>),
+}
+
+pub(crate) async fn web_offer(
+    state: Arc<AppState>,
+    access: Access,
+    enrollment: Option<crate::link::Enrollment>,
+    offer: SdpOffer,
+    stun: Option<SocketAddr>,
+    pin: Option<LanUdp>,
+) -> Result<SdpAnswer> {
+    ensure!(access.0.is_some(), "A device is required");
+    let slot = SLOTS
+        .try_acquire()
+        .map_err(|_| ConnectionIssue::AtCapacity)?;
+    // Ordinary paired devices retain normal ICE. A fixed LAN binding
+    // restricts saved sessions as well as first pairing to the same subnet.
+    let local_only = enrollment.is_some() || pin.is_some();
+    let stun = if local_only { None } else { stun };
+    let mut rtc = RtcConfig::new()
+        .set_fingerprint_verification(true)
+        .set_ice_lite(stun.is_none())
+        .set_sctp_max_buffered_amount(256 * 1024)
+        .build(Instant::now());
+    let sockets = Sockets::gather(&mut rtc, stun, local_only, pin).await?;
+    let answer = rtc.sdp_api().accept_offer(offer)?;
+    tokio::spawn(async move {
+        let _slot = slot;
+        let _ = drive(state, access, rtc, sockets, Mode::Web(enrollment)).await;
+    });
+    Ok(answer)
 }
 
 fn unavailable(e: impl std::fmt::Display) -> Error {
@@ -428,7 +469,8 @@ async fn drive(
     state: Arc<AppState>,
     access: Access,
     mut rtc: Rtc,
-    socket: UdpSocket,
+    sockets: Sockets,
+    mut mode: Mode,
 ) -> Result<()> {
     let mut device_changes = state.device_changes.subscribe();
     let allowed = || {
@@ -437,9 +479,17 @@ async fn drive(
             .as_ref()
             .is_none_or(|hash| state.store.device_valid(hash))
     };
-    ensure!(allowed(), "Unpaired");
+    let web = matches!(mode, Mode::Web(_));
+    let mut sent_ui = false;
+    let mut pending = matches!(mode, Mode::Web(Some(_)));
+    let hello = || ServerEvent::Hello {
+        version: env!("CARGO_PKG_VERSION").into(),
+        hardware: state.hardware.clone(),
+        voice: state.voice.config(),
+        transport_controls: true,
+    };
+    ensure!(pending || allowed(), "Unpaired");
     let mut events = state.events.subscribe();
-    let addr = socket.local_addr()?;
     let mut buf = vec![0; 65536];
     let mut channel = None;
     let mut inbound = Vec::new();
@@ -460,19 +510,25 @@ async fn drive(
     let mut event_queue = EventQueue::default();
     let mut focus: Option<Focus> = None;
 
-    // No general-purpose HTTP tunnel. Only business routes for chat, media & workspace terminals.
-    let routes = chats::routes()
-        .merge(crate::terminals::routes())
-        .merge(crate::media::routes())
-        .layer(Extension(access.clone()))
-        .with_state(state.clone());
+    // Standalone devices carry all user RPC here. Dashboard peers have
+    // their existing control socket. Neither route set includes admin APIs.
+    let routes = if web {
+        crate::server::user_routes()
+            .route("/api/web-ui", axum::routing::get(crate::static_ui::web_ui))
+    } else {
+        chats::routes()
+            .merge(crate::terminals::routes())
+            .merge(crate::media::routes())
+    }
+    .layer(Extension(access.clone()))
+    .with_state(state.clone());
 
-    let open_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut open_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while rtc.is_alive() {
         let next = match rtc.poll_output()? {
             Output::Timeout(t) => t,
             Output::Transmit(t) => {
-                socket.send_to(&t.contents, t.destination).await?;
+                sockets.send(t.source, t.destination, &t.contents).await?;
                 continue;
             }
             Output::Event(event) => {
@@ -484,6 +540,14 @@ async fn drive(
                             label == "ace-chat" && channel.is_none(),
                             "Unexpected data channel"
                         );
+                        if let Mode::Web(Some(invite)) = &mode {
+                            frame = serde_json::to_vec(&invite.reserve(&state, &access)?)?;
+                            frame.push(b'\n');
+                            open_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                        } else if web {
+                            ensure!(allowed(), "Revoked");
+                            event_queue.push(hello());
+                        }
                         channel = Some(id);
                     }
                     Event::ChannelData(d) if Some(d.id) == channel => {
@@ -494,6 +558,18 @@ async fn drive(
                         inbound.extend_from_slice(&d.data);
                         while let Some(nl) = inbound.iter().position(|&b| b == b'\n') {
                             let line: Vec<u8> = inbound.drain(..=nl).collect();
+                            // No RPC, focus changes, hello or host events until the
+                            // browser has committed its key on this exact channel.
+                            if let Mode::Web(enrollment) = &mut mode
+                                && let Some(invite) = enrollment.take()
+                            {
+                                ensure!(frame.is_empty(), "Premature confirmation");
+                                invite.confirm(&state, &access, &line)?;
+                                pending = false;
+                                events = state.events.subscribe();
+                                event_queue.push(hello());
+                                continue;
+                            }
                             let msg: Inbound = serde_json::from_slice(&line)?;
                             match msg {
                                 Inbound::Focus { focus: next_focus } => {
@@ -508,6 +584,10 @@ async fn drive(
                                     pending_responses.retain(|(id, _)| *id != cancel);
                                 }
                                 Inbound::Call(call) => {
+                                    if web && call.path.split('?').next() == Some("web-ui") {
+                                        ensure!(!sent_ui && allowed(), "UI unavailable");
+                                        sent_ui = true;
+                                    }
                                     if call.independent_read() {
                                         ensure!(waiting_reads.len() < MAX_WAITING, "Busy peer");
                                         waiting_reads.push_back(call);
@@ -582,11 +662,12 @@ async fn drive(
         }
 
         tokio::select! {
-            _ = device_changes.changed() => ensure!(allowed(), "Revoked"),
-            _ = tokio::time::sleep_until(open_deadline), if channel.is_none() => break,
+            _ = device_changes.changed() => ensure!(pending || allowed(), "Revoked"),
+            _ = tokio::time::sleep_until(open_deadline), if channel.is_none() || pending => break,
             _ = tokio::time::sleep_until(next.into()) => rtc.handle_input(Input::Timeout(Instant::now()))?,
-            packet = socket.recv_from(&mut buf) => {
-                let (len, source) = packet?;
+            packet = sockets.receive(&mut buf) => {
+                let (len, source, addr) = packet?;
+                if !sockets.permits(addr,source) { continue; }
                 if let Ok(contents) = buf[..len].try_into() {
                     let packet = Receive { proto: Protocol::Udp, source, destination: addr, contents };
                     let input = Input::Receive(Instant::now(), packet);
@@ -612,10 +693,10 @@ async fn drive(
                 let (id, bytes) = outcome?;
                 pending_responses.push_back((id, bytes));
             }
-            evt = events.recv(), if channel.is_some() => {
+            evt = events.recv(), if channel.is_some() && !pending => {
                 match evt {
                     Ok(event) => {
-                        if is_chat(&event) && should_deliver_event(&event, focus.as_ref()) {
+                        if (web || is_chat(&event)) && should_deliver_event(&event, focus.as_ref()) {
                             event_queue.push(event);
                         }
                     }

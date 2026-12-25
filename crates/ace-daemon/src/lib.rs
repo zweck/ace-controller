@@ -1,6 +1,7 @@
 mod catalog;
 mod chats;
 mod internet;
+mod link;
 mod loop_configs;
 mod media;
 mod pairing;
@@ -14,5 +15,6 @@ pub mod static_ui;
 mod terminals;
 mod uploads;
 
+pub use link::serve_web;
 pub use pwa::PwaOptions;
 pub use server::{DaemonOptions, run_daemon};

@@ -74,6 +74,7 @@ export ACE_TEST_BIN="$PWD/target/debug/ace"
 - `python3 tests/control.py` tests the installed CLI and skill with isolated data and fixture agents. Set `ACE_TEST_BIN` to select a binary.
 - `node tests/desktop-refresh.cjs` checks desktop updates and reconnects with a real service worker, draft, attachment, running terminal and fixture task. Set `ACE_TEST_BIN` to the build under test and optionally `ACE_TEST_BEFORE_BIN` to a refresh-capable build with different web assets.
 - `node tests/hosts.cjs` checks the nested host menu, saved shortcuts and draft isolation with two temporary loopback hosts. Set `ACE_TEST_BIN` to choose the build.
+- `node tests/voice-chat.cjs` checks the first spoken sentence, background handoff and status questions, microphone mute, late capture callbacks, speech fallback, ordinary dictation and provider-agnostic low-effort step-down across local fixture providers (Claude Code, Antigravity ACP, Codex, OpenCode, Copilot, Gemini CLI and custom launchers). Set `ACE_TEST_PEER=1` for WebRTC.
 - `node tests/chat-smoke.cjs` uses Playwright, Chromium and fixture CLIs with a temporary Git repository.
   Set `ACE_TEST_PEER=1` to exercise the WebRTC data channel, assert no chat traffic travels on HTTP or WebSocket, and test blocked UDP. Set `ACE_MESH_IP` to an assigned private address to include remote pairing and revocation checks.
 - `python3 tests/chat-memory.py` checks release daemon RSS over 1,280 simulated turns. This measures the

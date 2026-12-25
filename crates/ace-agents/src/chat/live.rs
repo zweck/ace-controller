@@ -59,7 +59,9 @@ pub(super) async fn run(
     loop {
         tokio::select! {
             Some(()) = session.updates.recv(), if !turn.is_empty() && !pending => {
-                let text = (session.take_update)()?;
+                let Some(text) = (session.take_update)()? else {
+                    return Ok(ReplyStatus::Stopped);
+                };
                 rpc += 1;
                 write(&mut stdin,json!({"id":rpc,"method":"turn/steer","params":{
                     "threadId":thread,"expectedTurnId":turn,"input":[{"type":"text","text":text}]
@@ -344,7 +346,9 @@ mod tests {
             port: 0,
             updates,
             idle_paused: None,
-            take_update: Box::new(|| Ok("Use teal".into())),
+            fallback_target: None,
+            restart: None,
+            take_update: Box::new(|| Ok(Some("Use teal".into()))),
         };
         let target = serde_json::from_value(json!({"provider":"codex","mode":"dontAsk"}))?;
         let mut text = String::new();

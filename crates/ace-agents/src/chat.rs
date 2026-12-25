@@ -565,6 +565,26 @@ pub fn completion_check_prompt(
     separate_reviewer: bool,
     send_back_marker: Option<&str>,
 ) -> String {
+    completion_check_prompt_with_targets(
+        recent_context,
+        task_request,
+        parallel_context,
+        previous_response,
+        separate_reviewer,
+        send_back_marker,
+        None,
+    )
+}
+
+pub fn completion_check_prompt_with_targets(
+    recent_context: &str,
+    task_request: &str,
+    parallel_context: &str,
+    previous_response: &str,
+    separate_reviewer: bool,
+    send_back_marker: Option<&str>,
+    targets_hint: Option<&str>,
+) -> String {
     let mut out = String::from(
         "You are reviewing a delegated subagent's reply as the ACE completion reviewer.\n\
          [ACE replies] Lead with the outcome, evidence, and any gaps without repeating the previous response. Skip routine skill and tool introductions. Respect the user's requested output format.",
@@ -579,16 +599,32 @@ pub fn completion_check_prompt(
         out.push_str("\n\n");
         out.push_str(parallel);
     }
+    let switch_note = match (
+        send_back_marker,
+        targets_hint.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(_), Some(_)) => {
+            " Optionally put {\"target\":{...}} on the marker line to switch the subagent (for example, stepping up to a stronger model or avoiding a cooled-down provider)."
+        }
+        _ => "",
+    };
     let directive = match (separate_reviewer, send_back_marker) {
         (true, Some(marker)) => format!(
-            "Review only—do not edit files, run mutating commands, or perform the task yourself. If work is incomplete and the subagent should continue the remaining authorized work now and verify it, start your reply with {marker} followed by a newline and concise instructions for the subagent."
+            "Review only—do not edit files, run mutating commands, or perform the task yourself. If work is incomplete and the subagent should continue the remaining authorized work now and verify it, start your reply with {marker} followed by a newline and concise instructions for the subagent.{switch_note}"
         ),
         (true, None) => "Review only—do not edit files, run mutating commands, or perform the task yourself. Report any remaining gaps.".to_string(),
         (false, Some(marker)) => format!(
-            "If work is incomplete, continue the remaining authorized work and verify it (or start your reply with {marker} followed by a newline and concise instructions to send the subagent back)."
+            "If work is incomplete, continue the remaining authorized work and verify it (or start your reply with {marker} followed by a newline and concise instructions to send the subagent back).{switch_note}"
         ),
         (false, None) => "If work is incomplete, continue the remaining authorized work and verify it.".to_string(),
     };
+    if let (Some(_), Some(hint)) = (
+        send_back_marker,
+        targets_hint.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        out.push_str("\n\n");
+        out.push_str(hint);
+    }
     out.push_str(&format!(
         "\n\nLatest user request:\n{task_request}\n\nPrevious response (possibly truncated):\n{previous_response}\n\nACE completion check: {directive} Verify the existing work against the latest user instructions. Do not repeat completed actions or broaden the request. If permission, input, or credentials are needed, stop and explain what is needed. If already finished, do no more work."
     ));
@@ -601,6 +637,26 @@ pub fn orchestrator_query_prompt(
     task_subject: &str,
     question: &str,
     escalate_marker: &str,
+) -> String {
+    orchestrator_query_prompt_with_switch(
+        history,
+        active_tasks,
+        task_subject,
+        question,
+        escalate_marker,
+        None,
+        None,
+    )
+}
+
+pub fn orchestrator_query_prompt_with_switch(
+    history: &str,
+    active_tasks: &[String],
+    task_subject: &str,
+    question: &str,
+    escalate_marker: &str,
+    switch_marker: Option<&str>,
+    targets_hint: Option<&str>,
 ) -> String {
     let thread = if history.trim().is_empty() {
         "(No prior completed main-thread exchanges yet.)"
@@ -615,11 +671,20 @@ pub fn orchestrator_query_prompt(
             serde_json::to_string(active_tasks).unwrap_or_default()
         )
     };
+    let switch_block = match (
+        switch_marker,
+        targets_hint.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(marker), Some(hint)) => format!(
+            "\n{hint}\nIf this subagent is stuck and a different enabled subagent target should take over now, start with {marker} {{\"target\":{{...}}}} followed by a newline and concise handoff instructions."
+        ),
+        _ => String::new(),
+    };
     format!(
         "You are the ACE main-thread orchestrator answering a live read-only question from a delegated subagent.\n\
          Do not edit files, run mutating commands, or perform the task yourself. Answer using main-thread context, user preferences, and read-only project knowledge.\n\
          Safety boundary: escalate if answering requires explicit user approval or confirmation, credentials, destructive actions, external side effects (install, deploy, publish, delete, push), or an unstated user preference that cannot be safely inferred.\n\n\
-         Main thread history:\n{thread}{siblings}\n\n\
+         Main thread history:\n{thread}{siblings}{switch_block}\n\n\
          If escalating, start your response with {escalate_marker} followed by a concise note for the user (ACE pauses the subagent live). Otherwise give a concise, decisive answer.\n\n\
          Subagent task:\n{task_subject}\n\n\
          Subagent question:\n{question}"
@@ -634,6 +699,26 @@ pub fn orchestrator_answer_prompt(
     answer_marker: &str,
     escalate_marker: &str,
 ) -> String {
+    orchestrator_answer_prompt_with_targets(
+        history,
+        active_tasks,
+        task_request,
+        subagent_reply,
+        answer_marker,
+        escalate_marker,
+        None,
+    )
+}
+
+pub fn orchestrator_answer_prompt_with_targets(
+    history: &str,
+    active_tasks: &[String],
+    task_request: &str,
+    subagent_reply: &str,
+    answer_marker: &str,
+    escalate_marker: &str,
+    targets_hint: Option<&str>,
+) -> String {
     let thread = if history.trim().is_empty() {
         "(No prior completed main-thread exchanges yet.)"
     } else {
@@ -647,16 +732,296 @@ pub fn orchestrator_answer_prompt(
             serde_json::to_string(active_tasks).unwrap_or_default()
         )
     };
+    let (targets_block, switch_note) = match targets_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(hint) => (
+            format!("\n\n{hint}"),
+            " Optionally put {\"target\":{...}} on the marker line to switch the subagent (for example, stepping up to a stronger model if it got stuck).",
+        ),
+        None => (String::new(), ""),
+    };
     format!(
         "You are the ACE main-thread orchestrator supervising a delegated subagent that paused with a question or blocker.\n\
          Do not edit files, run mutating commands, or perform the task yourself. Decide whether main-thread context or project knowledge already provides a clear, safe answer.\n\
          Safety boundary: never answer for the user if the subagent needs explicit approval/permission, credentials/login, destructive actions, external side effects (install, deploy, publish, push, delete), or an unstated personal preference where guessing could be wrong.\n\n\
-         Main thread history:\n{thread}{siblings}\n\n\
-         - To answer safely and resume the subagent, start with {answer_marker} followed by a newline and concise continuation instructions.\n\
+         Main thread history:\n{thread}{siblings}{targets_block}\n\n\
+         - To answer safely and resume the subagent, start with {answer_marker} followed by a newline and concise continuation instructions.{switch_note}\n\
          - Otherwise, start with {escalate_marker} so ACE surfaces the question to the user.\n\n\
          Subagent request:\n{task_request}\n\n\
          Subagent reply:\n{subagent_reply}"
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn orchestrator_fallback_prompt(
+    history: &str,
+    active_tasks: &[String],
+    task_request: &str,
+    failed_target: &str,
+    failure_error: &str,
+    partial_reply: &str,
+    targets_hint: &str,
+    switch_marker: &str,
+    abort_marker: &str,
+) -> String {
+    let thread = if history.trim().is_empty() {
+        "(No prior completed main-thread exchanges yet.)"
+    } else {
+        history.trim_end()
+    };
+    let siblings = if active_tasks.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nActive tasks in this chat (context only): {}",
+            serde_json::to_string(active_tasks).unwrap_or_default()
+        )
+    };
+    let partial = if partial_reply.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nPartial output before failure (possibly truncated):\n{}",
+            partial_reply.trim()
+        )
+    };
+    format!(
+        "You are the ACE main-thread orchestrator handling a provider rate, quota, or capacity limit failure on a delegated subagent.\n\
+         Do not edit files, run mutating commands, or perform the task yourself. Pick an alternate installed, enabled, non-cooled-down subagent target if a suitable one exists.\n\
+         Safety boundary: never grant new permissions or bypass user approvals.\n\n\
+         Main thread history:\n{thread}{siblings}\n\n\
+         {targets_hint}\n\n\
+         Failed subagent target: {failed_target}\n\
+         Limit error: {failure_error}{partial}\n\n\
+         - To hand off the task to an alternate target, start with {switch_marker} {{\"target\":{{...}}}} followed by a newline and concise handoff instructions.\n\
+         - If no suitable alternate target is available, start with {abort_marker} followed by a brief note for the user.\n\n\
+         Subagent request:\n{task_request}"
+    )
+}
+
+/// Ordered privilege ceiling used to prevent dynamically routed subagents
+/// from escalating above the chat's selected permission mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PermissionTier {
+    NoTools = 0,
+    ReadOnly = 1,
+    Prompted = 2,
+    WorkspaceWrite = 3,
+    FullAccess = 4,
+}
+
+pub fn custom_mode_tier(mode: &str) -> Option<PermissionTier> {
+    match mode.to_ascii_lowercase().as_str() {
+        "no-tools" | "no_tools" | "none" => Some(PermissionTier::NoTools),
+        "read-only" | "read_only" | "readonly" | "plan" | "ask" => Some(PermissionTier::ReadOnly),
+        "default" | "on-request" | "on_request" | "assisted" | "prompt" | "untrusted" => {
+            Some(PermissionTier::Prompted)
+        }
+        "workspace-write" | "workspace_write" | "accept-edits" | "accept_edits" | "acceptedits"
+        | "dontask" | "auto-review" | "auto_review" | "code" | "build" | "allow-tools"
+        | "allow_tools" => Some(PermissionTier::WorkspaceWrite),
+        "full-access" | "full_access" | "danger-full-access" | "danger_full_access"
+        | "bypasspermissions" | "allow-all" | "allow_all" | "yolo" | "auto" => {
+            Some(PermissionTier::FullAccess)
+        }
+        _ => None,
+    }
+}
+
+pub fn permission_tier(target: &ChatTarget, launcher: Option<&Launcher>) -> PermissionTier {
+    let mode = target.options.mode.as_deref();
+    if target.provider == Kind::Custom || launcher.is_some_and(|l| l.provider == Kind::Custom) {
+        return mode
+            .and_then(custom_mode_tier)
+            .unwrap_or(PermissionTier::FullAccess);
+    }
+    match (&target.provider, mode) {
+        (Kind::Codex, Some("read-only")) => PermissionTier::ReadOnly,
+        (Kind::Codex, Some("on-request") | None) => PermissionTier::Prompted,
+        (Kind::Codex, Some("workspace-write" | "dontAsk" | "auto-review")) => {
+            PermissionTier::WorkspaceWrite
+        }
+        (Kind::Codex, Some("danger-full-access")) => PermissionTier::FullAccess,
+
+        (Kind::ClaudeCode | Kind::Grok, Some("plan")) => PermissionTier::ReadOnly,
+        (Kind::ClaudeCode | Kind::Grok, Some("default") | None) => PermissionTier::Prompted,
+        (Kind::ClaudeCode | Kind::Grok, Some("acceptEdits" | "auto" | "dontAsk")) => {
+            PermissionTier::WorkspaceWrite
+        }
+        (Kind::ClaudeCode | Kind::Grok, Some("bypassPermissions")) => PermissionTier::FullAccess,
+
+        (Kind::Antigravity, Some("plan")) => PermissionTier::ReadOnly,
+        (Kind::Antigravity, Some("default") | None) => PermissionTier::Prompted,
+        (Kind::Antigravity, Some("accept-edits" | "auto" | "native-auto")) => {
+            PermissionTier::WorkspaceWrite
+        }
+        (Kind::Antigravity, Some("full-access")) => PermissionTier::FullAccess,
+
+        (Kind::OpenCode, Some("plan")) => PermissionTier::ReadOnly,
+        (Kind::OpenCode, Some("build") | None) => PermissionTier::WorkspaceWrite,
+        (Kind::OpenCode, Some("auto")) => PermissionTier::FullAccess,
+
+        (Kind::Copilot, Some("plan")) => PermissionTier::ReadOnly,
+        (Kind::Copilot, Some("ask" | "assisted") | None) => PermissionTier::Prompted,
+        (Kind::Copilot, Some("allow-tools")) => PermissionTier::WorkspaceWrite,
+        (Kind::Copilot, Some("allow-all")) => PermissionTier::FullAccess,
+
+        (Kind::GeminiCli, Some("plan")) => PermissionTier::ReadOnly,
+        (Kind::GeminiCli, Some("default") | None) => PermissionTier::Prompted,
+        (Kind::GeminiCli, Some("auto_edit")) => PermissionTier::WorkspaceWrite,
+        (Kind::GeminiCli, Some("yolo")) => PermissionTier::FullAccess,
+
+        (Kind::Aider, Some("ask")) => PermissionTier::ReadOnly,
+        (Kind::Aider, Some("code") | None) => PermissionTier::WorkspaceWrite,
+        (Kind::Aider, Some("auto")) => PermissionTier::FullAccess,
+
+        (Kind::Muse, Some("untrusted" | "on-request") | None) => PermissionTier::Prompted,
+        (Kind::Muse, Some("never")) => PermissionTier::WorkspaceWrite,
+        (Kind::Muse, Some("yolo")) => PermissionTier::FullAccess,
+
+        (Kind::Hermes, Some("ask") | None) => PermissionTier::Prompted,
+        (Kind::Hermes, Some("yolo")) => PermissionTier::FullAccess,
+
+        (Kind::Pi, Some("no-tools")) => PermissionTier::NoTools,
+        (Kind::Pi, Some("read-only")) => PermissionTier::ReadOnly,
+        (Kind::Pi, Some("standard-tools") | None) => PermissionTier::FullAccess,
+
+        _ => PermissionTier::FullAccess,
+    }
+}
+
+/// Select the highest valid permission mode for `kind`/`launcher` that does not
+/// exceed `max_tier`. Returns `None` if this target cannot run safely within
+/// `max_tier`. `Some(None)` indicates an unrestricted custom launcher without
+/// declared modes running under `PermissionTier::FullAccess`.
+pub fn best_mode_for_tier(
+    kind: &Kind,
+    launcher: Option<&Launcher>,
+    max_tier: PermissionTier,
+) -> Option<Option<String>> {
+    if launcher.is_some_and(|l| l.browser_sandbox) {
+        return None;
+    }
+    if *kind == Kind::Custom {
+        let l = launcher?;
+        if l.modes.is_empty() {
+            return (max_tier == PermissionTier::FullAccess).then_some(None);
+        }
+        let best = l
+            .modes
+            .iter()
+            .filter_map(|m| {
+                let tier = custom_mode_tier(m)?;
+                (tier <= max_tier).then_some((tier, m))
+            })
+            .max_by_key(|(tier, _)| *tier)
+            .map(|(_, m)| m.clone());
+        if best.is_some() {
+            return Some(best);
+        }
+        return (max_tier == PermissionTier::FullAccess).then_some(None);
+    }
+    let named = launcher.is_some();
+    let mode: Option<&str> = match kind {
+        Kind::Codex => match max_tier {
+            PermissionTier::NoTools => None,
+            PermissionTier::ReadOnly => Some("read-only"),
+            PermissionTier::Prompted => Some("on-request"),
+            PermissionTier::WorkspaceWrite => Some("dontAsk"),
+            PermissionTier::FullAccess => Some("danger-full-access"),
+        },
+        Kind::ClaudeCode | Kind::Grok => match max_tier {
+            PermissionTier::NoTools => None,
+            PermissionTier::ReadOnly => Some("plan"),
+            PermissionTier::Prompted => Some("default"),
+            PermissionTier::WorkspaceWrite => Some("dontAsk"),
+            PermissionTier::FullAccess => Some("bypassPermissions"),
+        },
+        Kind::Antigravity if named => match max_tier {
+            PermissionTier::NoTools => None,
+            PermissionTier::ReadOnly | PermissionTier::Prompted => Some("plan"),
+            PermissionTier::WorkspaceWrite | PermissionTier::FullAccess => Some("auto"),
+        },
+        Kind::Antigravity => match max_tier {
+            PermissionTier::NoTools => None,
+            PermissionTier::ReadOnly => Some("plan"),
+            PermissionTier::Prompted => Some("default"),
+            PermissionTier::WorkspaceWrite => Some("auto"),
+            PermissionTier::FullAccess => Some("full-access"),
+        },
+        Kind::OpenCode => match max_tier {
+            PermissionTier::NoTools => None,
+            PermissionTier::ReadOnly | PermissionTier::Prompted => Some("plan"),
+            PermissionTier::WorkspaceWrite => Some("build"),
+            PermissionTier::FullAccess => Some("auto"),
+        },
+        Kind::Copilot => match max_tier {
+            PermissionTier::NoTools => None,
+            PermissionTier::ReadOnly => Some("plan"),
+            PermissionTier::Prompted => Some("assisted"),
+            PermissionTier::WorkspaceWrite => Some("allow-tools"),
+            PermissionTier::FullAccess => Some("allow-all"),
+        },
+        Kind::GeminiCli => match max_tier {
+            PermissionTier::NoTools => None,
+            PermissionTier::ReadOnly => Some("plan"),
+            PermissionTier::Prompted => Some("default"),
+            PermissionTier::WorkspaceWrite => Some("auto_edit"),
+            PermissionTier::FullAccess => Some("yolo"),
+        },
+        Kind::Aider => match max_tier {
+            PermissionTier::NoTools => None,
+            PermissionTier::ReadOnly | PermissionTier::Prompted => Some("ask"),
+            PermissionTier::WorkspaceWrite => Some("code"),
+            PermissionTier::FullAccess => Some("auto"),
+        },
+        Kind::Muse => match max_tier {
+            PermissionTier::NoTools | PermissionTier::ReadOnly => None,
+            PermissionTier::Prompted => Some("on-request"),
+            PermissionTier::WorkspaceWrite => Some("never"),
+            PermissionTier::FullAccess => Some("yolo"),
+        },
+        Kind::Hermes => match max_tier {
+            PermissionTier::NoTools | PermissionTier::ReadOnly => None,
+            PermissionTier::Prompted | PermissionTier::WorkspaceWrite => Some("ask"),
+            PermissionTier::FullAccess => Some("yolo"),
+        },
+        Kind::Pi => match max_tier {
+            PermissionTier::NoTools => Some("no-tools"),
+            PermissionTier::ReadOnly
+            | PermissionTier::Prompted
+            | PermissionTier::WorkspaceWrite => Some("read-only"),
+            PermissionTier::FullAccess => Some("standard-tools"),
+        },
+        Kind::Conductor | Kind::Shell | Kind::Custom => None,
+    };
+    mode.map(|m| Some(m.to_owned()))
+}
+
+pub fn target_within_tier(
+    target: &ChatTarget,
+    launcher: Option<&Launcher>,
+    max_tier: PermissionTier,
+) -> bool {
+    !launcher.is_some_and(|l| l.browser_sandbox) && permission_tier(target, launcher) <= max_tier
+}
+
+pub fn clamp_target_mode(
+    target: &ChatTarget,
+    launcher: Option<&Launcher>,
+    max_tier: PermissionTier,
+) -> Option<ChatTarget> {
+    if launcher.is_some_and(|l| l.browser_sandbox) {
+        return None;
+    }
+    let mut candidate = target.clone();
+    if max_tier <= PermissionTier::ReadOnly {
+        candidate.options.swarm = false;
+    }
+    if permission_tier(&candidate, launcher) > max_tier {
+        candidate.options.mode = best_mode_for_tier(&candidate.provider, launcher, max_tier)?;
+    }
+    validate_selection(&candidate, launcher).ok()?;
+    Some(candidate)
 }
 
 /// Downgrade a provider target to a read-only/plan mode for orchestrator
@@ -690,11 +1055,115 @@ pub fn read_only_target(target: &ChatTarget, launcher: Option<&Launcher>) -> Cha
     ro
 }
 
+/// Keep the agent's spoken plan separate from the work being delegated.
+pub fn voice_prompt(ctx: &PromptContext<'_>, handoff: &str) -> String {
+    let role = format!(
+        r#"You are the main ACE chat in hands-free mode. [ACE voice chat]
+Answer conversation and status questions directly in one or two short spoken sentences. Start with the answer. Ask if unclear. Preserve all constraints, approvals and required cards. You have recent context only. Do not use tools here.
+For work needing tools, changes, investigation or fuller context, immediately return only {handoff}{{"say":"I'll check the failing test and trace its cause."}}
+Replace the example with one specific spoken sentence under 160 characters about your first step. Never claim success or permission. The original request goes to the worker, which must verify scope and approvals. Never restart work already underway."#
+    );
+    assemble_prompt(ctx, Some(&role))
+}
+
+fn is_low_or_lower_effort(effort: &str) -> bool {
+    matches!(effort, "none" | "off" | "minimal" | "low")
+}
+
+fn is_higher_effort(effort: &str) -> bool {
+    matches!(
+        effort,
+        "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
+    )
+}
+
+fn embedded_antigravity_effort(target: &ChatTarget) -> Option<&str> {
+    if target.provider != Kind::Antigravity {
+        return None;
+    }
+    let (base, level) = target.model.as_deref()?.rsplit_once('-')?;
+    (!base.is_empty() && choices(&Kind::Antigravity).1.contains(&level)).then_some(level)
+}
+
+/// Only the short voice turn can use a lower reasoning level. Check provider
+/// and launcher capabilities (and local per-model catalogs when available)
+/// first. Never change the stored target.
+pub async fn voice_target(target: &ChatTarget, launcher: Option<&Launcher>) -> Option<ChatTarget> {
+    if target.options.swarm {
+        return None;
+    }
+    let low_idx = if target.provider == Kind::Custom {
+        let l = launcher.filter(|l| {
+            l.provider == Kind::Custom && !l.browser_sandbox && l.effort_flag.is_some()
+        })?;
+        l.efforts.iter().position(|v| v == "low")?
+    } else {
+        choices(&target.provider)
+            .1
+            .iter()
+            .position(|&v| v == "low")?
+    };
+
+    match target.options.effort.as_deref() {
+        Some(cur) if is_low_or_lower_effort(cur) => return None,
+        Some(cur) => {
+            let above_low = if target.provider == Kind::Custom {
+                let l = launcher?;
+                is_higher_effort(cur)
+                    || l.efforts
+                        .iter()
+                        .position(|v| v == cur)
+                        .is_some_and(|i| i > low_idx)
+            } else {
+                is_higher_effort(cur)
+            };
+            if !above_low {
+                return None;
+            }
+        }
+        None => match target.provider {
+            Kind::Codex | Kind::Custom => {}
+            Kind::Antigravity => match embedded_antigravity_effort(target) {
+                Some(level) if is_low_or_lower_effort(level) => return None,
+                Some(level) if is_higher_effort(level) => {}
+                // Built-in ACP negotiates thought_level live and falls back
+                // cleanly if the selected model does not offer "low".
+                None if launcher.is_none() => {}
+                _ => return None,
+            },
+            _ => return None,
+        },
+    }
+
+    if target.provider == Kind::Codex {
+        let model = target.model.as_ref()?;
+        let catalog = models(Kind::Codex, launcher).await;
+        if !catalog.efforts.get(model)?.iter().any(|v| v == "low") {
+            return None;
+        }
+    }
+
+    let mut voice = target.clone();
+    voice.options.effort = Some("low".into());
+    validate_selection(&voice, launcher).ok()?;
+    Some(voice)
+}
+
 pub fn main_prompt(
     ctx: &PromptContext<'_>,
     handoff: &str,
     active: &[&str],
     capacity: usize,
+) -> String {
+    main_prompt_with_targets(ctx, handoff, active, capacity, None)
+}
+
+pub fn main_prompt_with_targets(
+    ctx: &PromptContext<'_>,
+    handoff: &str,
+    active: &[&str],
+    capacity: usize,
+    targets_hint: Option<&str>,
 ) -> String {
     let mut routes = String::new();
     if !active.is_empty() {
@@ -708,11 +1177,17 @@ pub fn main_prompt(
             r#"For 2–{capacity} independent, substantial concurrent tasks (never dependent steps, shared files, fix+tests, or shared approvals), reply with the marker + {{"split_before":["verbatim start of 2nd task",...]}} (unique exact prefixes in order, excluding 1st task, no other text). "#
         ));
     }
+    let target_guidance = match targets_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(hint) => format!(
+            " When delegating, you may optionally include {{\"target\":{{...}}}} (profile or provider/launcher/model/effort/mode; omit unchanged fields) for a single task or with \"adjust\", or \"targets\":[{{...}},...] (one per split task, null for default) with \"split_before\"—for example to pick a cheaper/faster model for routine work, a stronger model for hard work, or avoid a cooled-down provider.\n{hint}"
+        ),
+        None => String::new(),
+    };
     let role = format!(
         "You are the main ACE chat. Before replying or using tools, silently estimate total time (investigation, tools, edits, verification) for questions and commands alike. \
          Private routing marker: {handoff}. \
          {routes}If it fits within ~90 seconds (including quick commands or small edits), do it here while preserving concurrent unrelated changes. \
-         Otherwise—even for complex questions—reply immediately with the marker alone so ACE delegates the request to a subagent."
+         Otherwise—even for complex questions—reply immediately with the marker alone so ACE delegates the request to a subagent.{target_guidance}"
     );
     assemble_prompt(ctx, Some(&role))
 }
@@ -986,7 +1461,14 @@ pub struct Session {
     // live turn is ready to receive it. One-shot providers just exit.
     pub updates: mpsc::Receiver<()>,
     pub idle_paused: Option<watch::Receiver<bool>>,
-    pub take_update: Box<dyn Fn() -> Result<String> + Send>,
+    /// Original target when an opportunistic voice effort step-down is active.
+    /// Providers that negotiate live capabilities (e.g. ACP) can fall back to
+    /// its effort if "low" is unavailable for the selected model.
+    pub fallback_target: Option<ChatTarget>,
+    /// Signals a clean restart (e.g. mid-run target switch) without marking the run stopped.
+    pub restart: Option<watch::Receiver<bool>>,
+    /// Returns `Ok(None)` when the pending adjustment requires restarting on a new target.
+    pub take_update: Box<dyn Fn() -> Result<Option<String>> + Send>,
 }
 
 const AGENT_IDLE_LIMIT: Duration = Duration::from_secs(300);
@@ -1072,17 +1554,37 @@ pub async fn run(
         let stdout = child.stdout.take().unwrap();
         let input = child.stdin.take().context("Missing Codex input")?;
         let prompt = provider_prompt(target, launcher, prompt);
+        let mut restart = session.restart.take();
+        let restart_fut = async {
+            match restart.as_mut() {
+                Some(rx) => {
+                    let _ = rx.wait_for(|&r| r).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         let result = tokio::select! {
             _ = &mut cancel => Ok(ReplyStatus::Stopped),
+            _ = restart_fut => Ok(ReplyStatus::Stopped),
             result = live::run(input,stdout,target,&prompt,session,output) => result,
         };
         terminate(&mut child).await;
         return result;
     }
     let idle_paused = session.idle_paused.take();
+    let mut restart = session.restart.take();
     let stop = async {
+        let restart_fut = async {
+            match restart.as_mut() {
+                Some(rx) => {
+                    let _ = rx.wait_for(|&r| r).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             _ = cancel => Ok(()),
+            _ = restart_fut => Ok(()),
             Some(()) = session.updates.recv() => Ok(()),
         }
     };
@@ -1100,6 +1602,7 @@ pub async fn run(
                 review,
                 watchdog: Watchdog::default(),
                 idle_paused,
+                fallback_target: session.fallback_target.as_ref(),
             },
             stop,
             output,
@@ -1142,6 +1645,7 @@ pub async fn run_iteration(
                 review,
                 watchdog,
                 idle_paused: None,
+                fallback_target: None,
             },
             stop,
             collect,
@@ -1293,7 +1797,14 @@ async fn run_print(
                 agy.finish(status.success(), &tail, &mut output)?;
                 return Ok(ReplyStatus::Completed);
             }
-            let msg=tail.lines().rev().find(|s|!s.trim().is_empty()).unwrap_or_default();
+            let lines: Vec<&str> = tail
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .rev()
+                .take(3)
+                .collect();
+            let msg = lines.into_iter().rev().collect::<Vec<_>>().join(" | ");
             bail!("Agent exited ({status}). {}",msg.chars().take(280).collect::<String>());
         }
 
@@ -1875,5 +2386,474 @@ mod tests {
             "check prompt too large: {}",
             check.len()
         );
+    }
+
+    #[tokio::test]
+    async fn voice_target_steps_down_built_in_providers_and_preserves_lower_or_unsupported_choices()
+    {
+        for (provider, model, mode, higher, flag, lower_or_same) in [
+            (
+                Kind::ClaudeCode,
+                Some("opus"),
+                Some("dontAsk"),
+                "xhigh",
+                "--effort",
+                &["low"][..],
+            ),
+            (
+                Kind::Copilot,
+                Some("gpt-5"),
+                Some("ask"),
+                "high",
+                "--reasoning-effort",
+                &["none", "minimal", "low"][..],
+            ),
+            (
+                Kind::Muse,
+                None,
+                Some("never"),
+                "ultra",
+                "--reasoning-effort",
+                &["none", "minimal", "low"][..],
+            ),
+            (
+                Kind::Aider,
+                None,
+                Some("ask"),
+                "high",
+                "--reasoning-effort",
+                &["low"][..],
+            ),
+            (
+                Kind::Hermes,
+                None,
+                Some("ask"),
+                "max",
+                "--reasoning",
+                &["none", "minimal", "low"][..],
+            ),
+            (
+                Kind::Grok,
+                None,
+                Some("default"),
+                "high",
+                "--reasoning-effort",
+                &["low"][..],
+            ),
+            (
+                Kind::Pi,
+                None,
+                Some("read-only"),
+                "xhigh",
+                "--thinking",
+                &["off", "minimal", "low"][..],
+            ),
+        ] {
+            let target: ChatTarget = serde_json::from_value(json!({
+                "provider": provider, "model": model, "mode": mode, "effort": higher
+            }))
+            .unwrap();
+            let stepped = voice_target(&target, None)
+                .await
+                .unwrap_or_else(|| panic!("expected low voice target for {provider:?}"));
+            assert_eq!(stepped.options.effort.as_deref(), Some("low"));
+            assert_eq!(stepped.provider, target.provider);
+            assert_eq!(stepped.model, target.model);
+            assert_eq!(stepped.options.mode, target.options.mode);
+            let cmd = command(&stepped, "hello", None).unwrap();
+            let args: Vec<_> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_str().unwrap())
+                .collect();
+            assert!(
+                args.windows(2).any(|w| w == [flag, "low"]),
+                "{provider:?}: {args:?}"
+            );
+
+            for keep in lower_or_same {
+                let mut same = target.clone();
+                same.options.effort = Some((*keep).into());
+                assert_eq!(voice_target(&same, None).await, None, "{provider:?} {keep}");
+            }
+            let mut default_effort = target.clone();
+            default_effort.options.effort = None;
+            assert_eq!(
+                voice_target(&default_effort, None).await,
+                None,
+                "{provider:?} default effort should stay untouched without per-model proof"
+            );
+            let mut swarm_target = target.clone();
+            swarm_target.options.swarm = true;
+            assert_eq!(voice_target(&swarm_target, None).await, None);
+        }
+
+        // OpenCode requires provider/model without a #variant suffix.
+        let oc_ok: ChatTarget = serde_json::from_value(json!({
+            "provider": "open_code", "model": "anthropic/claude-opus-4", "mode": "build", "effort": "high"
+        }))
+        .unwrap();
+        let oc_voice = voice_target(&oc_ok, None).await.unwrap();
+        assert_eq!(oc_voice.options.effort.as_deref(), Some("low"));
+        let oc_args: Vec<_> = command(&oc_voice, "hello", None)
+            .unwrap()
+            .as_std()
+            .get_args()
+            .map(|a| a.to_str().unwrap().to_owned())
+            .collect();
+        assert!(
+            oc_args
+                .windows(2)
+                .any(|w| w == ["--model", "anthropic/claude-opus-4#low"]),
+            "{oc_args:?}"
+        );
+        for unchanged in [
+            json!({"provider":"open_code","model":"anthropic/claude-opus-4","effort":"minimal"}),
+            json!({"provider":"open_code","model":"anthropic/claude-opus-4","effort":"low"}),
+            json!({"provider":"open_code","model":"anthropic/claude-opus-4"}),
+            json!({"provider":"open_code","model":"anthropic/claude-opus-4#high"}),
+            json!({"provider":"open_code","effort":"high"}),
+            json!({"provider":"gemini_cli","mode":"default"}),
+            json!({"provider":"shell"}),
+            json!({"provider":"conductor"}),
+        ] {
+            let t: ChatTarget = serde_json::from_value(unchanged.clone()).unwrap();
+            assert_eq!(voice_target(&t, None).await, None, "{unchanged}");
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_target_handles_antigravity_variants_and_named_launchers() {
+        for raw in [
+            json!({"provider":"antigravity","model":"gemini-4-neon-xhigh","mode":"full-access"}),
+            json!({"provider":"antigravity","model":"gemini-4-neon-medium","mode":"default"}),
+            json!({"provider":"antigravity","model":"gemini-4-neon","effort":"high","mode":"full-access"}),
+            json!({"provider":"antigravity","model":"gemini-pro-orchestrator","mode":"full-access"}),
+            json!({"provider":"antigravity","mode":"full-access"}),
+        ] {
+            let t: ChatTarget = serde_json::from_value(raw.clone()).unwrap();
+            let stepped = voice_target(&t, None)
+                .await
+                .unwrap_or_else(|| panic!("expected step-down for {raw}"));
+            assert_eq!(stepped.options.effort.as_deref(), Some("low"));
+            assert_eq!(stepped.model, t.model);
+            assert_eq!(stepped.options.mode, t.options.mode);
+        }
+        for raw in [
+            json!({"provider":"antigravity","model":"gemini-4-neon-low","mode":"full-access"}),
+            json!({"provider":"antigravity","model":"gemini-4-neon-none","mode":"full-access"}),
+            json!({"provider":"antigravity","model":"gemini-4-neon-xhigh","effort":"none","mode":"full-access"}),
+            json!({"provider":"antigravity","model":"gemini-4-neon","effort":"low","mode":"full-access"}),
+        ] {
+            let t: ChatTarget = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(voice_target(&t, None).await, None, "{raw}");
+        }
+
+        let named: Launcher = serde_json::from_value(json!({
+            "provider":"antigravity","label":"Named","command":["agy"]
+        }))
+        .unwrap();
+        for raw in [
+            json!({"provider":"antigravity","launcher":"named","model":"gemini-4-neon-xhigh","mode":"auto"}),
+            json!({"provider":"antigravity","launcher":"named","model":"gemini-4-neon","mode":"auto","effort":"high"}),
+        ] {
+            let t: ChatTarget = serde_json::from_value(raw.clone()).unwrap();
+            let stepped = voice_target(&t, Some(&named)).await.unwrap();
+            assert_eq!(stepped.options.effort.as_deref(), Some("low"));
+            let args: Vec<_> = command(&stepped, "hi", Some(&named))
+                .unwrap()
+                .as_std()
+                .get_args()
+                .map(|a| a.to_str().unwrap().to_owned())
+                .collect();
+            assert!(
+                args.windows(2).any(|w| w == ["--effort", "low"]),
+                "{args:?}"
+            );
+        }
+        for raw in [
+            json!({"provider":"antigravity","launcher":"named","model":"gemini-4-neon-none","mode":"auto"}),
+            json!({"provider":"antigravity","launcher":"named","model":"gemini-pro-orchestrator","mode":"auto"}),
+            json!({"provider":"antigravity","launcher":"named","model":"gemini-4-neon-xhigh","mode":"full-access"}),
+        ] {
+            let t: ChatTarget = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(voice_target(&t, Some(&named)).await, None, "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_target_respects_codex_local_model_catalog_and_launcher_home() {
+        let dir = std::env::temp_dir().join(format!("ace-codex-voice-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("models_cache.json"),
+            json!({"models":[
+                {"slug":"fast-capable","visibility":"list","supported_reasoning_levels":[
+                    {"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"},{"effort":"persistent"}
+                ]},
+                {"slug":"high-only","visibility":"list","supported_reasoning_levels":[
+                    {"effort":"medium"},{"effort":"high"},{"effort":"xhigh"}
+                ]},
+                {"slug":"no-reasoning","visibility":"list","supported_reasoning_levels":[]}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let launcher: Launcher = serde_json::from_value(json!({
+            "provider":"codex","label":"Isolated Codex","command":["codex"],
+            "env":{"CODEX_HOME": dir.display().to_string()}
+        }))
+        .unwrap();
+
+        for effort in [None, Some("medium"), Some("xhigh"), Some("persistent")] {
+            let t: ChatTarget = serde_json::from_value(json!({
+                "provider":"codex","launcher":"iso","model":"fast-capable","mode":"dontAsk","effort":effort
+            }))
+            .unwrap();
+            let stepped = voice_target(&t, Some(&launcher)).await.unwrap();
+            assert_eq!(stepped.options.effort.as_deref(), Some("low"));
+        }
+        for raw in [
+            json!({"provider":"codex","launcher":"iso","model":"fast-capable","effort":"low"}),
+            json!({"provider":"codex","launcher":"iso","model":"fast-capable","effort":"xhigh","swarm":true}),
+            json!({"provider":"codex","launcher":"iso","model":"high-only","effort":"xhigh"}),
+            json!({"provider":"codex","launcher":"iso","model":"high-only"}),
+            json!({"provider":"codex","launcher":"iso","model":"no-reasoning"}),
+            json!({"provider":"codex","launcher":"iso","effort":"high"}),
+        ] {
+            let t: ChatTarget = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(voice_target(&t, Some(&launcher)).await, None, "{raw}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn voice_target_uses_custom_launcher_effort_capabilities() {
+        let with_low: Launcher = serde_json::from_value(json!({
+            "provider":"custom","label":"Custom Low","command":["custom-cli"],
+            "effort_flag":"--budget","efforts":["fast","low","deep"],"swarm_args":["--swarm"]
+        }))
+        .unwrap();
+        for effort in [None, Some("deep")] {
+            let t: ChatTarget = serde_json::from_value(json!({
+                "provider":"custom","launcher":"c1","effort":effort
+            }))
+            .unwrap();
+            let stepped = voice_target(&t, Some(&with_low)).await.unwrap();
+            assert_eq!(stepped.options.effort.as_deref(), Some("low"));
+            let args: Vec<_> = command(&stepped, "hi", Some(&with_low))
+                .unwrap()
+                .as_std()
+                .get_args()
+                .map(|a| a.to_str().unwrap().to_owned())
+                .collect();
+            assert!(
+                args.windows(2).any(|w| w == ["--budget", "low"]),
+                "{args:?}"
+            );
+        }
+        for raw in [
+            json!({"provider":"custom","launcher":"c1","effort":"low"}),
+            json!({"provider":"custom","launcher":"c1","effort":"fast"}),
+            json!({"provider":"custom","launcher":"c1","effort":"deep","swarm":true}),
+        ] {
+            let t: ChatTarget = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(voice_target(&t, Some(&with_low)).await, None, "{raw}");
+        }
+
+        let descending: Launcher = serde_json::from_value(json!({
+            "provider":"custom","label":"Desc","command":["custom-cli"],
+            "effort_flag":"--effort","efforts":["high","medium","low"]
+        }))
+        .unwrap();
+        let desc_t: ChatTarget = serde_json::from_value(json!({
+            "provider":"custom","launcher":"desc","effort":"high"
+        }))
+        .unwrap();
+        assert_eq!(
+            voice_target(&desc_t, Some(&descending))
+                .await
+                .unwrap()
+                .options
+                .effort
+                .as_deref(),
+            Some("low")
+        );
+
+        let no_low: Launcher = serde_json::from_value(json!({
+            "provider":"custom","label":"Deep Only","command":["custom-cli"],
+            "effort_flag":"--budget","efforts":["deep"]
+        }))
+        .unwrap();
+        for effort in [None, Some("deep")] {
+            let t: ChatTarget = serde_json::from_value(json!({
+                "provider":"custom","launcher":"c2","effort":effort
+            }))
+            .unwrap();
+            assert_eq!(voice_target(&t, Some(&no_low)).await, None);
+        }
+
+        let plain: Launcher = serde_json::from_value(json!({
+            "provider":"custom","label":"Plain","command":["custom-cli"]
+        }))
+        .unwrap();
+        let plain_t: ChatTarget = serde_json::from_value(json!({
+            "provider":"custom","launcher":"c3"
+        }))
+        .unwrap();
+        assert_eq!(voice_target(&plain_t, Some(&plain)).await, None);
+    }
+
+    #[test]
+    fn permission_tiers_cover_all_providers_and_never_escalate() {
+        let providers = [
+            Kind::Codex,
+            Kind::ClaudeCode,
+            Kind::OpenCode,
+            Kind::Copilot,
+            Kind::Muse,
+            Kind::Aider,
+            Kind::GeminiCli,
+            Kind::Hermes,
+            Kind::Antigravity,
+            Kind::Grok,
+            Kind::Pi,
+        ];
+        let tiers = [
+            PermissionTier::NoTools,
+            PermissionTier::ReadOnly,
+            PermissionTier::Prompted,
+            PermissionTier::WorkspaceWrite,
+            PermissionTier::FullAccess,
+        ];
+        for provider in &providers {
+            for &tier in &tiers {
+                if let Some(mode) = best_mode_for_tier(provider, None, tier) {
+                    let target = ChatTarget::from_mode(provider.clone(), mode);
+                    validate_selection(&target, None)
+                        .unwrap_or_else(|e| panic!("{provider:?} at {tier:?}: {e}"));
+                    assert!(
+                        permission_tier(&target, None) <= tier,
+                        "{provider:?} exceeded {tier:?}: {:?}",
+                        target.options.mode
+                    );
+                }
+            }
+        }
+        // Hermes and Muse lack read-only modes and must not run under ReadOnly.
+        assert!(best_mode_for_tier(&Kind::Hermes, None, PermissionTier::ReadOnly).is_none());
+        assert!(best_mode_for_tier(&Kind::Muse, None, PermissionTier::ReadOnly).is_none());
+        // Only Pi supports NoTools among built-ins.
+        assert_eq!(
+            best_mode_for_tier(&Kind::Pi, None, PermissionTier::NoTools),
+            Some(Some("no-tools".into()))
+        );
+        assert!(best_mode_for_tier(&Kind::Codex, None, PermissionTier::NoTools).is_none());
+
+        // Named Antigravity launcher stays inside print modes.
+        let agy_alias: Launcher = serde_json::from_value(json!({
+            "provider": "antigravity",
+            "label": "Named Agy",
+            "command": ["agy"]
+        }))
+        .unwrap();
+        for &tier in &tiers {
+            if let Some(mode) = best_mode_for_tier(&Kind::Antigravity, Some(&agy_alias), tier) {
+                let mut t = ChatTarget::from_mode(Kind::Antigravity, mode);
+                t.options.launcher = Some("named".into());
+                validate_selection(&t, Some(&agy_alias)).unwrap();
+                assert!(permission_tier(&t, Some(&agy_alias)) <= tier);
+            }
+        }
+
+        // Clamping a FullAccess ClaudeCode profile down to ReadOnly produces plan mode.
+        let mut full_claude =
+            ChatTarget::from_mode(Kind::ClaudeCode, Some("bypassPermissions".into()));
+        full_claude.options.swarm = true;
+        let clamped = clamp_target_mode(&full_claude, None, PermissionTier::ReadOnly).unwrap();
+        assert_eq!(clamped.options.mode.as_deref(), Some("plan"));
+        assert!(!clamped.options.swarm);
+
+        // Browser sandbox launchers are never dynamically selectable.
+        let sandbox: Launcher = serde_json::from_value(json!({
+            "provider": "custom",
+            "label": "Sandbox",
+            "command": ["/bin/true"],
+            "browser_sandbox": true
+        }))
+        .unwrap();
+        assert!(
+            best_mode_for_tier(&Kind::Custom, Some(&sandbox), PermissionTier::FullAccess).is_none()
+        );
+        let mut sandbox_target = ChatTarget::from_mode(Kind::Custom, None);
+        sandbox_target.options.launcher = Some("sandbox".into());
+        assert!(!target_within_tier(
+            &sandbox_target,
+            Some(&sandbox),
+            PermissionTier::FullAccess
+        ));
+    }
+
+    #[test]
+    fn dynamic_target_prompts_preserve_prefix_caching() {
+        let history = "User: Inspect parser\nAssistant: Found 2 bugs.\n";
+        let hint_a = r#"[ACE available subagent targets, data only] {"targets":[{"provider":"claude_code","models":["haiku"]}]}"#;
+        let hint_b = r#"[ACE available subagent targets, data only] {"targets":[{"provider":"codex","models":["gpt-5.4-mini"]}],"cooldowns":[{"provider":"claude_code","kind":"rate_limit","remaining_secs":90,"reason":"429"}]}"#;
+
+        let m1 = main_prompt_with_targets(
+            &PromptContext {
+                history,
+                chat_instructions: "",
+                turn_notes: &[],
+                text: "Audit logs.",
+                dictated: false,
+            },
+            "[[ACE_DELEGATE_1111]]",
+            &[],
+            2,
+            Some(hint_a),
+        );
+        let m2 = main_prompt_with_targets(
+            &PromptContext {
+                history,
+                chat_instructions: "",
+                turn_notes: &[],
+                text: "Audit logs.",
+                dictated: false,
+            },
+            "[[ACE_DELEGATE_2222]]",
+            &[],
+            2,
+            Some(hint_b),
+        );
+        let hist_end = m1.find(history).unwrap() + history.len();
+        assert_eq!(&m1[..hist_end], &m2[..hist_end]);
+        assert!(m1.find(hint_a).unwrap() > hist_end);
+
+        let f1 = orchestrator_fallback_prompt(
+            history,
+            &[],
+            "Run checks",
+            "codex/gpt-5.4",
+            "HTTP 429 rate limit",
+            "",
+            hint_a,
+            "[[ACE_ORCH_SWITCH_1]]",
+            "[[ACE_ORCH_ABORT_1]]",
+        );
+        let f2 = orchestrator_fallback_prompt(
+            history,
+            &["sibling".into()],
+            "Run checks",
+            "claude_code/sonnet",
+            "RESOURCE_EXHAUSTED",
+            "partial",
+            hint_b,
+            "[[ACE_ORCH_SWITCH_2]]",
+            "[[ACE_ORCH_ABORT_2]]",
+        );
+        let f_end = f1.find(history.trim_end()).unwrap() + history.trim_end().len();
+        assert_eq!(&f1[..f_end], &f2[..f_end]);
+        assert!(f1.find("[[ACE_ORCH_SWITCH_1]]").unwrap() > f_end);
     }
 }

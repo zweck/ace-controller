@@ -1,4 +1,6 @@
+import { scope, storage as localStorage } from "./web-link.js";
 import { icon } from "./icons.js";
+import { enableWorkspaceReorder } from "./workspace-reorder.js";
 
 const $ = (id) => document.getElementById(id);
 let data, api, select, current, editing, blocked;
@@ -7,6 +9,7 @@ const spaceListeners = new Set();
 let selected = Number(localStorage.getItem("ace.workspace")) || 0;
 const collapseKey = (id) => "ace.workspaceCollapsed." + id;
 const hiddenPrefix = "ace.workspaceHidden.";
+const orderPrefix = "ace.workspaceOrder.";
 let lastActiveSig = "";
 let lastHiddenSig = "";
 let lastArchivedSig = "";
@@ -91,7 +94,7 @@ function button(label, cls = "") {
   return b;
 }
 
-function row(w, hidden = false) {
+function row(w, { hidden = false, orderGroup } = {}) {
   const scratch = w.id === data.scratch_id;
   const line = document.createElement("div");
   line.className = "space-row";
@@ -119,6 +122,11 @@ function row(w, hidden = false) {
     name.onclick = () => editSpace(latestSpace());
   } else {
     name.setAttribute("aria-controls", "contexts-" + w.id);
+    if (orderGroup) {
+      line.dataset.orderGroup = orderGroup;
+      name.title += "\nHold and drag to reorder, or use Alt + ↑ / ↓";
+      name.setAttribute("aria-keyshortcuts", "Alt+ArrowUp Alt+ArrowDown");
+    }
     name.onclick = () => {
       // Browsing the sidebar must never change the destination of a draft or terminal.
       const group = $("contexts-" + w.id);
@@ -160,19 +168,64 @@ function rowSignature(items) {
   return items.map((w) => `${w.id}:${w.name}:${w.chats}:${w.pinned}:${w.root === w.path}:${w.id === data.scratch_id}`).join("|");
 }
 
+function savedOrder(group) {
+  try {
+    const ids = JSON.parse(localStorage.getItem(orderPrefix + group));
+    if (Array.isArray(ids)) return ids.filter(Number.isSafeInteger);
+  } catch {}
+  return [];
+}
+
+function sortSection(items, group) {
+  if (items.length < 2) return;
+  const order = savedOrder(group);
+  const ranks = new Map(order.map((id, i) => [id, i]));
+  items.sort((a, b) => (ranks.get(a.id) ?? order.length) - (ranks.get(b.id) ?? order.length));
+}
+
+function moveWorkspace(rows, from, to, { focus = false } = {}) {
+  const group = rows[from].dataset.orderGroup;
+  const visible = rows.map((row) => Number(row.dataset.spaceId));
+  // Keep the positions of hidden workspaces. Newly added ones follow the saved list.
+  const ids = [...new Set([...savedOrder(group), ...visible])];
+  const [id] = ids.splice(ids.indexOf(visible[from]), 1);
+  ids.splice(ids.indexOf(visible[to]) + Number(to > from), 0, id);
+  const issue = $("spaceOrderIssue");
+  try {
+    localStorage.setItem(orderPrefix + group, JSON.stringify(ids));
+    issue.textContent = "";
+  } catch {
+    issue.textContent = "Couldn’t save the workspace order. Check device storage and try again.";
+    return;
+  }
+  render();
+  const link = $("spaces").querySelector(`[data-space-id="${id}"] .space-link`);
+  if (focus) link?.focus({ preventScroll: true });
+  link?.scrollIntoView({ block: "nearest" });
+}
+
+const cancelReorder = enableWorkspaceReorder($("spaces"), moveWorkspace);
+
 function render() {
   const spacesEl = $("spaces");
   // Hiding affects only the sidebar. Keep the current chat, terminal and workspace pickers intact.
-  const spaces = [], hidden = [];
+  const scratch = [], pinned = [], regular = [], hidden = [];
   for (const w of activeWorkspaces()) {
     if (localStorage.getItem(hiddenPrefix + w.id) === "true") hidden.push(w);
-    else spaces.push(w);
+    else if (w.id === data.scratch_id) scratch.push(w);
+    else if (w.pinned) pinned.push(w);
+    else regular.push(w);
   }
-  spaces.sort((a, b) => Number(b.id === data.scratch_id) - Number(a.id === data.scratch_id));
-  const activeSig = rowSignature(spaces);
+  sortSection(pinned, "pinned");
+  sortSection(regular, "regular");
+  const activeSig = rowSignature([...scratch, ...pinned, ...regular]);
   if (activeSig !== lastActiveSig) {
+    cancelReorder();
     lastActiveSig = activeSig;
-    spacesEl.replaceChildren(...spaces.flatMap((w) => [row(w), contextGroup(w)]));
+    const section = (items, group) => items.flatMap((w) => [
+      row(w, { orderGroup: items.length > 1 && group }), contextGroup(w),
+    ]);
+    spacesEl.replaceChildren(...section(scratch), ...section(pinned, "pinned"), ...section(regular, "regular"));
   }
   for (const el of spacesEl.querySelectorAll(":scope > .space-row")) {
     const id = Number(el.dataset.spaceId);
@@ -188,7 +241,7 @@ function render() {
     $("hiddenWorkspaces").hidden = !hidden.length;
     if (!hidden.length) $("hiddenWorkspaces").open = false;
     $("hiddenSpaceCount").textContent = `(${hidden.length})`;
-    $("hiddenSpaces").replaceChildren(...hidden.map((w) => row(w, true)));
+    $("hiddenSpaces").replaceChildren(...hidden.map((w) => row(w, { hidden: true })));
   }
   const archived = data.items.filter((w) => w.archived);
   $("archive").hidden = !archived.length;
@@ -249,7 +302,7 @@ $("hideSpace").onclick = () => {
   $("hiddenWorkspaces").querySelector("summary").focus();
 };
 window.addEventListener("storage", (event) => {
-  if (data && event.key?.startsWith(hiddenPrefix)) render();
+  if (data && (event.key?.startsWith(scope + hiddenPrefix) || event.key?.startsWith(scope + orderPrefix))) render();
 });
 
 // --- Fast Workspace Folder Search & Browser ---

@@ -875,6 +875,38 @@ input,
   color: var(--sb-space-active);
 }
 
+#spaces {
+  position: relative;
+}
+
+.space-row[data-order-group] .space-link {
+  cursor: grab;
+  -webkit-touch-callout: none;
+}
+
+#spaces.reordering,
+#spaces.reordering * {
+  cursor: grabbing;
+  overflow-anchor: none;
+}
+
+#spaces.reordering .space-lifted {
+  position: relative;
+  z-index: 1;
+  background: var(--surface-elevated);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 20%), 0 0 0 1px var(--border-strong);
+}
+
+#spaces.reordering .space-lifted + .context-group {
+  display: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  #spaces.reordering > :not(.space-lifted) {
+    transition: translate 120ms var(--ease-out-quart);
+  }
+}
+
 .space-link {
   flex: 1;
   text-align: left;
@@ -2603,6 +2635,51 @@ article.check.msg-enter {
   color: var(--amber);
 }
 
+/* Keep connection status inside the composer so it also fits above a
+   mobile keyboard when the header only has space for a status dot. */
+#webOffline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 0 9px 5px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border-default);
+  color: var(--ink-secondary);
+  font-size: 13px;
+  line-height: 1.45;
+}
+#webOffline strong {
+  color: var(--amber);
+}
+#webOffline [role="status"] span {
+  display: block;
+  font-size: 12px;
+}
+#offlineDetails {
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+  padding-left: 8px;
+  color: var(--ink-primary);
+  font-weight: 550;
+}
+#offlineDetails svg {
+  display: block;
+  width: 15px;
+  height: 15px;
+}
+.app-shell:has(#webOffline:not([hidden])) #connection {
+  color: var(--amber);
+  background: var(--tint-warn);
+}
+.app-shell:has(#webOffline:not([hidden])) #connDot {
+  background: var(--amber);
+}
+.conversation:has(#webOffline:not([hidden])) :is(.voice-chips, #workspace:disabled, .prism-stage:disabled .prism-status-badge) {
+  display: none;
+}
+
 /* ── Message Composer (Borderless Frosted Glass over Scrolling Transcript) */
 #composer {
   position: relative;
@@ -2991,6 +3068,8 @@ article.check.msg-enter {
 
 .voice-mode-bar {
   display: flex;
+  container: voice / inline-size;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin-bottom: 8px;
@@ -3067,12 +3146,22 @@ article.check.msg-enter {
   text-overflow: ellipsis;
 }
 
+.voice-mode-bar[data-phase="speaking"] .voice-mode-copy span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .voice-mode-act {
   flex: none;
-  height: 26px;
+  height: 34px;
   padding: 0 10px;
   border-radius: 999px;
-  font: 560 11.5px inherit;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 560;
   color: var(--sky);
   background: var(--tint-accent);
   border: 0;
@@ -3081,6 +3170,64 @@ article.check.msg-enter {
 
 .voice-mode-act:hover {
   background: var(--tint-accent-hover);
+}
+
+#voiceModeMute {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+#voiceModeMute svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+
+#voiceModeMute[aria-pressed="false"] [data-icon="micOff"],
+#voiceModeMute[aria-pressed="true"] [data-icon="mic"] {
+  display: none;
+}
+
+#voiceModeMute[aria-pressed="true"],
+#voiceToggleBtn[data-icon="micOff"] {
+  background: var(--tint-warn);
+  color: var(--amber);
+}
+
+@container voice (max-width: 630px) {
+  .voice-mode-copy {
+    flex-basis: calc(100% - 66px);
+  }
+  .voice-mode-close {
+    order: 0;
+    margin-left: auto;
+  }
+  .voice-tune-wrap, #voiceModeMute, #voiceModePause, #voiceModeAction {
+    order: 1;
+  }
+  .voice-tune-wrap {
+    margin-right: auto;
+  }
+  .voice-quick-popover {
+    left: 0;
+    right: auto;
+  }
+}
+
+@container voice (max-width: 390px) {
+  .voice-mode-act {
+    padding: 0 8px;
+  }
+  .voice-mode-tune {
+    max-width: 78px;
+  }
+}
+
+@container voice (max-width: 325px) {
+  #voiceMuteLabel {
+    display: none;
+  }
 }
 
 .voice-mode-pause {
@@ -5380,10 +5527,10 @@ article.orchestrator .msg-meta strong {
   background: var(--surface-well);
 }
 
-#pwaCard .btn-row { margin-top: 12px; }
-#pwaQr { text-align: center; }
-#pwaCode svg { display: block; width: min(218px, 100%); height: auto; aspect-ratio: 1; }
-#pwaCopy .copy svg { width: 15px; height: 15px; padding: 0; background: none; }
+#webCard .btn-row, #pwaCard .btn-row { margin-top: 12px; }
+#webQr, #pwaQr { text-align: center; }
+#webCode svg, #pwaCode svg { display: block; width: min(218px, 100%); height: auto; aspect-ratio: 1; }
+#webCopy .copy svg, #pwaCopy .copy svg { width: 15px; height: 15px; padding: 0; background: none; }
 
 #installDialog img { border-radius: 14px; margin: 4px 0 10px; }
 #installDialog ol {

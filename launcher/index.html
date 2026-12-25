@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#101214">
+  <meta name="ace-web-link" content="1">
+  <title>Connect to ACE</title>
+  <link rel="icon" href="data:,">
+  <style>
+    * { box-sizing: border-box }
+    body { margin: 0; background: radial-gradient(ellipse at top,#1d2a32,#101214 69%); color: #f4f6f8; font: 16px/1.5 system-ui; color-scheme: dark }
+    main { display: grid; align-content: center; justify-items: center; min-height: 94svh; padding: 1.3rem; text-align: center }
+    dialog { padding: 1.65rem; width: min(25rem,91%); border-radius: 24px; border: 1px solid #ffffff20; background: #181c20; color: inherit; box-shadow: 0 14px 55px #0005 }
+    dialog::backdrop { background: #0c0e10d9 }
+    h2 { margin: 1.1rem 0 .45rem; font-size: 1.55rem; letter-spacing: -.04em }
+    p { color: #c3cbd2; margin: .5rem 0 1.15rem }
+    strong { color: #bce8e2; font-size: .94rem }
+    input,button { font: inherit; width: 100%; padding: .8rem; border: 0; border-radius: 12px; margin-top: .6rem; background: #30383e }
+    input { background: #101214; border: 1px solid #46535d }
+    button { cursor: pointer; font-weight: 600 }
+    .primary { background: #d3f4ee; color: #101819 }
+    #pairIssue { color: #ffbfac }
+    #pairIssue:empty { display: none }
+    strong { display: inline-flex; align-items: center; gap: 10px; letter-spacing: .22em }
+    small { display: block; color: #97a9b6; margin: 1.2rem 0 .35rem }
+    .note { margin: 1rem 0 .5rem; padding: .85rem 1rem; text-align: left; font-size: .895rem; line-height: 1.45; border-radius: 14px; color: #cbe4e3; background: #77ded911 }
+    .note b { display: block; margin-bottom: .25rem }
+    @media (max-height: 630px) {
+      dialog { padding: 1rem }
+      h2 { margin-top: .5rem }
+      p, small, .note { margin: .55rem 0 }
+    }
+    @media (prefers-color-scheme: light) {
+      body { color-scheme: light; color: #111827; background: #f5f6fa }
+      dialog { background: white; border-color: #11182714; box-shadow: 0 14px 55px #172e451a }
+      dialog::backdrop { background: #e8ebf1 }
+      strong { color: #111827 }
+      p { color: #364153 }
+      small { color: #475569 }
+      .note { color: #15484d; background: #ebf6f5 }
+      input,button { background: #f2f3f6; color: #111827 }
+      input { border-color: #a5b3bf }
+      .primary { background: #09636c; color: white }
+      #pairIssue { color: #9d3022 }
+    }
+  </style>
+</head>
+<body>
+  <main><strong>ACE</strong><p id="step" role="status">Preparing a private connection…</p></main>
+  <dialog id="pairDialog" aria-labelledby="pairTitle">
+    <form id="pasteInvite">
+      <strong>
+        <svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true">
+          <rect width="40" height="40" rx="9" fill="#151820"/>
+          <g stroke-linejoin="round" stroke-width="3" style="isolation:isolate">
+            <path fill="#419fc8" stroke="#419fc8" d="M20 10l6 3.5v7L20 24l-6-3.5v-7Z"/>
+            <path fill="#8776d6" stroke="#8776d6" style="mix-blend-mode:screen" d="M16 17l6 3.5v7L16 31l-6-3.5v-7Z"/>
+            <path fill="#e38d5b" stroke="#e38d5b" style="mix-blend-mode:screen" d="M24 17l6 3.5v7L24 31l-6-3.5v-7Z"/>
+          </g>
+        </svg>
+        ACE
+      </strong>
+      <h2 id="pairTitle">Pair this device</h2>
+      <p id="pairHelp"></p>
+      <div class="field"><label for="pairInput">Private pairing link</label>
+        <input type="password" id="pairInput" placeholder="Paste your link" autocomplete="off" spellcheck="false">
+      </div>
+      <p id="pairIssue" role="alert"></p>
+      <small>Keep both devices on the same Wi-Fi for setup.</small>
+      <div class="note" id="androidHint" hidden>
+        <b>Local network access</b>
+        Allow local access only if you trust this site. Android may also ask for Nearby devices access for the whole browser.
+      </div>
+      <button class="primary">Pair device</button>
+      <button id="anotherHost" type="button" hidden>Keep current pairing</button>
+    </form>
+  </dialog>
+  <dialog id="peerDialog" aria-labelledby="peerTitle">
+    <h2 id="peerTitle">Can’t open ACE</h2>
+    <p id="peerError" role="alert"></p>
+    <p class="card-sub"></p>
+    <div class="note" id="androidHelp" hidden>
+      <b>Check Android permissions</b>
+      <span></span>
+    </div>
+    <button class="primary" id="retryPeer">Retry</button>
+    <button id="useStandard">Change pairing</button>
+  </dialog>
+  <script type="module" src="/boot.js"></script>
+</body>
+</html>

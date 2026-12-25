@@ -49,6 +49,12 @@ async function startDaemon() {
     "base64",
   );
   writeFileSync(dir + "/preview.png", png);
+  const text = Array.from({ length: 24 }, (_, i) => {
+    const file = "photo" + (i === 1 ? 0 : i) + ".png"; // two cards share the first image
+    writeFileSync(dir + "/" + file, png);
+    return `![Photo ${i}](${file})`;
+  }).join("\n\n");
+  writeFileSync(dir + "/photos.json", JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }) + "\n");
 
   // Mock agy binary whose `agy models` sleeps 2.2s to verify server/client
   // model caching and that slow model calls never stall WebRTC navigation.
@@ -85,6 +91,9 @@ case "$*" in
       echo '{"type":"item.completed","item":{"type":"agent_message","text":"bg-chunk-'$i' "}}'
       sleep 0.15
     done
+    exit 0;;
+  *"Show gallery"*)
+    cat "${dir}/photos.json"
     exit 0;;
   *"Show image"*)
     echo '{"type":"item.completed","item":{"type":"agent_message","text":"Here is the preview:\\n\\n![Preview](preview.png)"}}'
@@ -170,6 +179,7 @@ async function runMode(peer) {
       const origCreate = RTCPeerConnection.prototype.createDataChannel;
       RTCPeerConnection.prototype.createDataChannel = function (...args) {
         const ch = origCreate.apply(this, args);
+        window.__rtcChannel = ch;
         const origSend = ch.send.bind(ch);
         let txBuf = "";
         const txDec = new TextDecoder();
@@ -358,6 +368,67 @@ async function runMode(peer) {
 
     await api(`chats/${cC.id}/stop`, { message_id: held.message_id, active_only: true });
     console.log(`PASS [WebRTC (peer)] non-blocking navigation (${elapsed}ms) + rapid switch + P2P stability`);
+
+    // Hold replies while scrolling. An obsolete preview must not occupy either
+    // slot, and late replies must not overwrite the new selection.
+    const gallery = await api("chats", { ...target, title: "Gallery", completion_check: false });
+    await sendAndWait(gallery.id, "Show gallery", target);
+    await resetLogs();
+    await page.evaluate(() => {
+      const channel = window.__rtcChannel;
+      const receive = channel.onmessage;
+      const held = [];
+      channel.onmessage = (event) => {
+        if (window.__rtcSent.some(p => p.path?.startsWith("media?"))) held.push(event);
+        else receive.call(channel, event);
+      };
+      window.releaseGallery = () => {
+        channel.onmessage = receive;
+        for (const event of held) receive.call(channel, event);
+      };
+    });
+    await page.click(`#spaces .history-row[data-chat-id="${gallery.id}"]`);
+    const waitForReads = count => page.waitForFunction(
+      n => window.__rtcSent.filter(p => p.path?.startsWith("media?")).length >= n, count,
+    );
+    await waitForReads(2);
+    const photos = page.locator("#messages .md-media-image");
+    assert.equal(await photos.count(), 24);
+    await page.locator("#scrollback").evaluate(async el => {
+      const start = el.scrollTop;
+      for (let i = 1; i <= 8; i++) {
+        el.scrollTop = start * (1 - i / 8);
+        await new Promise(requestAnimationFrame);
+      }
+    });
+    await waitForReads(4);
+    const packets = await page.evaluate(() => window.__rtcSent);
+    const reads = packets.filter(p => p.path?.startsWith("media?"));
+    assert.equal(reads.length, 4);
+    assert.ok(reads.slice(0, 2).every(r => packets.some(p => p.cancel === r.id)));
+    const visible = await photos.evaluateAll(cards => cards.filter(card => {
+      const rect = card.getBoundingClientRect();
+      return rect.bottom > document.querySelector(".top-bar").getBoundingClientRect().bottom &&
+        rect.top < document.querySelector(".compose-area").getBoundingClientRect().top;
+    }).map(card => card.querySelector("small").textContent));
+    const paths = reads.slice(2).map(r => new URLSearchParams(r.path.split("?")[1]).get("path"));
+    assert.equal(new Set(paths).size, 2);
+    assert.ok(paths.every(path => visible.includes(path)), JSON.stringify({ paths, visible }));
+    await page.evaluate(() => window.releaseGallery());
+    const loaded = index => page.waitForFunction(
+      i => document.querySelectorAll("#messages .md-media-image img")[i]?.naturalWidth === 1, index,
+    );
+    await loaded(0);
+    await loaded(1);
+    assert.equal((await mediaGets()).filter(path => path.includes("=photo0.png")).length, 1);
+    assert.ok(!(await mediaGets()).some(path => path.includes("=photo12.png")));
+    await photos.nth(12).evaluate(el => el.scrollIntoView({ block: "center" }));
+    await loaded(12);
+    const cancelled = Number(reads[0].path.match(/photo(\d+)/)[1]);
+    await photos.nth(cancelled).evaluate(el => el.scrollIntoView({ block: "center" }));
+    await loaded(cancelled);
+    assert.equal(await page.locator(".md-media-error").count(), 0);
+    console.log("PASS [WebRTC] stale media cancelled, visible images first, shared request, skipped previews load on return");
   }
 
   // 6. Inline error + Retry recovery when a cold context load fails (HTTP mode route intercept).

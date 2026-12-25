@@ -173,7 +173,8 @@ if(name==="codex"){
   log({type:"stream_event",event:{delta:{type:"text_delta",text:"Shared "}}});
   setTimeout(()=>{log({type:"stream_event",event:{delta:{type:"text_delta",text:"context"}}});log({type:"result",result:"Shared context"})},300);
 }else{
-  if((!prompt.includes("Snooze check migration")&&!prompt.includes("Shared context"))||!argv.includes("example/model#high")||!argv.includes("plan"))throw Error("lost handoff");
+  const expectedModel=prompt.includes("[ACE voice chat]")?"example/model#low":"example/model#high";
+  if((!prompt.includes("Snooze check migration")&&!prompt.includes("Shared context"))||!argv.includes(expectedModel)||!argv.includes("plan"))throw Error("lost handoff");
   if(prompt.includes("Snooze check migration")){
     const tick=String.fromCharCode(96).repeat(3);
     const clarify=JSON.stringify({kind:"clarify",title:"Rollout step",recommended_summary:"Canary 10%",questions:[{id:"roll",label:"Rollout",type:"choice",options:[{value:"canary",label:"Canary 10%",recommended:true},{value:"all",label:"100%"}]}]});

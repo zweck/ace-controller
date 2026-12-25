@@ -1,4 +1,4 @@
-const CACHE = "ace-prism-" + (self.ACE_UI_REVISION || "v80");
+const CACHE = "ace-prism-" + (self.ACE_UI_REVISION || "v83");
 const ASSETS = [
   "/",
   "/styles.css",
@@ -27,9 +27,11 @@ const ASSETS = [
   "/panel.js",
   "/terminal.js",
   "/peer.js",
+  "/web-link.js",
   "/internet.js",
   "/profiles.js",
   "/workspaces.js",
+  "/workspace-reorder.js",
   "/icons.js",
   "/vendor/markdown-it.min.js",
   "/vendor/xterm.js",

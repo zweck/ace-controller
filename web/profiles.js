@@ -1,3 +1,4 @@
+import { storage as localStorage } from "./web-link.js";
 import { closeComposerSheet } from "./panel.js";
 import { icon } from "./icons.js";
 import { cacheClearGroup, cacheGet, cacheSet } from "./cache.js";

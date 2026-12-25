@@ -1,9 +1,11 @@
-// The paired host is the only signaling endpoint. Never reroute an in-flight
-// request on failure: the UI can retry it with the original request ID.
-export const direct = !window.AceDirect && localStorage.getItem("ace.transport") === "peer";
+import { sharedWeb, negotiate, enrolling, enrolled, currentPairing, offlineError } from "./web-link.js";
+// Never reroute in-flight requests on failure. Standalone ACE has no HTTP fallback.
+export const direct = sharedWeb || (!window.AceDirect && localStorage.getItem("ace.transport") === "peer");
 const pending = new Map();
 export const hasPendingPeerCall = () => pending.size > 0;
-let pc,
+let handoff, pc,
+  connecting,
+  authorised = false,
   channel,
   sequence = 0,
   transportControls = false;
@@ -14,7 +16,7 @@ const error = () => Error("Direct connection lost. Reconnect to send your draft.
 const abortError = () => Object.assign(Error("Request cancelled"), { name: "AbortError" });
 
 function sendPacket(packet) {
-  if (channel?.readyState !== "open") return false;
+  if (!authorised || !currentPairing() || channel?.readyState !== "open") return false;
   const data = new TextEncoder().encode(JSON.stringify(packet) + "\n");
   for (let at = 0; at < data.length; at += 16384) channel.send(data.subarray(at, at + 16384));
   return true;
@@ -54,6 +56,10 @@ export function setPeerFocus({ chatId, terminalId } = {}) {
 }
 
 export function closePeer() {
+  handoff = null;
+  authorised = false;
+  connecting?.abort();
+  connecting = null;
   const previous = pc;
   pc = channel = null;
   previous?.close();
@@ -62,7 +68,7 @@ export function closePeer() {
 }
 
 export function peerCall(path, body, method, options = {}) {
-  if (channel?.readyState !== "open") return Promise.reject(error());
+  if (!authorised || !currentPairing() || channel?.readyState !== "open") return Promise.reject(error());
   const signal = options?.signal;
   if (signal?.aborted) return Promise.reject(abortError());
   const timeoutMs = options?.timeoutMs || 30000;
@@ -111,7 +117,7 @@ export function peerCall(path, body, method, options = {}) {
     if (signal) signal.addEventListener("abort", onAbort, { once: true });
     pending.set(id, { resolve: finishResolve, reject: finishReject });
     try {
-      sendPacket({ id, path, body, method });
+      if (!sendPacket({ id, path, body, method })) finishReject(error());
     } catch (e) {
       finishReject(e);
       channel?.close();
@@ -119,23 +125,68 @@ export function peerCall(path, body, method, options = {}) {
   });
 }
 
+// The launcher makes the first normal peer call. Hand the channel to the
+// app without navigating, opening a second connection or replaying the QR.
+export async function receiveUI(progress) {
+  const session = {
+    hello: null,
+    event(packet) { if (packet.type === "hello") this.hello = packet; },
+    lost: closePeer,
+  };
+  await openPeer(packet => session.event(packet), () => session.lost());
+  progress();
+  const reply = await peerCall("web-ui", undefined, "GET", { timeoutMs: 45000 });
+  if (reply.status !== 200 || !session.hello) throw Error("Update ACE on your computer and try again.");
+  handoff = session;
+  return JSON.stringify(reply.body);
+}
+
 export async function openPeer(event, lost) {
+  if (handoff && authorised && channel?.readyState === "open" && currentPairing()) {
+    const session = handoff;
+    handoff = null;
+    session.event = event;
+    session.lost = lost;
+    event(session.hello);
+    session.hello = null;
+    return;
+  }
   closePeer();
   if (!window.RTCPeerConnection) throw Error("WebRTC isn’t available on this device.");
   const client = (pc = new RTCPeerConnection({ iceServers: [] }));
   const data = (channel = client.createDataChannel("ace-chat"));
   data.binaryType = "arraybuffer";
+  const abort = connecting = new AbortController();
   const decode = new TextDecoder();
+  let accept, refuse, enrollingNow = false;
   let buffer = "";
   data.onmessage = ({ data: bytes }) => {
     if (pc !== client) return;
     buffer += decode.decode(bytes, { stream: true });
+    if (buffer.length > 24 * 1024 * 1024) {
+      data.close();
+      return;
+    }
     let nl;
     while ((nl = buffer.indexOf("\n")) !== -1) {
       const line = buffer.slice(0, nl);
       buffer = buffer.slice(nl + 1);
       if (!line) continue;
       const packet = JSON.parse(line);
+      if (sharedWeb && !ready) {
+        if (packet.type === "web_provisional" && enrolling() && !enrollingNow) {
+          enrollingNow = true;
+          enrolled(packet, abort.signal).then(() => {
+            if (pc !== client || abort.signal.aborted || !currentPairing()) return;
+            data.send(new TextEncoder().encode(JSON.stringify({ web_stored: packet.id }) + "\n"));
+          }).catch(refuse);
+          continue;
+        }
+        if (packet.type !== "hello" || !currentPairing()) {
+          return refuse(Object.assign(Error("Pairing incomplete. Check the host version and use a new code."), { denied: true }));
+        }
+        accept();
+      }
       if (!packet.status || typeof packet.id !== "number") {
         event(packet);
         continue;
@@ -143,29 +194,43 @@ export async function openPeer(event, lost) {
       pending.get(packet.id)?.resolve(packet);
     }
   };
-  let timer,
-    ready = false;
+  let timer, ready = false, opened = false;
+  // Distinguish signalling, ICE connectivity and enrolment. A timeout alone
+  // cannot tell whether Android, the access point or a firewall blocked UDP.
+  const connectionError = () => {
+    if (!sharedWeb) return error();
+    if (opened) return offlineError("The connection closed before ACE finished signing in. Check your paired devices and retry.");
+    if (!client.remoteDescription) return offlineError("No answer from your computer. Check the internet connection and that ACE is running.");
+    return offlineError(enrolling()
+      ? "Check that both devices are on the same Wi-Fi. Guest networks can block direct UDP connections."
+      : "The direct UDP connection failed. Check that your network allows the devices to reach each other.", { udp: true });
+  };
   try {
     await new Promise((resolve, reject) => {
-      timer = setTimeout(
-        () => reject(Error("Direct connection timed out. Check UDP access between these devices.")),
-        10000,
-      );
+      timer = setTimeout(() => reject(sharedWeb ? connectionError() :
+        Error("Direct connection timed out. Check UDP access between these devices.")), sharedWeb ? 20000 : 10000);
       const fail = () => {
         if (pc !== client) return;
         if (ready) lost();
-        else reject(error());
+        else reject(connectionError());
       };
-      data.onopen = () => {
-        ready = true;
+      accept = () => {
+        if (pc !== client) return;
+        authorised = ready = true;
         pushFocus();
         resolve();
+      };
+      refuse = reject;
+      data.onopen = () => {
+        opened = true;
+        if (!sharedWeb) accept();
       };
       data.onclose = fail;
       client.onconnectionstatechange = () => {
         if (client.connectionState === "failed") fail();
       };
       (async () => {
+        if (sharedWeb) return negotiate(client, abort.signal);
         const offer = await client.createOffer();
         await client.setLocalDescription(offer);
         const res = await fetch("/api/peer", {
@@ -178,17 +243,20 @@ export async function openPeer(event, lost) {
       })().catch(reject);
     });
   } finally {
+    abort.abort();
     clearTimeout(timer);
   }
 }
 
-const transport = document.getElementById("transport");
-transport.value = direct ? "peer" : "standard";
-transport.onchange = () => {
-  localStorage.setItem("ace.transport", transport.value);
-  location.reload();
-};
-document.getElementById("useStandard").onclick = () => {
-  transport.value = "standard";
-  transport.onchange();
-};
+if (!sharedWeb) {
+  const transport = document.getElementById("transport");
+  transport.value = direct ? "peer" : "standard";
+  transport.onchange = () => {
+    localStorage.setItem("ace.transport", transport.value);
+    location.reload();
+  };
+  document.getElementById("useStandard").onclick = () => {
+    transport.value = "standard";
+    transport.onchange();
+  };
+}

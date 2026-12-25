@@ -422,6 +422,13 @@ pub enum ServerEvent {
         voice: VoiceConfig,
     },
     ChatUpdated(Chat),
+    /// Transient speech for the client that initiated a hands-free task.
+    ChatVoicePlan {
+        chat_id: Uuid,
+        request_id: Uuid,
+        message_id: i64,
+        text: String,
+    },
     ChatDelta {
         chat_id: Uuid,
         message_id: i64,

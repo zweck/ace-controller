@@ -1450,6 +1450,152 @@ impl AceStore {
         Ok((orch_msg_id, next_reply))
     }
 
+    /// Record a subagent pass failure, insert an orchestrator failover handoff
+    /// message, and atomically open the next running subagent pass on the same
+    /// `task_id` with an alternate target (without setting unresolved error
+    /// attention while automatic recovery is underway).
+    #[allow(clippy::too_many_arguments)]
+    pub fn continue_task_after_failure(
+        &self,
+        chat: Uuid,
+        reply: i64,
+        task: Uuid,
+        error: &str,
+        orchestrator_target: &ChatTarget,
+        worker_target: &ChatTarget,
+        handoff_note: &str,
+    ) -> Result<(i64, i64)> {
+        let mut db = self.conn.lock();
+        let tx = db.transaction()?;
+        let chat_key = chat.to_string();
+        let task_key = task.to_string();
+        let (prev_req, dictated): (String, bool) = tx.query_row(
+            "SELECT m.request_id, t.dictated
+             FROM messages m
+             JOIN chat_assignments t ON t.chat_id=m.chat_id AND t.request_id=m.request_id
+             WHERE m.id=?1 AND m.chat_id=?2 AND m.role='assistant' AND m.status='running' AND t.task_id=?3",
+            params![reply, chat_key, task_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        ensure!(
+            tx.execute(
+                "UPDATE messages SET status='failed', error=?1 WHERE id=?2 AND chat_id=?3 AND status='running' AND role='assistant'",
+                params![error, reply, chat_key],
+            )? == 1,
+            "Subagent reply is no longer running"
+        );
+        let now = Utc::now().to_rfc3339();
+        let orch_json = serde_json::to_string(orchestrator_target)?;
+        let worker_json = serde_json::to_string(worker_target)?;
+        tx.execute(
+            "INSERT INTO messages(chat_id,role,target,body,status,created_at,request_id)
+             VALUES(?1,'orchestrator',?2,?3,'completed',?4,?5)",
+            params![chat_key, orch_json, handoff_note, now, prev_req],
+        )?;
+        let orch_msg_id = tx.last_insert_rowid();
+        let (root_reply, scope): (i64, String) = tx
+            .query_row(
+                "SELECT root_reply, scope FROM chat_parts WHERE reply_id=?1",
+                [reply],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((reply, String::new()));
+        let next_req = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO messages(chat_id,role,target,body,status,created_at,request_id)
+             VALUES(?1,'assistant',?2,'','running',?3,?4)",
+            params![chat_key, worker_json, now, next_req],
+        )?;
+        let next_reply = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO chat_assignments(chat_id,request_id,task_id,reply_id,dictated) VALUES(?1,?2,?3,?4,?5)",
+            params![chat_key, next_req, task_key, next_reply, dictated],
+        )?;
+        tx.execute(
+            "INSERT INTO chat_parts(reply_id,root_reply,scope) VALUES(?1,?2,?3)",
+            params![next_reply, root_reply, scope],
+        )?;
+        tx.execute(
+            "UPDATE chats SET updated_at=?1 WHERE id=?2",
+            params![now, chat_key],
+        )?;
+        tx.commit()?;
+        Ok((orch_msg_id, next_reply))
+    }
+
+    /// Hand off a currently running subagent pass (during a live orchestrator
+    /// consultation) to a different target: mark the current pass `adjusted`,
+    /// record the orchestrator handoff message, and open the new running pass
+    /// on the same `task_id`.
+    pub fn handoff_running_task_with_orchestrator(
+        &self,
+        chat: Uuid,
+        reply: i64,
+        task: Uuid,
+        orchestrator_target: &ChatTarget,
+        worker_target: &ChatTarget,
+        handoff_note: &str,
+    ) -> Result<(i64, i64)> {
+        let mut db = self.conn.lock();
+        let tx = db.transaction()?;
+        let chat_key = chat.to_string();
+        let task_key = task.to_string();
+        let (prev_req, dictated): (String, bool) = tx.query_row(
+            "SELECT m.request_id, t.dictated
+             FROM messages m
+             JOIN chat_assignments t ON t.chat_id=m.chat_id AND t.request_id=m.request_id
+             WHERE m.id=?1 AND m.chat_id=?2 AND m.role='assistant' AND m.status='running' AND t.task_id=?3",
+            params![reply, chat_key, task_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        ensure!(
+            tx.execute(
+                "UPDATE messages SET status='adjusted' WHERE id=?1 AND chat_id=?2 AND status='running' AND role='assistant'",
+                params![reply, chat_key],
+            )? == 1,
+            "Subagent reply is no longer running"
+        );
+        let now = Utc::now().to_rfc3339();
+        let orch_json = serde_json::to_string(orchestrator_target)?;
+        let worker_json = serde_json::to_string(worker_target)?;
+        tx.execute(
+            "INSERT INTO messages(chat_id,role,target,body,status,created_at,request_id)
+             VALUES(?1,'orchestrator',?2,?3,'completed',?4,?5)",
+            params![chat_key, orch_json, handoff_note, now, prev_req],
+        )?;
+        let orch_msg_id = tx.last_insert_rowid();
+        let (root_reply, scope): (i64, String) = tx
+            .query_row(
+                "SELECT root_reply, scope FROM chat_parts WHERE reply_id=?1",
+                [reply],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((reply, String::new()));
+        let next_req = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO messages(chat_id,role,target,body,status,created_at,request_id)
+             VALUES(?1,'assistant',?2,'','running',?3,?4)",
+            params![chat_key, worker_json, now, next_req],
+        )?;
+        let next_reply = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO chat_assignments(chat_id,request_id,task_id,reply_id,dictated) VALUES(?1,?2,?3,?4,?5)",
+            params![chat_key, next_req, task_key, next_reply, dictated],
+        )?;
+        tx.execute(
+            "INSERT INTO chat_parts(reply_id,root_reply,scope) VALUES(?1,?2,?3)",
+            params![next_reply, root_reply, scope],
+        )?;
+        tx.execute(
+            "UPDATE chats SET updated_at=?1 WHERE id=?2",
+            params![now, chat_key],
+        )?;
+        tx.commit()?;
+        Ok((orch_msg_id, next_reply))
+    }
+
     /// Complete an orchestrator Auto-check that requested follow-up work and
     /// atomically start the subagent's continuation pass on the same `task_id`.
     pub fn continue_task_after_check(
@@ -2289,11 +2435,26 @@ impl AceStore {
         adjusts: Option<i64>,
         worker_target: Option<&ChatTarget>,
     ) -> Result<Vec<i64>> {
+        let with_targets: Vec<_> = parts
+            .iter()
+            .map(|&(task, scope)| (task, scope, worker_target))
+            .collect();
+        self.delegate_turn_with_targets(chat, reply, &with_targets, adjusts)
+    }
+
+    /// Assign one user message atomically with an optional distinct target per
+    /// split subagent.
+    pub fn delegate_turn_with_targets(
+        &self,
+        chat: Uuid,
+        reply: i64,
+        parts: &[(Uuid, &str, Option<&ChatTarget>)],
+        adjusts: Option<i64>,
+    ) -> Result<Vec<i64>> {
         ensure!(!parts.is_empty(), "Missing task");
         let mut db = self.conn.lock();
         let tx = db.transaction()?;
         let chat = chat.to_string();
-        let worker_json = worker_target.map(serde_json::to_string).transpose()?;
         if let Some(old) = adjusts {
             ensure!(parts.len() == 1 && tx.execute(
                 "UPDATE messages SET status='adjusted' WHERE id=?1 AND chat_id=?2 AND status='running'
@@ -2303,8 +2464,9 @@ impl AceStore {
         }
         let mut replies = Vec::new();
         let now = Utc::now().to_rfc3339();
-        for (idx, (task, scope)) in parts.iter().enumerate() {
+        for (idx, (task, scope, worker_target)) in parts.iter().enumerate() {
             let task = task.to_string();
+            let worker_json = worker_target.map(serde_json::to_string).transpose()?;
             Self::prepare_task(&tx, &chat, &task, reply)?;
             let pass = if idx == 0 {
                 ensure!(tx.execute(
@@ -2461,6 +2623,106 @@ impl AceStore {
         Ok(())
     }
 
+    /// Only initialized for a host explicitly enrolled with the shared web app.
+    /// This stays in the private database and never appears in a device row.
+    pub fn web_link_seed(&self, fresh: &[u8; 32]) -> Result<[u8; 32]> {
+        let db = self.conn.lock();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS web_link_identity(
+            id INTEGER PRIMARY KEY CHECK(id=1), seed BLOB NOT NULL CHECK(length(seed)=32)
+        );
+        CREATE TABLE IF NOT EXISTS web_link_invites(
+            room TEXT PRIMARY KEY, code TEXT NOT NULL, expires INTEGER NOT NULL, pending TEXT
+        );
+        DELETE FROM invitations WHERE token_hash GLOB 'web-link-v1:invite:*';",
+        )?;
+        db.execute(
+            "INSERT OR IGNORE INTO web_link_identity VALUES (1,?)",
+            [fresh],
+        )?;
+        Ok(
+            db.query_row("SELECT seed FROM web_link_identity WHERE id=1", [], |r| {
+                r.get(0)
+            })?,
+        )
+    }
+
+    /// One invitation per origin-specific room. Only the public identifier
+    /// is stored. The caller verifies the invitation secret before use.
+    pub fn issue_web_invite(&self, room: &str, code: &str, expires: i64) -> Result<()> {
+        self.conn.lock().execute(
+            "INSERT INTO web_link_invites(room,code,expires) VALUES(?,?,?)
+             ON CONFLICT(room) DO UPDATE SET code=excluded.code, expires=excluded.expires, pending=NULL",
+            params![room, code, expires],
+        )?;
+        Ok(())
+    }
+
+    pub fn current_web_invite(&self, room: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT code FROM web_link_invites WHERE room=? AND expires>? AND pending IS NULL",
+                params![room, Utc::now().timestamp()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// The dashboard can also cancel a code spent by an open channel whose
+    /// storage receipt has not arrived yet, even after the page was reloaded.
+    pub fn cancellable_web_invite(&self, room: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT code FROM web_link_invites WHERE room=? AND expires>?",
+                params![room, Utc::now().timestamp()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn cancel_web_invite(&self, room: &str, code: &str) -> Result<bool> {
+        Ok(self.conn.lock().execute(
+            "DELETE FROM web_link_invites WHERE room=? AND code=?",
+            params![room, code],
+        )? == 1)
+    }
+
+    /// Spend a code on the first open channel. A dropped channel or failed
+    /// browser write can never make the code reusable or authorise a device.
+    pub fn reserve_web_invite(&self, room: &str, code: &str, device: &str) -> Result<bool> {
+        let now = Utc::now().timestamp();
+        Ok(self.conn.lock().execute(
+            "UPDATE web_link_invites SET pending=?, expires=min(expires,?)
+             WHERE room=? AND code=? AND expires>? AND pending IS NULL",
+            params![device, now + 15, room, code, now],
+        )? == 1)
+    }
+
+    pub fn confirm_web_device(
+        &self,
+        room: &str,
+        code: &str,
+        hash: &str,
+        label: &str,
+    ) -> Result<bool> {
+        let mut db = self.conn.lock();
+        let tx = db.transaction()?;
+        if tx.execute(
+            "DELETE FROM web_link_invites WHERE room=? AND code=? AND pending=? AND expires>?",
+            params![room, code, hash, Utc::now().timestamp()],
+        )? != 1
+        {
+            return Ok(false);
+        }
+        Self::insert_device(&tx, hash, label)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn issue_invite(&self, hash: &str, expires: i64) -> Result<()> {
         let db = self.conn.lock();
         db.execute(
@@ -2483,6 +2745,12 @@ impl AceStore {
         {
             return Ok(false);
         }
+        Self::insert_device(&tx, hash, label)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn insert_device(tx: &Connection, hash: &str, label: &str) -> Result<()> {
         tx.execute(
             "INSERT INTO devices VALUES(?,?,?,?)",
             params![
@@ -2492,8 +2760,7 @@ impl AceStore {
                 Utc::now().to_rfc3339()
             ],
         )?;
-        tx.commit()?;
-        Ok(true)
+        Ok(())
     }
     /// Internal pairing identity. Never serialize this value into device lists.
     pub fn device_hash(&self, id: Uuid) -> Result<Option<String>> {
@@ -2509,12 +2776,17 @@ impl AceStore {
     }
 
     pub fn device_valid(&self, hash: &str) -> bool {
-        self.conn
-            .lock()
-            .query_row("SELECT 1 FROM devices WHERE token_hash=?", [hash], |_| {
-                Ok(())
-            })
-            .is_ok()
+        self.check_device(hash).unwrap_or(false)
+    }
+
+    /// Only a confirmed missing row should trigger remote credential erasure.
+    /// Database errors still deny access, but allow a future retry.
+    pub fn check_device(&self, hash: &str) -> Result<bool> {
+        Ok(self.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE token_hash=?)",
+            [hash],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn devices(&self) -> Result<Vec<PairedDevice>> {
@@ -3706,6 +3978,39 @@ mod tests {
         );
     }
     #[test]
+    fn web_reservation_expires_without_authorising_a_device() -> Result<()> {
+        let db = AceStore::open_in_memory()?;
+        db.web_link_seed(&[3; 32])?;
+        let now = Utc::now().timestamp();
+        db.issue_web_invite("room", "code", now + 300)?;
+        assert!(db.reserve_web_invite("room", "code", "pending")?);
+        assert_eq!(db.cancellable_web_invite("room")?.as_deref(), Some("code"));
+        let expires: i64 =
+            db.conn
+                .lock()
+                .query_row("SELECT expires FROM web_link_invites", [], |r| r.get(0))?;
+        assert!(expires <= Utc::now().timestamp() + 15);
+        db.conn
+            .lock()
+            .execute("UPDATE web_link_invites SET expires=?", [now - 1])?;
+        assert!(db.cancellable_web_invite("room")?.is_none());
+        assert!(!db.confirm_web_device("room", "code", "pending", "Late")?);
+        assert!(!db.reserve_web_invite("room", "code", "retry")?);
+        assert!(db.devices()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn device_lookup_distinguishes_unavailable_storage_from_revocation() -> Result<()> {
+        let db = AceStore::open_in_memory()?;
+        assert!(!db.check_device("missing")?);
+        db.conn.lock().execute("DROP TABLE devices", [])?;
+        assert!(db.check_device("unavailable").is_err());
+        assert!(!db.device_valid("unavailable"));
+        Ok(())
+    }
+
+    #[test]
     fn pairing_is_single_use_expiring_and_revocable() {
         let db = AceStore::open_in_memory().unwrap();
         db.issue_invite("expired", 0).unwrap();
@@ -4342,5 +4647,119 @@ mod tests {
         let before_check = db.context_before(c.id, None, check1).unwrap();
         assert!(before_check.contains("First decision"));
         assert!(!before_check.contains("Completion check:"));
+    }
+
+    #[test]
+    fn delegate_turn_with_targets_and_failure_handoff_persist_distinct_targets() {
+        use ace_protocol::{AgentProviderKind, ChatOptions};
+        let db = AceStore::open_in_memory().unwrap();
+        let c = thread(&db);
+        let orch = c.target.clone();
+        let cheap = ChatTarget {
+            provider: AgentProviderKind::Custom,
+            model: Some("mini".into()),
+            options: ChatOptions {
+                launcher: Some("cheap".into()),
+                effort: Some("low".into()),
+                ..Default::default()
+            },
+        };
+        let strong = ChatTarget {
+            provider: AgentProviderKind::Custom,
+            model: Some("pro".into()),
+            options: ChatOptions {
+                launcher: Some("strong".into()),
+                effort: Some("high".into()),
+                ..Default::default()
+            },
+        };
+
+        let root = db
+            .start_turn(c.id, &orch, Uuid::new_v4(), "Sort contacts. Audit logs.")
+            .unwrap();
+        let task_a = Uuid::new_v4();
+        let task_b = Uuid::new_v4();
+        let replies = db
+            .delegate_turn_with_targets(
+                c.id,
+                root,
+                &[
+                    (task_a, "Sort contacts.", Some(&cheap)),
+                    (task_b, "Audit logs.", Some(&strong)),
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(replies.len(), 2);
+
+        let msgs = db.messages(c.id, None).unwrap();
+        let msg_a = msgs.iter().find(|m| m.id == replies[0]).unwrap();
+        let msg_b = msgs.iter().find(|m| m.id == replies[1]).unwrap();
+        assert_eq!(msg_a.target, cheap);
+        assert_eq!(msg_b.target, strong);
+
+        // Simulate failure handoff on task_a from cheap -> strong.
+        db.append_reply(replies[0], "partial progress").unwrap();
+        let (orch_msg, next_reply) = db
+            .continue_task_after_failure(
+                c.id,
+                replies[0],
+                task_a,
+                "HTTP 429 rate limit exceeded",
+                &orch,
+                &strong,
+                "Switching from @cheap/mini to @strong/pro.",
+            )
+            .unwrap();
+        let msgs = db.messages(c.id, None).unwrap();
+        let failed = msgs.iter().find(|m| m.id == replies[0]).unwrap();
+        assert_eq!(failed.status, ReplyStatus::Failed);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("HTTP 429 rate limit exceeded")
+        );
+        let handoff = msgs.iter().find(|m| m.id == orch_msg).unwrap();
+        assert_eq!(handoff.role, "orchestrator");
+        assert_eq!(handoff.target, orch);
+        let continued = msgs.iter().find(|m| m.id == next_reply).unwrap();
+        assert_eq!(continued.role, "assistant");
+        assert_eq!(continued.status, ReplyStatus::Running);
+        assert_eq!(continued.target, strong);
+        assert_eq!(continued.task_id, Some(task_a));
+        // No unresolved error attention while recovery pass is still running.
+        assert_ne!(
+            db.chat(c.id).unwrap().unwrap().attention,
+            Some(ace_protocol::ChatAttention::Error)
+        );
+        // Context before orch_msg includes the failed pass status without duplicating orch_msg.
+        let ctx = db.context_before(c.id, Some(task_a), orch_msg).unwrap();
+        assert!(ctx.contains("Sort contacts."));
+        assert!(ctx.contains("[Work failed."));
+        assert!(!ctx.contains("Switching from @cheap/mini"));
+
+        // Live handoff on task_b from strong -> cheap marks prior pass adjusted.
+        let (orch_live, live_next) = db
+            .handoff_running_task_with_orchestrator(
+                c.id,
+                replies[1],
+                task_b,
+                &orch,
+                &cheap,
+                "Handing off live task.",
+            )
+            .unwrap();
+        let msgs = db.messages(c.id, None).unwrap();
+        assert_eq!(
+            msgs.iter().find(|m| m.id == replies[1]).unwrap().status,
+            ReplyStatus::Adjusted
+        );
+        assert_eq!(
+            msgs.iter().find(|m| m.id == orch_live).unwrap().role,
+            "orchestrator"
+        );
+        let switched = msgs.iter().find(|m| m.id == live_next).unwrap();
+        assert_eq!(switched.target, cheap);
+        assert_eq!(switched.task_id, Some(task_b));
+        assert_eq!(switched.status, ReplyStatus::Running);
     }
 }

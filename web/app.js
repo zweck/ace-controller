@@ -1,3 +1,4 @@
+import { sharedWeb, forget, deviceLabel, checkPairing, watchPairing, enrolling, networkHelp } from "./web-link.js";
 import { hostRefresh } from "./refresh.js";
 import { secureWeb } from "./pwa.js";
 import { internet, connectInternet, onReturn, request, hasPendingRequest, setDirectTransportControls } from "./internet.js";
@@ -123,7 +124,7 @@ setChatFocusListener(() => exitTerminalMode());
 onProviderReauth((provider, launcher, trigger) => startProviderReauth(provider, launcher, trigger));
 initTerminalUI({ onEnter: stopBackgroundDictation });
 
-const uiRefresh = (IS_MOBILE_APP && !secureWeb) || internet ? null : hostRefresh(() =>
+const uiRefresh = sharedWeb || (IS_MOBILE_APP && !secureWeb) || internet ? null : hostRefresh(() =>
   !state.listening && !speakingSourceId && !activeQueue && !hasPendingRequest() && !hasPendingPeerCall() &&
   !isTerminalMode() && $("termActiveDot").hidden && !isPanelOpen() && !isComposerSheetOpen() &&
   $("loopForm").hidden && $("loopConfirm").hidden && ($("hostPage").hidden || $("hostEditor").hidden) &&
@@ -495,12 +496,17 @@ function splitSpeechChunks(text, maxLen = 220) {
   return chunks;
 }
 
-async function fetchDaemonTts(text) {
+async function fetchDaemonTts(text, conversational = false) {
   if (!state.voiceConfig?.tts_endpoint) return null;
   try {
+    // Give the selected engine the first chance. Bound a conversational
+    // wait only when native or local browser speech can take over.
+    const fallback = conversational &&
+      (window.AceNative?.speak || englishVoice(window.speechSynthesis?.getVoices?.() || []));
     const res = await request("/api/voice/speak", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: fallback ? AbortSignal.timeout(900) : undefined,
       body: JSON.stringify({ text }),
     });
     if (!res.ok) return null;
@@ -633,7 +639,7 @@ async function playSingleChunk(spoken, wavBase64, token) {
  * Pipelined streaming speech player: as sentences arrive from a live agent stream,
  * pre-synthesizes the next chunk via local TTS while the current chunk plays for zero-gap speech.
  */
-function beginSpeechStream({ sourceId = "stream", allowDaemonTts = true, onChunkStart = null } = {}) {
+function beginSpeechStream({ sourceId = "stream", allowDaemonTts = true, onChunkStart = null, conversational = false } = {}) {
   stopSpeaking();
   const token = ++speechEpoch;
   const q = {
@@ -671,7 +677,7 @@ function beginSpeechStream({ sourceId = "stream", allowDaemonTts = true, onChunk
     const next = q.items.find((it) => !it.wavDone && !it.wavPromise);
     if (!next) return;
     q.prefetching = true;
-    next.wavPromise = fetchDaemonTts(next.text).then((wav) => {
+    next.wavPromise = fetchDaemonTts(next.text, conversational).then((wav) => {
       next.wav = wav;
       next.wavDone = true;
       q.prefetching = false;
@@ -706,7 +712,7 @@ function beginSpeechStream({ sourceId = "stream", allowDaemonTts = true, onChunk
       if (!item.wavDone && item.wavPromise) {
         wav = await item.wavPromise;
       } else if (!item.wavDone && q.allowDaemonTts && state.voiceConfig?.tts_endpoint) {
-        wav = await fetchDaemonTts(item.text);
+        wav = await fetchDaemonTts(item.text, conversational);
         kickPrefetch();
       }
       if (q.interrupted || token !== speechEpoch) break;
@@ -763,7 +769,7 @@ function beginSpeechStream({ sourceId = "stream", allowDaemonTts = true, onChunk
   };
 }
 
-async function speakText(text, { sourceId = "tts", wavBase64 = null, allowDaemonTts = true } = {}) {
+async function speakText(text, { sourceId = "tts", wavBase64 = null, allowDaemonTts = true, conversational = false } = {}) {
   const spoken = String(text || "").trim();
   stopSpeaking();
   if (!spoken) return { interrupted: false };
@@ -771,7 +777,7 @@ async function speakText(text, { sourceId = "tts", wavBase64 = null, allowDaemon
   // When a local TTS server is configured and text spans multiple sentences, pipeline sentence-by-sentence
   // so Read Aloud starts speaking the first sentence right away instead of waiting for full synthesis.
   if (!wavBase64 && allowDaemonTts && state.voiceConfig?.tts_endpoint && spoken.length > 260) {
-    const stream = beginSpeechStream({ sourceId, allowDaemonTts: true });
+    const stream = beginSpeechStream({ sourceId, allowDaemonTts: true, conversational });
     for (const chunk of splitSpeechChunks(spoken, 260)) stream.push(chunk);
     return stream.end();
   }
@@ -796,7 +802,7 @@ async function speakText(text, { sourceId = "tts", wavBase64 = null, allowDaemon
   };
 
   if (!wavBase64 && allowDaemonTts && state.voiceConfig?.tts_endpoint) {
-    wavBase64 = await fetchDaemonTts(spoken);
+    wavBase64 = await fetchDaemonTts(spoken, conversational);
     if (token !== speechEpoch) return { interrupted: true };
   }
   const res = await playSingleChunk(spoken, wavBase64, token);
@@ -881,12 +887,16 @@ async function startVoiceListening(mode) {
   if (mode === "thread") session.micIndicators.push(document.querySelector("#voiceModeBar .voice-mode-dot"));
   state.listening = session;
   $("voiceToggleBtn").classList.add("active");
-  $("voiceToggleBtn").setAttribute("aria-label", mode === "draft" ? "Finish dictation" : "Stop listening");
+  if (mode !== "thread") $("voiceToggleBtn").setAttribute("aria-label", mode === "draft" ? "Finish dictation" : "Stop listening");
   setPrismUIState("listening");
   if (mode === "draft") dictate("");
   else if (mode === "conductor") showTranscript("user", "Listening for an ACE command…");
 
   if (window.AceNative?.startListening) return startRecognition(session);
+
+  // Hands-free turns should never wait for the optional level meter.
+  // A late stream is still closed by the session check below.
+  if (mode === "thread" && !startRecognition(session)) return false;
 
   // Reuse the mic spectrum across browser recognition requests.
   try {
@@ -925,7 +935,7 @@ async function startVoiceListening(mode) {
     };
     pump();
   } catch {} // Speech recognition may still work without a spectrum.
-  return startRecognition(session);
+  return mode === "thread" || startRecognition(session);
 }
 
 function startRecognition(session) {
@@ -1029,7 +1039,7 @@ function stopVoiceListening(finalized = false) {
     session.recognition?.abort();
   } catch {}
   $("voiceToggleBtn").classList.remove("active");
-  $("voiceToggleBtn").setAttribute("aria-label", "Dictate message");
+  if (session.mode !== "thread") $("voiceToggleBtn").setAttribute("aria-label", "Dictate message");
   if (session.mode === "draft") {
     dictate(session.partial, { commit: true, finished: true, focus: session.stopping && !session.sendReady });
     session.sendReady?.(finalized && !document.hidden);
@@ -1637,7 +1647,7 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-if (!internet && "serviceWorker" in navigator) {
+if (!sharedWeb && !internet && "serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js", {
     updateViaCache: "none",
   }).catch(() => {});
@@ -1700,7 +1710,8 @@ window.__aceNativeSpeechDone = () => {
   if (!state.listening) setPrismUIState(idlePrismState());
 };
 
-if (internet)
+if (sharedWeb) connectWeb();
+else if (internet)
   connectInternet(
     handleServerEvent,
     async () => {
@@ -1715,4 +1726,129 @@ else if (await authorize()) {
   $("connection").onclick = connectWS;
   $("retryPeer").onclick = resumeWS;
   connectWS();
+}
+
+// No control socket in the standalone app. Host telemetry on the encrypted
+// channel doubles as a liveness check when a phone sleeps or changes networks.
+function connectWeb() {
+  const dialog = $("peerDialog");
+  const offline = $("webOffline");
+  let retry, active, heartbeat, blocked = false, delay = 1000;
+  function showOffline(visible) {
+    offline.hidden = !visible;
+    $("closePeerDetails").hidden = !visible;
+    $("prismStage").disabled = visible && !state.listening;
+    if (visible) $("draft").setAttribute("aria-describedby", "webOfflineStatus");
+    else $("draft").removeAttribute("aria-describedby");
+  }
+  const removePairing = () => {
+    if (enrolling() || confirm("Forget this pairing in all tabs and clear drafts and pending sends? Revoke the device on the computer too.")) {
+      forget();
+    }
+  };
+  watchPairing(() => {
+    blocked = true;
+    active = null;
+    clearTimeout(retry);
+    clearInterval(heartbeat);
+    closePeer();
+    disconnected();
+  });
+  const retryNow = async () => {
+    if (blocked || document.hidden || !await checkPairing()) return;
+    if (active?.live && Date.now() - active.last > 8500) drop(active);
+    if (!active) dial();
+  };
+  function drop(attempt, issue) {
+    if (attempt !== active) return;
+    active = null;
+    clearInterval(heartbeat);
+    closePeer();
+    disconnected();
+    $("connection").disabled = false;
+    $("connDot").classList.add("offline");
+    $("connection").dataset.state = "offline";
+    blocked = Boolean(issue?.denied);
+    if (issue?.revoked) {
+      forget(true);
+      return;
+    }
+    // A cached, paired UI can keep working locally through a transport
+    // outage. Never hide a pairing or verification failure behind a retry.
+    const drafting = !blocked && !enrolling() && (!issue || issue.offline === true);
+    showOffline(drafting);
+    $("peerTitle").textContent = drafting ? "Connection details" : "P2P unavailable";
+    const label = blocked ? "Unpaired" : drafting ? "Offline" : "Reconnecting";
+    if ($("connLabel").textContent !== label) $("connLabel").textContent = label;
+    $("connection").title = blocked ? "View pairing details" : "Retry connection now";
+    $("retryPeer").disabled = false;
+    $("retryPeer").hidden = blocked;
+    $("useStandard").textContent = blocked ? "Pair again" : "Change pairing";
+    $("useStandard").onclick = removePairing;
+    $("peerError").textContent = [issue?.message || "The connection to your computer was lost.",
+      issue && networkHelp(issue)].filter(Boolean).join(" ");
+    dialog.querySelector(".card-sub").textContent = blocked ? "" : drafting
+      ? "ACE retries automatically. Your draft stays on this device until you send it."
+      : "Retrying automatically.";
+    if (!drafting && !dialog.open) dialog.showModal();
+    if (!blocked && !document.hidden) {
+      retry = setTimeout(dial, delay);
+      delay = Math.min(delay * 2, 15000);
+    }
+  }
+  async function dial() {
+    clearTimeout(retry);
+    if (active || blocked || document.hidden) return;
+    const attempt = active = { live: false, last: Date.now() };
+    if (!await checkPairing() || active !== attempt) return;
+    $("connection").disabled = $("retryPeer").disabled = true;
+    // Keep the indicator stable during background retries, including for
+    // screen readers. Only the authenticated greeting ends the outage.
+    if (offline.hidden) {
+      $("connection").dataset.state = "linking";
+      $("connLabel").textContent = "Linking";
+    }
+    try {
+      await openPeer((event) => {
+        if (active !== attempt) return;
+        attempt.last = Date.now();
+        handleServerEvent(event);
+      }, () => drop(attempt));
+    } catch (error) {
+      drop(attempt, error);
+      return;
+    }
+    if (active !== attempt) return;
+    dialog.close();
+    showOffline(false);
+    $("peerError").textContent = "";
+    $("connection").removeAttribute("title");
+    delay = 1000;
+    attempt.live = true;
+    attempt.last = Date.now();
+    $("connDot").classList.remove("offline");
+    $("connLabel").textContent = "P2P";
+    $("connection").dataset.state = "live";
+    $("directEndpoint").textContent = deviceLabel();
+    $("forgetWeb").hidden = false;
+    heartbeat = setInterval(retryNow, 3000);
+    await connected();
+    if (active !== attempt) return;
+    refreshAll();
+    loadLoopConfigs();
+  }
+  $("transportCard").hidden = $("addHost").hidden = $("hostRename").hidden = true;
+  $("directCard").hidden = false;
+  $("directCard").querySelector("h3").textContent = "Encrypted WebRTC";
+  $("forgetWeb").onclick = removePairing;
+  $("forgetWeb").hidden = enrolling();
+  $("directInfo").textContent = "Chats travel directly to your computer. To remove access, revoke this device in the desktop dashboard.";
+  $("offlineDetails").onclick = () => dialog.showModal();
+  $("retryPeer").onclick = () => {
+    if (!offline.hidden) dialog.close();
+    retryNow();
+  };
+  $("connection").onclick = () => blocked ? dialog.showModal() : retryNow();
+  onReturn(retryNow);
+  dial();
 }

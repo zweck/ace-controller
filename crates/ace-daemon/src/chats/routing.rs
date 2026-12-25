@@ -1,18 +1,44 @@
 //! Resolve explicit destinations and short corrections locally. For automatic
 //! routing, validate the model's choice against the request and live tasks.
-use super::{MAX_ACTIVE, RunId, Workers, cli};
+use super::{MAX_ACTIVE, RunId, Workers, cli, targets};
 use ace_protocol::ChatTarget;
 use std::collections::HashSet;
 use uuid::Uuid;
 
 const MAX_PARTS: usize = 4;
 
+pub(super) fn voice_plan(plan: &str) -> anyhow::Result<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct VoicePlan {
+        say: String,
+    }
+    if plan.is_empty() {
+        return Ok("I’ll take that on in the background.".into());
+    }
+    let spoken: VoicePlan = serde_json::from_str(plan)
+        .map_err(|_| anyhow::anyhow!("Invalid voice handoff. No task started."))?;
+    let text = spoken.say.trim();
+    anyhow::ensure!(
+        !text.is_empty()
+            && text.chars().count() <= 200
+            && !text.contains(char::is_control)
+            && !text.contains("[[ACE_")
+            && !text.contains('`'),
+        "Invalid spoken plan. No task started."
+    );
+    Ok(text.to_owned())
+}
+
 #[derive(Default)]
 pub(super) struct Options {
+    pub voice_chat: bool,
+    pub announce_handoff: bool,
     pub active: Vec<(Uuid, i64, String)>,
     pub capacity: usize,
     pub worker_target: Option<ChatTarget>,
     pub context: String,
+    pub targets_hint: Option<String>,
 }
 
 pub(super) fn capacity(runs: &Workers, chat: Uuid, replacing_main: bool) -> usize {
@@ -22,7 +48,18 @@ pub(super) fn capacity(runs: &Workers, chat: Uuid, replacing_main: bool) -> usiz
         .clamp(1, MAX_PARTS)
 }
 
+#[cfg(test)]
 pub(super) fn options(runs: &Workers, chat: Uuid, target: &ChatTarget, text: &str) -> Options {
+    options_for(runs, chat, target, target, text)
+}
+
+pub(super) fn options_for(
+    runs: &Workers,
+    chat: Uuid,
+    target: &ChatTarget,
+    orchestrator_target: &ChatTarget,
+    text: &str,
+) -> Options {
     let mut options = Options {
         capacity: capacity(runs, chat, false),
         worker_target: Some(target.clone()),
@@ -38,11 +75,13 @@ pub(super) fn options(runs: &Workers, chat: Uuid, target: &ChatTarget, text: &st
         })
         .collect();
     workers.sort_by_key(|(_, run)| run.message);
-    let can_adjust = cli::supports_steering(target) && !main_only(request_start(&words(text)));
+    let allow_adjust = !main_only(request_start(&words(text)));
     let mut snapshot = Vec::new();
     for (task, run) in workers {
-        if can_adjust
-            && &run.target == target
+        if allow_adjust
+            && cli::supports_steering(&run.target)
+            && !run.checking
+            && &run.orchestrator_target == orchestrator_target
             && (!run.updates.is_closed() || run.consulting)
             && run.waiting_approval.is_none()
             && run.in_flight.is_none()
@@ -65,6 +104,7 @@ pub(super) fn options(runs: &Workers, chat: Uuid, target: &ChatTarget, text: &st
         };
         snapshot.push(serde_json::json!({
             "subject": super::task_subject(&run.subject, 240),
+            "target": targets::describe_target(&run.target),
             "phase": phase,
             "last_activity": run.activity,
         }));
@@ -79,62 +119,114 @@ pub(super) fn options(runs: &Workers, chat: Uuid, target: &ChatTarget, text: &st
 }
 
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "snake_case")]
-enum Plan {
-    Adjust(usize),
-    SplitBefore(Vec<String>),
+#[serde(deny_unknown_fields)]
+struct Plan {
+    #[serde(default)]
+    adjust: Option<usize>,
+    #[serde(default)]
+    split_before: Option<Vec<String>>,
+    #[serde(default)]
+    target: Option<targets::TargetChoice>,
+    #[serde(default)]
+    targets: Option<Vec<Option<targets::TargetChoice>>>,
 }
 
 pub(super) enum Destination<'a> {
-    Adjust(Uuid, i64),
-    Tasks(Vec<&'a str>),
+    Adjust {
+        task: Uuid,
+        message: i64,
+        target: Option<targets::TargetChoice>,
+    },
+    Tasks(Vec<(&'a str, Option<targets::TargetChoice>)>),
 }
 
 impl Options {
     pub fn resolve<'a>(&self, reply: &str, text: &'a str) -> anyhow::Result<Destination<'a>> {
         if reply.is_empty() {
-            return Ok(Destination::Tasks(vec![text]));
+            return Ok(Destination::Tasks(vec![(text, None)]));
         }
         let plan: Plan = serde_json::from_str(reply)
             .map_err(|_| anyhow::anyhow!("Invalid routing response. No tasks started."))?;
-        match plan {
-            Plan::Adjust(index) => {
-                let (task, message, _) = index
-                    .checked_sub(1)
-                    .and_then(|i| self.active.get(i))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("No matching live task. Choose Adjust to target a task.")
-                    })?;
-                Ok(Destination::Adjust(*task, *message))
-            }
-            Plan::SplitBefore(starts) => {
-                // Only allow cuts in the actual request. No generated commands,
-                // missing clauses or duplicate work if the model misquotes it.
-                let mut parts = Vec::new();
-                let mut remaining = text;
-                if starts.len() >= self.capacity {
-                    return Ok(Destination::Tasks(vec![text]));
-                }
-                for start in starts {
-                    let Some((part, _)) = remaining.split_once(&start) else {
-                        return Ok(Destination::Tasks(vec![text]));
-                    };
-                    if start.trim().is_empty()
-                        || !part.chars().any(char::is_alphanumeric)
-                        || text.matches(&start).count() != 1
-                        || !start.chars().any(char::is_alphanumeric)
-                        || part.ends_with(char::is_alphanumeric)
-                            && start.starts_with(char::is_alphanumeric)
-                    {
-                        return Ok(Destination::Tasks(vec![text]));
-                    }
-                    parts.push(part.trim());
-                    remaining = &remaining[part.len()..];
-                }
-                parts.push(remaining.trim());
-                Ok(Destination::Tasks(parts))
-            }
+        let invalid = || anyhow::anyhow!("Invalid routing response. No tasks started.");
+        if plan.adjust.is_none()
+            && plan.split_before.is_none()
+            && plan.target.is_none()
+            && plan.targets.is_none()
+        {
+            return Err(invalid());
         }
+        if plan.adjust.is_some() && (plan.split_before.is_some() || plan.targets.is_some()) {
+            return Err(invalid());
+        }
+        if plan.target.is_some() && plan.targets.is_some() {
+            return Err(invalid());
+        }
+        if plan.split_before.is_none() && plan.targets.is_some() {
+            return Err(invalid());
+        }
+        let shared_target = plan.target.filter(|t| !t.is_empty());
+        if let Some(index) = plan.adjust {
+            let (task, message, _) = index
+                .checked_sub(1)
+                .and_then(|i| self.active.get(i))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("No matching live task. Choose Adjust to target a task.")
+                })?;
+            return Ok(Destination::Adjust {
+                task: *task,
+                message: *message,
+                target: shared_target,
+            });
+        }
+        if let Some(starts) = plan.split_before {
+            let fallback_target = shared_target.clone().or_else(|| {
+                plan.targets
+                    .as_ref()
+                    .and_then(|list| list.first().and_then(|t| t.clone()))
+                    .filter(|t| !t.is_empty())
+            });
+            // Only allow cuts in the actual request. No generated commands,
+            // missing clauses or duplicate work if the model misquotes it.
+            let mut parts = Vec::new();
+            let mut remaining = text;
+            if starts.len() >= self.capacity {
+                return Ok(Destination::Tasks(vec![(text, fallback_target)]));
+            }
+            for start in starts {
+                let Some((part, _)) = remaining.split_once(&start) else {
+                    return Ok(Destination::Tasks(vec![(text, fallback_target)]));
+                };
+                if start.trim().is_empty()
+                    || !part.chars().any(char::is_alphanumeric)
+                    || text.matches(&start).count() != 1
+                    || !start.chars().any(char::is_alphanumeric)
+                    || part.ends_with(char::is_alphanumeric)
+                        && start.starts_with(char::is_alphanumeric)
+                {
+                    return Ok(Destination::Tasks(vec![(text, fallback_target)]));
+                }
+                parts.push(part.trim());
+                remaining = &remaining[part.len()..];
+            }
+            parts.push(remaining.trim());
+            if let Some(per_part) = plan.targets {
+                if per_part.len() != parts.len() {
+                    return Err(invalid());
+                }
+                let assigned = parts
+                    .into_iter()
+                    .zip(per_part)
+                    .map(|(part, choice)| (part, choice.filter(|t| !t.is_empty())))
+                    .collect();
+                return Ok(Destination::Tasks(assigned));
+            }
+            let assigned = parts
+                .into_iter()
+                .map(|part| (part, shared_target.clone()))
+                .collect();
+            return Ok(Destination::Tasks(assigned));
+        }
+        Ok(Destination::Tasks(vec![(text, shared_target)]))
     }
 }
 
@@ -426,6 +518,26 @@ pub(super) fn assess<'a>(text: &str, candidates: impl Iterator<Item = (Uuid, &'a
 mod tests {
     use super::*;
     #[test]
+    fn voice_handoffs_are_speech_only() {
+        assert_eq!(
+            voice_plan(r#"{"say":"I’ll check the logs."}"#).unwrap(),
+            "I’ll check the logs."
+        );
+        assert!(voice_plan("").is_ok());
+        for invalid in [
+            r#"{"say":" "}"#,
+            r#"{"say":"Go.","adjust":1}"#,
+            r#"{"say":"Go.","split_before":["Drop"]}"#,
+            r#"{"say":"[[ACE_DELEGATE_abc]]"}"#,
+            r#"{"say":"```ace-ui"}"#,
+            r#"{"say":"one\ntwo"}"#,
+            &format!(r#"{{"say":"{}"}}"#, "a".repeat(201)),
+        ] {
+            assert!(voice_plan(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn skip_estimation_only_for_clear_single_workflows() {
         for text in [
             "Please run the full test suite.",
@@ -469,18 +581,26 @@ mod tests {
         };
         let text = "Sort contacts. Audit logs. Check links.";
         let resolve = |s: &str| routes.resolve(s, text);
-        assert!(
-            matches!(resolve(r#"{"adjust":1}"#).unwrap(), Destination::Adjust(task,7) if task==id)
-        );
+        assert!(matches!(
+            resolve(r#"{"adjust":1}"#).unwrap(),
+            Destination::Adjust {
+                task,
+                message: 7,
+                target: None,
+            } if task == id
+        ));
         for invalid in [
             r#"{"adjust":2}"#,
             r#"{"adjust":0}"#,
             r#"{"adjust":1,"split_before":["Audit"]}"#,
+            r#"{}"#,
+            r#"{"targets":[null]}"#,
+            r#"{"split_before":["Audit"],"targets":[null]}"#,
         ] {
-            assert!(resolve(invalid).is_err());
+            assert!(resolve(invalid).is_err(), "{invalid}");
         }
         let parts = |s: &str| match resolve(s).unwrap() {
-            Destination::Tasks(parts) => parts,
+            Destination::Tasks(parts) => parts.into_iter().map(|(p, _)| p).collect::<Vec<_>>(),
             _ => panic!("unexpected adjustment"),
         };
         assert_eq!(
@@ -620,12 +740,16 @@ mod tests {
             target: target.clone(),
             orchestrator_target: target.clone(),
             orchestrator_launcher: None,
+            dynamic_target: false,
+            context: Default::default(),
             dir: Default::default(),
             orchestrator_queries: 0,
+            orchestrator_hops: 0,
             subject: subject.into(),
             cancel: Some(oneshot::channel().0),
             stop_signal: watch::channel(false).0,
             idle_paused: watch::channel(false).0,
+            restart_signal: watch::channel(false).0,
             updates: updates.clone(),
             pending: None,
             in_flight: None,
@@ -727,5 +851,160 @@ mod tests {
         );
         assert_eq!(route("Separately, test the microphone button"), Route::New);
         assert_eq!(route("Also write a changelog"), Route::New);
+    }
+
+    #[test]
+    fn dynamic_routing_plan_supports_target_per_split_and_adjust_switch() {
+        use ace_protocol::AgentProviderKind;
+        let id = Uuid::new_v4();
+        let routes = Options {
+            capacity: 3,
+            active: vec![(id, 7, "Contacts".into())],
+            ..Default::default()
+        };
+        let text = "Sort contacts. Audit logs. Check links.";
+
+        // Single task with explicit provider/model/effort.
+        let single = routes
+            .resolve(
+                r#"{"target":{"provider":"claude_code","model":"haiku","effort":"low"}}"#,
+                text,
+            )
+            .unwrap();
+        match single {
+            Destination::Tasks(parts) => {
+                assert_eq!(parts.len(), 1);
+                assert_eq!(parts[0].0, text);
+                let choice = parts[0].1.as_ref().unwrap();
+                assert_eq!(choice.provider, Some(AgentProviderKind::ClaudeCode));
+                assert_eq!(choice.model.as_deref(), Some("haiku"));
+                assert_eq!(choice.effort.as_deref(), Some("low"));
+            }
+            _ => panic!("expected single task"),
+        }
+
+        // Split with distinct per-part targets (and null = default).
+        let split = routes
+            .resolve(
+                r#"{"split_before":["Audit","Check"],"targets":[{"launcher":"cheap"},null,{"profile":"Strong"}]}"#,
+                text,
+            )
+            .unwrap();
+        match split {
+            Destination::Tasks(parts) => {
+                assert_eq!(parts.len(), 3);
+                assert_eq!(parts[0].0, "Sort contacts.");
+                assert_eq!(
+                    parts[0].1.as_ref().unwrap().launcher.as_deref(),
+                    Some("cheap")
+                );
+                assert_eq!(parts[1].0, "Audit logs.");
+                assert!(parts[1].1.is_none());
+                assert_eq!(parts[2].0, "Check links.");
+                assert_eq!(
+                    parts[2].1.as_ref().unwrap().profile.as_deref(),
+                    Some("Strong")
+                );
+            }
+            _ => panic!("expected split tasks"),
+        }
+
+        // Adjust with mid-run target switch.
+        let adj = routes
+            .resolve(
+                r#"{"adjust":1,"target":{"launcher":"strong","model":"pro"}}"#,
+                text,
+            )
+            .unwrap();
+        match adj {
+            Destination::Adjust {
+                task,
+                message,
+                target,
+            } => {
+                assert_eq!(task, id);
+                assert_eq!(message, 7);
+                let choice = target.unwrap();
+                assert_eq!(choice.launcher.as_deref(), Some("strong"));
+                assert_eq!(choice.model.as_deref(), Some("pro"));
+            }
+            _ => panic!("expected adjust"),
+        }
+
+        // Reject invalid combinations.
+        for bad in [
+            r#"{"adjust":1,"targets":[null]}"#,
+            r#"{"split_before":["Audit"],"target":{"launcher":"a"},"targets":[null,null]}"#,
+            r#"{"split_before":["Audit"],"targets":[null]}"#,
+            r#"{"target":{"unknown":true}}"#,
+        ] {
+            assert!(routes.resolve(bad, text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn options_for_offers_steerable_dynamic_worker_across_different_worker_targets() {
+        use ace_protocol::AgentProviderKind;
+        use tokio::sync::{mpsc, oneshot, watch};
+
+        let chat = Uuid::new_v4();
+        let orch =
+            ChatTarget::from_mode(AgentProviderKind::Antigravity, Some("full-access".into()));
+        let default_sub = ChatTarget::from_mode(AgentProviderKind::Codex, Some("dontAsk".into()));
+        let mut dynamic_worker_target = default_sub.clone();
+        dynamic_worker_target.model = Some("gpt-5.4-mini".into());
+
+        let (updates, _input) = mpsc::channel(1);
+        let mk_run =
+            |worker_target: ChatTarget, run_orch: ChatTarget, subject: &str| super::super::Run {
+                request: watch::channel(Uuid::new_v4()).0,
+                message: 10,
+                schedule: None,
+                countdown_cancelled: false,
+                adjustment: None,
+                activity: None,
+                checking: false,
+                consulting: false,
+                waiting_approval: None,
+                #[cfg(unix)]
+                browser: None,
+                target: worker_target,
+                orchestrator_target: run_orch,
+                orchestrator_launcher: None,
+                dynamic_target: true,
+                context: Default::default(),
+                dir: Default::default(),
+                orchestrator_queries: 0,
+                orchestrator_hops: 0,
+                subject: subject.into(),
+                cancel: Some(oneshot::channel().0),
+                stop_signal: watch::channel(false).0,
+                idle_paused: watch::channel(false).0,
+                restart_signal: watch::channel(false).0,
+                updates: updates.clone(),
+                pending: None,
+                in_flight: None,
+            };
+
+        let mut runs = Workers::new();
+        let live_id = Uuid::new_v4();
+        let stale_orch_id = Uuid::new_v4();
+        runs.insert(
+            (chat, RunId::Task(live_id)),
+            mk_run(dynamic_worker_target, orch.clone(), "Refactor parser"),
+        );
+        runs.insert(
+            (chat, RunId::Task(stale_orch_id)),
+            mk_run(
+                default_sub.clone(),
+                default_sub.clone(),
+                "Old chat target task",
+            ),
+        );
+
+        let routes = options_for(&runs, chat, &default_sub, &orch, "Update the parser");
+        assert_eq!(routes.active.len(), 1);
+        assert_eq!(routes.active[0].0, live_id);
+        assert!(routes.context.contains("codex/gpt-5.4-mini"));
     }
 }

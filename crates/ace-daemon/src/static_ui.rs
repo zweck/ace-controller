@@ -42,13 +42,50 @@ pub fn cached_icon_path() -> Option<std::path::PathBuf> {
 }
 
 pub async fn serve_static(uri: Uri) -> Response {
+    asset_response(uri)
+}
+
+/// The HTTPS origin has a fixed, small surface. Never fall through to WebAssets.
+pub(crate) async fn launcher(uri: Uri) -> Response {
+    let (content, mime) = match uri.path() {
+        "/" => (
+            include_str!("../../../launcher/index.html"),
+            "text/html; charset=utf-8",
+        ),
+        "/boot.js" => (include_str!("../../../launcher/boot.js"), "text/javascript"),
+        "/web-link.js" => (include_str!("../../../web/web-link.js"), "text/javascript"),
+        "/peer.js" => (include_str!("../../../web/peer.js"), "text/javascript"),
+        "/sw.js" => (
+            include_str!(concat!(env!("OUT_DIR"), "/worker.js")),
+            "text/javascript",
+        ),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        content,
+    )
+        .into_response()
+}
+
+/// Mounted only on the authenticated WebRTC user router, never HTTP.
+pub(crate) async fn web_ui() -> &'static [u8] {
+    include_bytes!(concat!(env!("OUT_DIR"), "/web-ui.json"))
+}
+
+fn asset_response(uri: Uri) -> Response {
     let raw = uri.path().trim_start_matches('/');
     let path = if raw.is_empty() { "index.html" } else { raw };
 
     let (path, asset) = match WebAssets::get(path) {
         Some(asset) => (path, asset),
         // Old clients must not see a successful save for a retired API.
-        None if path.starts_with("api/") => return StatusCode::NOT_FOUND.into_response(),
+        None if path.starts_with("api/") => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
         None => match WebAssets::get("index.html") {
             Some(index) => ("index.html", index),
             None => {

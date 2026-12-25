@@ -1,3 +1,4 @@
+import { sharedWeb, deviceLabel, storage as localStorage } from "./web-link.js";
 import { permissionQueue } from "./permissions.js";
 import { openBrowserHandoff } from "./browser-handoff.js";
 import { localDashboard, pairedSession, pwaSettings, secureWeb, webDeviceLabel } from "./pwa.js";
@@ -66,29 +67,27 @@ const AUD_EXT = /\.(?:mp3|wav|ogg|opus|m4a|flac|aac)$/i;
 const MAX_MEDIA_CACHE_ITEMS = 32;
 const MAX_MEDIA_CACHE_BYTES = 24 * 1024 * 1024;
 const MAX_CONCURRENT_MEDIA = 2;
+const MEDIA_MARGIN = 350;
 const mediaCache = new Map(); // cacheKey -> { url, bytes, isBlob } (LRU)
-const mediaInflight = new Map(); // cacheKey -> { promise, controller }
-const mediaQueue = []; // { card, key, query, onUrl, onError }
+const mediaInflight = new Map(); // cacheKey -> AbortController
+const pendingMediaCards = new WeakMap(); // card -> request until loaded
+const nearbyMedia = new Map(); // card -> request inside the preload margin
 let mediaCacheBytes = 0;
-let activeMediaLoads = 0;
-let mediaGeneration = 0;
-const pendingMediaCards = new WeakMap(); // card -> triggerFn
+let mediaScrollTimer;
 
 const mediaObserver =
   typeof IntersectionObserver !== "undefined"
     ? new IntersectionObserver(
         (entries) => {
-          for (const entry of entries) {
-            if (!entry.isIntersecting) continue;
-            const trigger = pendingMediaCards.get(entry.target);
-            if (trigger) {
-              pendingMediaCards.delete(entry.target);
-              mediaObserver.unobserve(entry.target);
-              trigger();
-            }
+          // Observe through completion. A skipped card can come back into view.
+          for (const { target, isIntersecting } of entries) {
+            const job = pendingMediaCards.get(target);
+            if (job && isIntersecting) nearbyMedia.set(target, job);
+            else nearbyMedia.delete(target);
           }
+          pumpMediaQueue();
         },
-        { root: scroll, rootMargin: "350px 0px" },
+        { root: scroll, rootMargin: MEDIA_MARGIN + "px 0px" },
       )
     : null;
 
@@ -114,15 +113,15 @@ function evictMediaLru() {
   }
 }
 
-function cancelPendingMedia() {
-  mediaGeneration++;
-  mediaQueue.length = 0;
-  for (const inflight of mediaInflight.values()) {
-    try {
-      inflight.controller.abort();
-    } catch {}
-  }
+function abortMediaRequests() {
+  for (const controller of mediaInflight.values()) controller.abort();
   mediaInflight.clear();
+}
+
+function cancelPendingMedia() {
+  mediaObserver?.disconnect();
+  nearbyMedia.clear();
+  abortMediaRequests();
 }
 
 function revokeMediaBlobs() {
@@ -225,56 +224,80 @@ function getCachedMediaUrl(key) {
   return hit.url;
 }
 
-function fetchMediaOverTransport(key, query) {
-  const cached = getCachedMediaUrl(key);
-  if (cached) return Promise.resolve(cached);
-  const existing = mediaInflight.get(key);
-  if (existing) return existing.promise;
+function finishMedia(key, url, error) {
+  // Different cards can share one request, even if the first card scrolled away.
+  for (const [card, job] of nearbyMedia) {
+    if (job.key !== key) continue;
+    nearbyMedia.delete(card);
+    mediaObserver?.unobserve(card);
+    pendingMediaCards.delete(card);
+    if (!card.isConnected) continue;
+    if (error) job.onError(error);
+    else job.onUrl(url);
+  }
+}
+
+async function fetchMediaOverTransport({ key, query }) {
   const controller = new AbortController();
-  const promise = api(query + "&encoding=base64", undefined, "GET", { signal: controller.signal })
-    .then((payload) => {
-      if (!payload?.data || !payload?.mime) throw Error("Invalid media payload");
-      const bytes = decodeBase64Bytes(payload.data);
-      const blob = new Blob([bytes], { type: payload.mime });
-      const url = URL.createObjectURL(blob);
-      const prev = mediaCache.get(key);
-      if (prev) {
-        mediaCacheBytes = Math.max(0, mediaCacheBytes - (prev.bytes || 0));
-        if (prev.isBlob) URL.revokeObjectURL(prev.url);
-      }
-      mediaCache.set(key, { url, bytes: bytes.byteLength, isBlob: true });
-      mediaCacheBytes += bytes.byteLength;
-      evictMediaLru();
-      return url;
-    })
-    .finally(() => {
-      if (mediaInflight.get(key)?.promise === promise) mediaInflight.delete(key);
-    });
-  mediaInflight.set(key, { promise, controller });
-  return promise;
+  mediaInflight.set(key, controller);
+  try {
+    const payload = await api(query + "&encoding=base64", undefined, "GET", { signal: controller.signal });
+    if (controller.signal.aborted) return;
+    if (!payload?.data || !payload?.mime) throw Error("Invalid media payload");
+    const bytes = decodeBase64Bytes(payload.data);
+    const url = URL.createObjectURL(new Blob([bytes], { type: payload.mime }));
+    mediaCache.set(key, { url, bytes: bytes.byteLength, isBlob: true });
+    mediaCacheBytes += bytes.byteLength;
+    evictMediaLru();
+    finishMedia(key, url);
+  } catch (err) {
+    if (!controller.signal.aborted && !isAbortError(err)) finishMedia(key, null, err);
+  } finally {
+    if (mediaInflight.get(key) === controller) {
+      mediaInflight.delete(key);
+      pumpMediaQueue();
+    }
+  }
+}
+
+// Sample movement instead of waiting for scrolling to stop completely.
+// A slow drag should still load previews, a fast fling should skip them.
+function scheduleMediaAfterScroll() {
+  if (mediaScrollTimer) return;
+  const start = scroll.scrollTop;
+  mediaScrollTimer = setTimeout(() => {
+    mediaScrollTimer = null;
+    if (Math.abs(scroll.scrollTop - start) > MEDIA_MARGIN / 2) scheduleMediaAfterScroll();
+    else pumpMediaQueue();
+  }, 80);
 }
 
 function pumpMediaQueue() {
-  while (activeMediaLoads < MAX_CONCURRENT_MEDIA && mediaQueue.length) {
-    const job = mediaQueue.shift();
-    if (job.gen !== mediaGeneration || !job.card.isConnected) continue;
-    const cached = getCachedMediaUrl(job.key);
-    if (cached) {
-      job.onUrl(cached);
+  if (!live || mediaScrollTimer || (!nearbyMedia.size && !mediaInflight.size)) return;
+  const view = scroll.getBoundingClientRect();
+  const top = Math.max(view.top, topBar.getBoundingClientRect().bottom);
+  const bottom = Math.min(view.bottom, composeArea.getBoundingClientRect().top);
+  const jobs = [];
+  for (const [card, job] of nearbyMedia) {
+    if (!card.isConnected) {
+      nearbyMedia.delete(card);
       continue;
     }
-    activeMediaLoads++;
-    fetchMediaOverTransport(job.key, job.query)
-      .then((url) => {
-        if (job.gen === mediaGeneration && job.card.isConnected) job.onUrl(url);
-      })
-      .catch((err) => {
-        if (!isAbortError(err) && job.gen === mediaGeneration && job.card.isConnected) job.onError(err);
-      })
-      .finally(() => {
-        activeMediaLoads = Math.max(0, activeMediaLoads - 1);
-        pumpMediaQueue();
-      });
+    const rect = card.getBoundingClientRect();
+    if (!rect.height || rect.bottom < view.top - MEDIA_MARGIN || rect.top > view.bottom + MEDIA_MARGIN) continue;
+    // Visible first, then the closest previews above and below the chat.
+    jobs.push({ ...job, distance: Math.max(top - rect.bottom, rect.top - bottom) });
+  }
+  for (const [key, controller] of mediaInflight) {
+    if (jobs.some(job => job.key === key)) continue;
+    mediaInflight.delete(key);
+    controller.abort();
+  }
+  for (const job of jobs.sort((a, b) => a.distance - b.distance)) {
+    if (mediaInflight.has(job.key)) continue;
+    const cached = getCachedMediaUrl(job.key);
+    if (cached) finishMedia(job.key, cached);
+    else if (mediaInflight.size < MAX_CONCURRENT_MEDIA) fetchMediaOverTransport(job);
   }
 }
 
@@ -290,19 +313,14 @@ function attachMediaLoader(card, rawPath, workspaceId, onUrl, onError) {
     onUrl(cached);
     return;
   }
-  const gen = mediaGeneration;
-  let queued = false;
-  const trigger = () => {
-    if (queued || gen !== mediaGeneration || !card.isConnected) return;
-    queued = true;
-    mediaQueue.push({ card, key, query, onUrl, onError, gen });
-    pumpMediaQueue();
-  };
+  const job = { key, query, onUrl, onError };
   if (mediaObserver) {
-    pendingMediaCards.set(card, trigger);
+    pendingMediaCards.set(card, job);
     mediaObserver.observe(card);
   } else {
-    trigger();
+    nearbyMedia.set(card, job);
+    // The message row is still being built when the loader is attached.
+    requestAnimationFrame(pumpMediaQueue);
   }
 }
 
@@ -433,6 +451,9 @@ let defaultAssumedIntent = { enabled: false, timeout_minutes: 30 };
 let newAssumedTouched = false;
 let assumedCountdownTimer = null;
 let voiceMode = false;
+let voiceMuted = false;
+let voiceRequestId = null;
+let voicePlanMessage = null;
 let voicePhase = "off"; // "off" | "listening" | "sending" | "thinking" | "speaking" | "standby"
 let thinkingTone = null;
 let voiceAutoTimer = null;
@@ -843,7 +864,7 @@ export async function api(path, body, method = body ? "POST" : "GET", opts = {})
       // Direct and WebRTC already bound the wait for a send receipt.
       signal:
         opts?.signal ||
-        (!internet && body?.request_id && path.endsWith("/messages") ? AbortSignal.timeout(30000) : undefined),
+        (!internet && body?.request_id && /\/(messages|voice)$/.test(path) ? AbortSignal.timeout(30000) : undefined),
     },
     opts?.timeoutMs || 30000,
   );
@@ -931,7 +952,7 @@ export async function devices() {
   const box = $("deviceList");
   if (!localDashboard) {
     box.textContent =
-      "Paired with " + (internet?.host() || location.host) + ". Manage devices from ACE on your computer.";
+      "Paired with " + (sharedWeb ? deviceLabel() : internet?.host() || location.host) + ". Manage devices from ACE on your computer.";
     return;
   }
   pwaSettings(api, copyButton);
@@ -1376,7 +1397,7 @@ function renderLiveApprovalCard(approval, { inTaskPanel = false } = {}) {
     cancel.onclick = (event) => {
       if (event.isTrusted) decideSubagentApproval(approval, "deny");
     };
-    if (secureWeb) actions.append(take);
+    if (secureWeb && !sharedWeb) actions.append(take);
     else card.append(text("p", "Use the paired local HTTPS app to take control.", "subagent-approval-question"));
     actions.append(cancel);
     card.append(actions);
@@ -2297,7 +2318,7 @@ function renderClarifyCard(spec, msg) {
       taskId: msg.task_id,
       answerTo: msg.id,
       onAccepted: () => {
-        localStorage.setItem(answeredKey, summaryText);
+        localStorage.setItem(answeredKey, sharedWeb ? "Answer submitted." : summaryText);
         msg.needs_input = false;
       },
     });
@@ -3014,7 +3035,7 @@ function speakButton(m) {
       voiceSpeakingManual = false;
       if (voiceMode && (voicePhase === "speaking" || voicePhase === "paused")) {
         voicePhase = "standby";
-        renderVoiceBar("Tap Speak or Mic");
+        renderVoiceBar();
       }
     }
   };
@@ -3044,6 +3065,7 @@ function pauseButton(m) {
 }
 
 function resetStreamVoice({ abort = false } = {}) {
+  clearTimeout(streamVoice?.boundaryTimer);
   if (abort && streamVoice?.stream) {
     streamVoice.stream.abort();
   }
@@ -3063,7 +3085,7 @@ function hasBalancedDelimiters(text) {
   return brackets === 0 && parens === 0;
 }
 
-function extractStreamingSegments(fullText, feeder, flush = false) {
+function extractStreamingSegments(fullText, feeder, flush = false, settled = false) {
   const segments = [];
   const src = String(fullText || "");
   while (feeder.cursor < src.length) {
@@ -3084,6 +3106,7 @@ function extractStreamingSegments(fullText, feeder, flush = false) {
       if (before) segments.push(before);
       const afterOpen = tail.indexOf("\n", fenceIdx + 3);
       if (afterOpen === -1) {
+        feeder.cursor += fenceIdx;
         if (!flush) break;
         feeder.cursor = src.length;
         feeder.inCodeFence = true;
@@ -3108,12 +3131,16 @@ function extractStreamingSegments(fullText, feeder, flush = false) {
       if (hasBalancedDelimiters(candidate)) cut = paraIdx + 2;
     }
     if (cut === -1) {
-      const re = /[.!?…]["'”’)\]]*(?=\s)/g;
+      const re = /[.!?…]["'”’)\]]*(?=\s|$)/g;
       let match;
       while ((match = re.exec(tail))) {
         const end = match.index + match[0].length;
+        if (end === tail.length && !settled) break;
         const candidate = tail.slice(0, end);
-        if (candidate.trim().length >= 16 && hasBalancedDelimiters(candidate)) {
+        // Short conversational answers are useful immediately. Avoid
+        // breaking a list number, initial, title or unfinished link.
+        if (/(?:^|\s)(?:\d+|[A-Z]|Mr|Mrs|Ms|Dr|Prof|e\.g|i\.e)\.$/u.test(candidate)) continue;
+        if (hasBalancedDelimiters(candidate)) {
           cut = end;
           break;
         }
@@ -3141,8 +3168,9 @@ function extractStreamingSegments(fullText, feeder, flush = false) {
   return segments;
 }
 
-function feedStreamingVoice(msg, flush = false) {
-  if (!voiceMode || voiceSpeakingManual || !msg || msg.role !== "assistant" || !current || !voiceBridge?.beginSpeechStream) {
+function feedStreamingVoice(msg, flush = false, settled = false) {
+  if (!voiceMode || voiceSpeakingManual || !msg || msg.task_id || msg.id === voicePlanMessage ||
+      msg.role !== "assistant" || !current || !voiceBridge?.beginSpeechStream) {
     return;
   }
   if (streamVoice && (streamVoice.chatId !== current.id || streamVoice.messageId !== msg.id)) {
@@ -3161,13 +3189,26 @@ function feedStreamingVoice(msg, flush = false) {
   // If the user already barged in / stopped this stream, don't restart speaking for the same message.
   if (streamVoice.stream && !streamVoice.stream.isActive()) return;
 
-  const segments = extractStreamingSegments(replyText(msg.text, !flush), streamVoice, flush);
+  const feeder = streamVoice;
+  clearTimeout(feeder.boundaryTimer);
+  const text = replyText(msg.text, !flush);
+  const segments = extractStreamingSegments(text, feeder, flush, settled);
+  // Providers often end a delta on punctuation without the following
+  // space. Give split tokens a moment to arrive before speaking the lead.
+  if (!flush && !settled && !feeder.pushedCount && !segments.length &&
+      !feeder.inCodeFence && /[.!?…]["'”’)\]]*$/.test(text)) {
+    feeder.boundaryTimer = setTimeout(() => {
+      if (streamVoice === feeder && current?.id === feeder.chatId) feedStreamingVoice(msg, false, true);
+    }, 90);
+  }
   for (const seg of segments) {
     const clean = prepareSpeechText(seg, { maxChars: 600 });
     if (!clean) continue;
     if (!streamVoice.stream) {
+      if (voiceBridge.isListening()) voiceBridge.stopListening();
       streamVoice.stream = voiceBridge.beginSpeechStream({
         sourceId: "msg-" + msg.id,
+        conversational: true,
         onChunkStart: (chunk) => {
           if (!voiceMode || voiceSpeakingManual) return;
           const preview = chunk.length > 96 ? chunk.slice(0, 95) + "…" : chunk;
@@ -3189,9 +3230,18 @@ function feedStreamingVoice(msg, flush = false) {
   }
 }
 
+// The oldest active pass can be a worker. It should never hold the mic
+// closed or take over speech from a newer main-chat question.
+function voiceReplyId(chat = current) {
+  if (!chat?.active_message) return null;
+  const ids = chat.active_messages?.length ? chat.active_messages : [chat.active_message];
+  if (chat.active_subagents >= ids.length) return null;
+  return ids.find(id => id !== voicePlanMessage && !messages.find(m => m.id === id)?.task_id) ?? null;
+}
+
 function syncThinkingTone() {
   thinkingTone?.setActive(
-    live && !document.hidden && voicePhase === "thinking" && !!current?.active_message &&
+    live && !document.hidden && voicePhase === "thinking" && !!voiceReplyId() &&
     !voiceBridge.isListening() && !voiceBridge.getSpeakingId(),
   );
 }
@@ -3213,6 +3263,18 @@ function renderVoiceBar(detail = "") {
   if (!bar) return;
   bar.hidden = !voiceMode;
   bar.dataset.phase = voiceMode ? voicePhase : "off";
+  const mute = $("voiceModeMute");
+  const mic = $("voiceToggleBtn");
+  const micLabel = voiceMuted ? "Unmute microphone" : "Mute microphone";
+  mute.setAttribute("aria-pressed", String(voiceMuted));
+  mute.setAttribute("aria-label", micLabel);
+  $("voiceMuteLabel").textContent = voiceMuted ? "Unmute" : "Mute";
+  mic.setAttribute("aria-label", voiceMode ? micLabel : "Dictate message");
+  const micIcon = voiceMuted ? "micOff" : "mic";
+  if (mic.dataset.icon !== micIcon) {
+    mic.dataset.icon = micIcon;
+    mic.innerHTML = icon(micIcon);
+  }
   if (!voiceMode) return;
   const labels = {
     listening: "Listening",
@@ -3220,7 +3282,7 @@ function renderVoiceBar(detail = "") {
     thinking: "Thinking",
     speaking: "Speaking",
     paused: "Paused",
-    standby: "Voice ready",
+    standby: voiceMuted ? "Mic muted" : "Voice ready",
   };
   const defaults = {
     listening: "Speak now — sends automatically",
@@ -3228,10 +3290,11 @@ function renderVoiceBar(detail = "") {
     thinking: "Speaking live as reply streams…",
     speaking: "Tap Pause or Interrupt",
     paused: "Speech paused · tap Resume",
-    standby: "Tap Speak or Mic",
+    standby: "Tap Speak to talk",
   };
   $("voiceModeLabel").textContent = labels[voicePhase] || "Voice mode";
-  $("voiceModeTranscript").textContent = detail || defaults[voicePhase] || "";
+  $("voiceModeTranscript").textContent = voiceMuted && voicePhase === "standby"
+    ? "Unmute to talk" : detail || defaults[voicePhase] || "";
   const pauseBtn = $("voiceModePause");
   const act = $("voiceModeAction");
   if (pauseBtn) {
@@ -3240,16 +3303,10 @@ function renderVoiceBar(detail = "") {
     pauseBtn.textContent = voicePhase === "paused" ? "Resume" : "Pause";
     pauseBtn.setAttribute("aria-pressed", String(voicePhase === "paused"));
   }
-  if (voicePhase === "speaking") {
+  if (voicePhase === "speaking" || voicePhase === "paused") {
     act.hidden = false;
-    act.textContent = "Interrupt";
-  } else if (voicePhase === "paused") {
-    act.hidden = false;
-    act.textContent = "Speak";
-  } else if (voicePhase === "listening") {
-    act.hidden = false;
-    act.textContent = "Pause";
-  } else if (voicePhase === "standby") {
+    act.textContent = voiceMuted ? "Stop" : "Interrupt";
+  } else if (voicePhase === "standby" && !voiceMuted) {
     act.hidden = false;
     act.textContent = "Speak";
   } else {
@@ -3258,7 +3315,7 @@ function renderVoiceBar(detail = "") {
 }
 
 function beginVoiceModeListen() {
-  if (!voiceMode || busy || current?.active_message || !live) return;
+  if (!voiceMode || voiceMuted || busy || voiceReplyId() || !live || document.hidden) return;
   const space = current ? spaceFor(current) : activeSpace();
   if (!space || space.archived || current?.archived || !available(target)) {
     voicePhase = "standby";
@@ -3280,10 +3337,12 @@ function beginVoiceModeListen() {
 
 function setVoiceMode(enabled) {
   clearTimeout(voiceAutoTimer);
+  voiceRequestId = voicePlanMessage = null;
   resetStreamVoice({ abort: true });
   lastVoiceBarDetail = "";
   if (!enabled) {
     voiceMode = false;
+    voiceMuted = false;
     voicePhase = "off";
     thinkingTone?.close();
     thinkingTone = null;
@@ -3302,7 +3361,7 @@ function setVoiceMode(enabled) {
   voiceMode = true;
   thinkingTone = voiceBridge?.createThinkingTone?.();
   voiceBridge?.stopSpeaking?.();
-  if (current?.active_message) {
+  if (voiceReplyId()) {
     voicePhase = "thinking";
     renderVoiceBar("Speaking live as reply streams…");
   } else if (voiceBridge?.canListen?.()) {
@@ -3315,7 +3374,7 @@ function setVoiceMode(enabled) {
 }
 
 export function handleThreadVoiceResult(transcript, final, opts = {}) {
-  if (!voiceMode) return;
+  if (!voiceMode || voiceMuted || voicePhase !== "listening") return;
   if (!final) {
     if (transcript) renderVoiceBar(transcript);
     return;
@@ -3334,7 +3393,7 @@ export function handleThreadVoiceResult(transcript, final, opts = {}) {
   const spoken = String(transcript || "").trim();
   if (!spoken) {
     voicePhase = "standby";
-    renderVoiceBar("Tap Speak or Mic");
+    renderVoiceBar();
     return;
   }
   voicePhase = "sending";
@@ -3348,9 +3407,12 @@ export function handleVoicePrismTap() {
   if (voicePhase === "speaking" || voicePhase === "paused") {
     resetStreamVoice({ abort: true });
     voiceBridge?.stopSpeaking?.();
-    if (current?.active_message) {
+    if (voiceReplyId()) {
       voicePhase = "thinking";
       renderVoiceBar("Speech stopped · agent still working");
+    } else if (voiceMuted) {
+      voicePhase = "standby";
+      renderVoiceBar();
     } else {
       beginVoiceModeListen();
     }
@@ -3370,16 +3432,27 @@ export function handleVoicePrismTap() {
 }
 
 export function handleVoiceMicTap() {
-  return handleVoicePrismTap();
+  if (!voiceMode) return false;
+  clearTimeout(voiceAutoTimer);
+  voiceMuted = !voiceMuted;
+  // Invalidate the recognizer before it can deliver a late final result.
+  // Keep playback and any accepted turn independent of microphone state.
+  if (voiceMuted) {
+    voiceBridge?.stopListening?.();
+    if (voicePhase === "listening") voicePhase = "standby";
+  }
+  renderVoiceBar(voicePhase === "standby" ? "" : $("voiceModeTranscript").textContent);
+  if (!voiceMuted && voicePhase === "standby") beginVoiceModeListen();
+  return true;
 }
 
 function scheduleVoiceRelisten(chatId) {
   if (
     voiceMode &&
+    !voiceMuted &&
     !voiceSpeakingManual &&
     current?.id === chatId &&
-    !current?.active_message &&
-    !busy &&
+    !voiceReplyId() &&
     !document.hidden &&
     voiceBridge?.canListen?.()
   ) {
@@ -3387,19 +3460,38 @@ function scheduleVoiceRelisten(chatId) {
     renderVoiceBar("Listening next…");
     clearTimeout(voiceAutoTimer);
     voiceAutoTimer = setTimeout(() => {
-      if (voiceMode && current?.id === chatId && !current?.active_message && !busy && !document.hidden) {
-        beginVoiceModeListen();
-      }
-    }, 350);
+      if (current?.id === chatId) beginVoiceModeListen();
+    }, 120);
   } else if (voiceMode) {
     voicePhase = "standby";
-    renderVoiceBar("Tap Speak or Mic");
+    renderVoiceBar();
+  }
+}
+
+async function speakVoicePlan(evt) {
+  // A paired peer, duplicate or earlier voice session must not start
+  // playback or reopen capture. No history round trip is needed here.
+  if (!voiceMode || !voiceRequestId || voiceRequestId !== evt.request_id ||
+      current?.id !== evt.chat_id || voiceSpeakingManual) return;
+  voiceRequestId = null;
+  voicePlanMessage = evt.message_id;
+  resetStreamVoice({ abort: true });
+  voicePhase = "speaking";
+  lastVoiceBarDetail = prepareSpeechText(evt.text, { maxChars: 200 }) || "I’ll work on that in the background.";
+  renderVoiceBar(lastVoiceBarDetail);
+  const result = await voiceBridge.speakText(lastVoiceBarDetail, {
+    sourceId: "plan-" + evt.message_id, conversational: true,
+  });
+  if (!result?.interrupted && voicePlanMessage === evt.message_id && voicePhase === "speaking") {
+    scheduleVoiceRelisten(evt.chat_id);
   }
 }
 
 async function handleVoiceFinishedPass(evt) {
   if (!voiceMode || !current || evt.chat_id !== current.id) return;
-  if (current.active_message && current.active_message !== evt.message_id && streamVoice?.messageId !== evt.message_id) {
+  if (evt.task_id || evt.message_id === voicePlanMessage) return;
+  const foreground = voiceReplyId();
+  if (foreground && foreground !== evt.message_id && streamVoice?.messageId !== evt.message_id) {
     // Never interleave speech from concurrent agents.
     return;
   }
@@ -3529,7 +3621,7 @@ async function handleVoiceFinishedPass(evt) {
   voicePhase = "speaking";
   lastVoiceBarDetail = fallback.length > 96 ? fallback.slice(0, 95) + "…" : fallback;
   renderVoiceBar(lastVoiceBarDetail);
-  const res = await voiceBridge.speakText(fallback, { sourceId: "msg-" + evt.message_id });
+  const res = await voiceBridge.speakText(fallback, { sourceId: "msg-" + evt.message_id, conversational: true });
   if (!voiceMode || voiceSpeakingManual) return;
   if (res?.interrupted) {
     if (voicePhase === "speaking" || voicePhase === "paused") {
@@ -4054,6 +4146,7 @@ scroll.addEventListener(
   "scroll",
   () => {
     pinned = Date.now() >= jumpingUntil && atEnd();
+    if (internet || direct) scheduleMediaAfterScroll();
     scheduleRead();
   },
   { passive: true },
@@ -5095,7 +5188,7 @@ $("newTask").onclick = () => {
   input.focus();
 };
 
-async function postTurn(path, request) {
+async function postTurn(path, request, fromVoice) {
   const pending = outgoing.get(request.request_id);
   const what = pendingDecisions.has(request.answer_to) ? "choice" : "message";
 
@@ -5108,11 +5201,12 @@ async function postTurn(path, request) {
   });
   // If both the response and live updates are delayed, check by ID.
   // Never resend an action to find out whether it was accepted.
-  const check = () => api(path + "?request_id=" + encodeURIComponent(request.request_id))
+  const check = () => api(path + "/messages?request_id=" + encodeURIComponent(request.request_id))
     .then(pending.check).catch(() => {});
   const timer = setTimeout(check, 1500);
   try {
-    const accepted = api(path, request).then((ack) => Number.isSafeInteger(ack?.message_id) && ack.message_id > 0);
+    const accepted = api(path + (fromVoice ? "/voice" : "/messages"), request)
+      .then((ack) => Number.isSafeInteger(ack?.message_id) && ack.message_id > 0);
     if (!await Promise.race([accepted, receipt])) throw Error("No confirmation received for this " + what + ".");
   } catch (e) {
     if (e.detail || !live) throw e;
@@ -5135,9 +5229,9 @@ async function postTurn(path, request) {
   }
 }
 
-async function sendToAgent(path, request, key) {
+async function sendToAgent(path, request, key, fromVoice) {
   try {
-    return await postTurn(path + "/messages", request);
+    return await postTurn(path, request, fromVoice);
   } catch (e) {
     if (path !== "chats/" + current?.id) throw e;
     if (e.detail?.choose_task) {
@@ -5167,7 +5261,7 @@ async function sendToAgent(path, request, key) {
     setSending(pending, true);
     // Keep the original selection for idempotent retries after a lost
     // acknowledgement, even when the restart dialog changed the destination.
-    return postTurn(path + "/messages", request);
+    return postTurn(path, request, fromVoice);
   }
 }
 
@@ -5454,13 +5548,10 @@ function updateTools() {
         : `Workspace ${spaceLabel}`,
     );
   }
-  input.placeholder = isArchived
-    ? "Restore this context to send messages"
-    : dictating
-      ? "Listening…"
-      : target
-        ? "Message " + agentName(target) + "…"
-        : "Install a coding agent to chat";
+  if (isArchived) input.placeholder = "Restore this context to send messages";
+  else if (dictating) input.placeholder = "Listening…";
+  else if (sharedWeb && !live) input.placeholder = "Write a draft…";
+  else input.placeholder = target ? "Message " + agentName(target) + "…" : "Install a coding agent to chat";
 }
 
 const contextTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
@@ -6413,7 +6504,8 @@ async function loadMessages(load) {
   if (taskPanel.open) loadTaskIndex();
   load.reset = false;
   if (voiceMode && current?.active_message) {
-    const activeMsg = messages.find((m) => m.id === current.active_message);
+    const foreground = voiceReplyId();
+    const activeMsg = messages.find((m) => m.id === foreground);
     if (activeMsg && activeMsg.role === "assistant" && activeMsg.status === "running") {
       feedStreamingVoice(activeMsg, false);
     }
@@ -6455,6 +6547,7 @@ function open(c, explicit = true) {
   const nextId = c?.id || null;
   const sameContext = Boolean(c && prevId === nextId && !wasRestoring && messages.length > 0);
   if (prevId !== nextId) {
+    voiceRequestId = voicePlanMessage = null;
     cancelPendingMedia();
     for (const [id, pending] of outgoing) {
       if (pending.row.dataset.status !== "sending") outgoing.delete(id);
@@ -6467,8 +6560,8 @@ function open(c, explicit = true) {
     voiceBridge?.stopListening?.();
     voiceBridge?.stopSpeaking?.();
     if (voiceMode) {
-      voicePhase = c?.active_message ? "thinking" : "standby";
-      renderVoiceBar(c?.active_message ? "Waiting for reply to finish…" : "Tap Speak to talk here");
+      voicePhase = voiceReplyId(c) ? "thinking" : "standby";
+      renderVoiceBar(voicePhase === "thinking" ? "Waiting for reply to finish…" : "Tap Speak to talk here");
     }
   }
   const prevTarget = target;
@@ -6647,6 +6740,7 @@ input.addEventListener("paste", (e) => {
 });
 $("voiceModeBtn").onclick = () => setVoiceMode(!voiceMode);
 $("voiceModeClose").onclick = () => setVoiceMode(false);
+$("voiceModeMute").onclick = handleVoiceMicTap;
 $("voiceModeAction").onclick = () => handleVoicePrismTap();
 $("voiceModePause").onclick = () => voiceBridge?.togglePauseSpeaking?.();
 
@@ -6850,6 +6944,7 @@ async function submitMessage(rawText, { fromVoice = false, fromComposer = false,
   }
   closeComposerSheet({ restoreFocus: false });
   closeLoopQuickMenu();
+  if (voiceMode && voiceBridge.isListening()) voiceBridge.stopListening();
   if (decision) {
     pendingDecisions.set(answerTo, decision);
     syncMessageInputRow(rowById.get(answerTo), messages.find((m) => m.id === answerTo));
@@ -6862,7 +6957,7 @@ async function submitMessage(rawText, { fromVoice = false, fromComposer = false,
   let pending, request;
   try {
     const retryKey = () => "ace.retry." + current.id +
-      (decision ? ".decision." + answerTo : taskId ? "." + taskId : newTask ? ".new" : "");
+      (decision ? ".decision." + answerTo : taskId ? "." + taskId : newTask ? ".new" : fromVoice ? ".voice" : "");
     const prior = current && JSON.parse(localStorage.getItem(retryKey()) || "null");
     request =
       prior?.text === draft && prior.task_id === taskId && prior.answer_to === answerTo &&
@@ -6906,7 +7001,8 @@ async function submitMessage(rawText, { fromVoice = false, fromComposer = false,
     const path = "chats/" + current.id;
     if (!saved) {
       localStorage.setItem(key, JSON.stringify(request));
-      await sendToAgent(path, request, key);
+      if (fromVoice && voiceMode) voiceRequestId = request.request_id;
+      await sendToAgent(path, request, key, fromVoice);
       confirmOutgoing(pending.row);
     }
     if (JSON.parse(localStorage.getItem(key))?.request_id === request.request_id) localStorage.removeItem(key);
@@ -6951,7 +7047,7 @@ async function submitMessage(rawText, { fromVoice = false, fromComposer = false,
     });
     // History can create a feeder before the send is acknowledged, even
     // when the agent hasn't produced a single speakable sentence yet.
-    if (voiceMode && !streamVoice?.stream && !voiceSpeakingManual) {
+    if (voiceMode && !streamVoice?.stream && !voiceSpeakingManual && (!fromVoice || voicePhase === "sending")) {
       lastVoiceBarDetail = "";
       voicePhase = "thinking";
       renderVoiceBar("Speaking live as reply streams…");
@@ -7134,6 +7230,7 @@ export async function connected() {
     const items = await api(chatsQuery());
     if (seq !== connectSeq) return;
     live = true;
+    pumpMediaQueue();
     connectRetryDelay = 2000;
     loadSchedules();
     updateTaskStatus();
@@ -7218,7 +7315,8 @@ export function disconnected() {
   connectRetryTimer = null;
   connectRetryDelay = 2000;
   historyLoad?.controller?.abort();
-  cancelPendingMedia();
+  // Retry unfinished previews in the same chat when the connection returns.
+  abortMediaRequests();
   spaceLoadQueue.length = 0;
   reviews.clear();
   live = false;
@@ -7232,7 +7330,7 @@ export function disconnected() {
   jumpSeq++;
   jumpingUntil = 0;
   updateTools();
-  if (!internet) authorize();
+  if (!internet && !sharedWeb) authorize();
 }
 // Native clients carry the same opaque destination for warm and cold starts.
 // Keep accepting older notifications that identify just the context.
@@ -7308,6 +7406,10 @@ window.__aceOpenChat = async (destination) => {
 };
 
 export function chatEvent(evt) {
+  if (evt.type === "chat_voice_plan") {
+    speakVoicePlan(evt).catch(e => notice(e.message));
+    return;
+  }
   if (evt.type === "chat_permissions_changed") {
     if (evt.requested && !internet)
       window.AceNative?.notifyCompletion?.("ACE · Permission needed", "Open ACE to review an Antigravity request.", evt.chat_id || "", false);
@@ -7463,7 +7565,7 @@ export function chatEvent(evt) {
       if (evt.progress?.revision > (msg.progress?.revision || 0)) msg.progress = evt.progress;
       msg.text += evt.text.slice(msg.text.length - evt.offset);
       queueReply(msg);
-      if (msg.id === current.active_message) feedStreamingVoice(msg, false);
+      if (voiceMode && msg.id === voiceReplyId()) feedStreamingVoice(msg, false);
     }
   }
 }

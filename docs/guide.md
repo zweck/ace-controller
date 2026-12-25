@@ -38,6 +38,8 @@ The agent inactivity check stays separate and normally stops a silent agent afte
 
 **Move a Scratch chat** by tapping **Move…** in the top bar once replies finish. Choose a saved workspace or **New workspace…**. For a new workspace, select a folder on the host. To start in an empty folder, enter a workspace name and enable **Create a subfolder with the workspace name**. Confirm the path and move the chat. The same context keeps its history, settings, subagent follow-ups and local draft. Future turns and Bash runs use the destination folder. Shared files stay in Scratch. Stop any chat loop and resolve pending questions before moving.
 
+To reorder workspaces, hold a workspace name and drag it up or down. With a keyboard, focus the name and press **Alt + ↑** or **Alt + ↓**. Pinned workspaces stay below Scratch and above unpinned workspaces. You can reorder each group separately. ACE saves the order on this device.
+
 To hide a workspace, including Scratch, tap **… → Hide from sidebar**. This affects only the sidebar on this device. Your open chat, draft and running tasks stay in place. To bring it back, expand **Hidden workspaces** below the list and tap **Show**.
 
 Use **Workspaces → +** to browse host folders or start an isolated Git worktree. Workspaces can be renamed, pinned, archived and restored. Multiple chats can reuse one checkout. Archiving keeps the files, branch and history. Existing ACE chats are automatically grouped by their working directories.
@@ -179,11 +181,15 @@ Host-only account launchers can be configured in `$ACE_HOME/providers.json` (def
 
 Tap the **microphone** to dictate into the draft. Pause as long as you need. Tap the microphone again to review the text or tap **Send** to finish dictating and send in one step. Resuming dictation keeps line breaks and indentation. Leaving the app or hiding the tab ends dictation and keeps the draft.
 
-**Voice Mode** (the waveform) sends automatically when you pause and reads replies aloud. If the agent is still thinking after about a second, you'll hear two soft notes. They repeat every five seconds while you wait and stop when ACE starts speaking. The cue stays quiet when ACE is in the background.
+Tap the **waveform** for hands-free **Voice Mode**. ACE sends your words when you pause. The agent can answer aloud as soon as the first sentence is ready. For longer work it can tell you what it plans to do, then pass the original request to a worker. You can keep talking or ask for a progress update while the worker runs. Its detailed output stays in the chat. Use **Listen** to hear a saved reply.
+
+**Mute** stops the microphone and discards the unfinished phrase. It stays muted between replies until you tap **Unmute** or exit Voice Mode. Muting leaves speech and submitted work running. **Pause** and **Resume** control playback. If you unmute during playback, the mic waits until the reply ends.
+
+Conversational turns use up to 8 KiB of recent history. When the selected provider or custom launcher supports low reasoning effort, ACE can step a higher thinking level down to low for this short turn (verified per model for Codex and negotiated live for Antigravity ACP) while keeping lower settings unchanged. Your configured model and permissions stay in effect. Workers and ordinary dictation keep their usual settings. If the configured speech server stalls and device speech is available, Voice Mode switches to it after about a second.
 
 In both modes the mic ring responds to your volume when audio levels are available. ACE marks messages containing speech as **Dictated** and asks the agent to consider misheard words and clarify consequential ambiguities. The Prism runs ACE commands.
 
-Desktop Enter sends and Shift+Enter adds a line. Touch keyboards use the send button. Each turn receives up to 12 completed exchanges within 32 KiB. Switching providers shares that context with the new provider. Full transcripts stay in SQLite. Unsent drafts stay on the client.
+Desktop Enter sends and Shift+Enter adds a line. Touch keyboards use the send button. Ordinary chat turns receive up to 12 completed exchanges within 32 KiB. Switching providers shares that context with the new provider. Full transcripts stay in SQLite. Unsent drafts stay on the client.
 
 **Swarm** is opt-in, independent of approval mode, and stored with the context or profile. Copilot uses [Fleet](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/speed-up-task-completion). ACE can request parallel work from [Codex](https://developers.openai.com/codex/subagents/), [Claude Code](https://code.claude.com/docs/en/sub-agents), [OpenCode](https://opencode.ai/docs/agents/), Grok and [Hermes](https://hermesagent.com/docs/user-guide/features/delegation). The provider decides whether to delegate. Custom providers can supply native Swarm switches.
 

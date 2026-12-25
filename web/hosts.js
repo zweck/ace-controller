@@ -1,3 +1,4 @@
+import { sharedWeb, deviceLabel } from "./web-link.js";
 // Each browser dashboard has its own shortcuts. Only bundled app pages get the
 // native directory. Never send one computer the list of other paired computers.
 import { icon } from "./icons.js";
@@ -28,6 +29,7 @@ function bookmarks() {
 }
 
 function list() {
+  if (sharedWeb) return [{ id: location.origin, address: deviceLabel(), current: true, direct: true }];
   if (native) return JSON.parse(native.list());
   const entries = setup ? new Map() : bookmarks();
   const current = window.AceDirect?.host() || location.origin;
@@ -59,7 +61,7 @@ export function showHostMenu() {
   $("hostName").value = "";
   $("hostList").replaceChildren();
   $("switchHost").hidden = !setup || !!native;
-  $("hostHint").textContent = setup
+  $("hostHint").textContent = sharedWeb ? "Tap your paired computer for connection settings." : setup
     ? "Tap the current host for settings. Switching computers leaves work running on the previous host."
     : "Tap the current host for settings. Shortcuts are saved in this browser for this dashboard and open in a new tab.";
   const hosts = list().sort((a, b) => Number(b.current) - Number(a.current) || label(a).localeCompare(label(b)));
@@ -86,7 +88,7 @@ export function openCurrentHost() {
   page(label(host));
   $("hostSettings").hidden = false;
   $("activeHostAddress").textContent = host.address;
-  $("hostRename").hidden = (!!setup && !native) || !!host.pending;
+  $("hostRename").hidden = sharedWeb || (!!setup && !native) || !!host.pending;
   $("hostRename").onclick = () => edit(host);
   $("backToHosts").focus({ preventScroll: true });
   openSettings();

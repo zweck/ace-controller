@@ -76,12 +76,14 @@ dependencies = [
  "futures-util",
  "hex",
  "iana-time-zone",
+ "ipnet",
  "libc",
  "mime_guess",
  "netwatch",
  "parking_lot",
  "portmapper",
  "rcgen",
+ "ring",
  "rust-embed",
  "rustix",
  "serde",
@@ -90,6 +92,7 @@ dependencies = [
  "str0m",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tokio-util",
  "tower",
  "tower-http",
@@ -97,6 +100,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

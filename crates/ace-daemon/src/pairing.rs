@@ -59,20 +59,20 @@ pub async fn authorize(
         let secure = https.is_some();
         let preview = path == "/preview-runner.html";
         let mut response = next.run(req).await;
-        if preview || secure {
-            // Only the fixed preview shell can be embedded. Its own CSP
-            // constrains the nested document without relaxing the app policy.
-            let policy = if preview {
-                "frame-ancestors 'self'; sandbox allow-scripts"
-            } else {
-                "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; script-src 'self'"
-            };
-            response
-                .headers_mut()
-                .insert(header::CONTENT_SECURITY_POLICY, policy.parse().unwrap());
-            response
-                .headers_mut()
-                .insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+        // Protect the dashboard including setup URLs and SPA fallbacks.
+        // Only the fixed sandboxed preview shell may be framed.
+        let policy = if preview {
+            "frame-ancestors 'self'; sandbox allow-scripts"
+        } else if secure {
+            "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; script-src 'self'"
+        } else {
+            "frame-ancestors 'none'"
+        };
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_SECURITY_POLICY, policy.parse().unwrap());
+        headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+        if !preview {
+            headers.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
         }
         return response;
     }

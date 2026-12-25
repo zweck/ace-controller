@@ -100,6 +100,7 @@ pub(super) struct Turn<'a> {
     pub review: Review,
     pub watchdog: Watchdog,
     pub idle_paused: Option<watch::Receiver<bool>>,
+    pub fallback_target: Option<&'a ChatTarget>,
 }
 
 pub(super) async fn run(
@@ -132,7 +133,7 @@ pub(super) async fn run(
         res = async {
             let session = tokio::select! {
                 error = turn.watchdog.silence(false, &mut turn.idle_paused) => return Err(error),
-                result = rpc.open(cwd,target) => result?,
+                result = rpc.open(cwd, target, turn.fallback_target) => result?,
             };
             rpc.turn(&session, cwd, turn, output).await
         } => res,
@@ -203,7 +204,12 @@ impl Connection {
         }
     }
 
-    async fn open(&mut self, cwd: &str, target: &ChatTarget) -> Result<String> {
+    async fn open(
+        &mut self,
+        cwd: &str,
+        target: &ChatTarget,
+        fallback_target: Option<&ChatTarget>,
+    ) -> Result<String> {
         let init = self
             .configure(
                 "initialize",
@@ -225,7 +231,8 @@ impl Connection {
             .filter(|s| !s.is_empty())
             .context("Missing Antigravity session ID")?
             .to_owned();
-        let (model, effort) = selection(target, &catalog);
+        let (model, mut effort) = selection(target, &catalog);
+        let fallback_effort = fallback_target.map(|orig| selection(orig, &catalog).1);
         let mode = match target.options.mode.as_deref() {
             // The existing wire ID is a sandboxed policy. Never upgrade saved
             // chats, jobs or loops to agy's more permissive native Auto.
@@ -234,8 +241,35 @@ impl Connection {
             Some("full-access") => Some("default"),
             other => other,
         };
+        if let Some(value) = model {
+            let opt = option(&catalog, "model").context("Antigravity ACP does not offer model")?;
+            if opt["currentValue"] != value {
+                ensure!(
+                    offers(opt, value),
+                    "Antigravity ACP does not support the selected model ({value}) on this host."
+                );
+                catalog = self
+                    .configure(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId":session,"configId":opt["id"],"value":value
+                        }),
+                    )
+                    .await?;
+            }
+        }
+        // Voice step-down is opportunistic: if the selected model's live
+        // thought_level options omit the stepped-down value, fall back cleanly
+        // to the original target's effort instead of failing the turn.
+        if let Some(fallback) = fallback_effort
+            && let Some(desired) = effort
+            && !option(&catalog, "thought_level")
+                .is_some_and(|opt| opt["currentValue"] == desired || offers(opt, desired))
+        {
+            effort = fallback;
+        }
         let options = [("model", model), ("thought_level", effort), ("mode", mode)];
-        for (key, value) in options {
+        for (key, value) in [("thought_level", effort), ("mode", mode)] {
             let Some(value) = value else { continue };
             let opt = option(&catalog, key)
                 .with_context(|| format!("Antigravity ACP does not offer {key}"))?;
@@ -550,6 +584,7 @@ impl Connection {
             review,
             mut watchdog,
             mut idle_paused,
+            fallback_target: _,
         } = turn;
         self.id += 1;
         self.send(
@@ -988,6 +1023,7 @@ mod tests {
                     on_stall: None,
                 },
                 idle_paused: None,
+                fallback_target: None,
             },
             std::future::pending(),
             |event| {
@@ -1053,6 +1089,7 @@ mod tests {
                     on_stall: None,
                 },
                 idle_paused: None,
+                fallback_target: None,
             },
             std::future::pending(),
             |_| Ok(()),
@@ -1098,6 +1135,7 @@ mod tests {
                     on_stall: None,
                 },
                 idle_paused: None,
+                fallback_target: None,
             },
             std::future::pending(),
             |_| Ok(()),
@@ -1110,6 +1148,139 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(permissions.list().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn voice_step_down_uses_low_when_offered_and_falls_back_when_unavailable() {
+        async fn run_case(
+            catalog_mode: &str,
+            target: ChatTarget,
+            fallback: Option<ChatTarget>,
+        ) -> Result<String> {
+            let mut cmd = Command::new("sh");
+            cmd.current_dir(std::env::temp_dir()).args([
+                "-c",
+                r#"
+                mode="$1"
+                read -r init
+                echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+                read -r new
+                case "$mode" in
+                    with_low)
+                        opts='[{"id":"model","currentValue":"gemini-4-carbon","options":[{"value":"gemini-4-carbon"},{"value":"gemini-4-neon"}]},{"id":"thought_level","currentValue":"medium","options":[{"value":"low"},{"value":"medium"},{"value":"high"},{"value":"xhigh"}]},{"id":"mode","currentValue":"default","options":[{"value":"default"},{"value":"plan"}]}]'
+                        ;;
+                    no_low)
+                        opts='[{"id":"model","currentValue":"gemini-4-carbon","options":[{"value":"gemini-4-carbon"},{"value":"gemini-4-neon"}]},{"id":"thought_level","currentValue":"medium","options":[{"value":"medium"},{"value":"high"},{"value":"xhigh"}]},{"id":"mode","currentValue":"default","options":[{"value":"default"},{"value":"plan"}]}]'
+                        ;;
+                    no_thought)
+                        opts='[{"id":"model","currentValue":"gemini-pro-orchestrator","options":[{"value":"gemini-pro-orchestrator"}]},{"id":"mode","currentValue":"default","options":[{"value":"default"}]}]'
+                        ;;
+                esac
+                printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","configOptions":%s}}\n' "$opts"
+                cur_model="gemini-4-carbon"
+                cur_effort="none"
+                [ "$mode" = "no_thought" ] && cur_model="gemini-pro-orchestrator"
+                [ "$mode" != "no_thought" ] && cur_effort="medium"
+                while IFS= read -r line; do
+                    case "$line" in
+                        *'"method":"session/set_config_option"'*)
+                            id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                            cfg=$(printf '%s' "$line" | sed -n 's/.*"configId":"\([^"]*\)".*/\1/p')
+                            val=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+                            [ "$cfg" = "model" ] && cur_model="$val"
+                            [ "$cfg" = "thought_level" ] && cur_effort="$val"
+                            if [ "$mode" = "with_low" ]; then
+                                opts=$(printf '[{"id":"model","currentValue":"%s","options":[{"value":"gemini-4-carbon"},{"value":"gemini-4-neon"}]},{"id":"thought_level","currentValue":"%s","options":[{"value":"low"},{"value":"medium"},{"value":"high"},{"value":"xhigh"}]},{"id":"mode","currentValue":"default","options":[{"value":"default"},{"value":"plan"}]}]' "$cur_model" "$cur_effort")
+                            elif [ "$mode" = "no_low" ]; then
+                                opts=$(printf '[{"id":"model","currentValue":"%s","options":[{"value":"gemini-4-carbon"},{"value":"gemini-4-neon"}]},{"id":"thought_level","currentValue":"%s","options":[{"value":"medium"},{"value":"high"},{"value":"xhigh"}]},{"id":"mode","currentValue":"default","options":[{"value":"default"},{"value":"plan"}]}]' "$cur_model" "$cur_effort")
+                            fi
+                            printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$opts"
+                            ;;
+                        *'"method":"session/prompt"'*)
+                            id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s/%s"}}}}\n' "$cur_model" "$cur_effort"
+                            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+                            exit 0
+                            ;;
+                    esac
+                done
+                "#,
+                "fixture",
+                catalog_mode,
+            ]);
+            let (events, _) = broadcast::channel(4);
+            let review = Review {
+                permissions: Permissions::new(events),
+                source: Source::Agent {
+                    agent_id: Uuid::new_v4(),
+                    title: "voice-acp".into(),
+                },
+            };
+            let mut reply = String::new();
+            let status = run(
+                cmd,
+                &target,
+                Turn {
+                    prompt: "hello",
+                    review,
+                    watchdog: Watchdog {
+                        limit: Duration::from_secs(2),
+                        on_stall: None,
+                    },
+                    idle_paused: None,
+                    fallback_target: fallback.as_ref(),
+                },
+                std::future::pending(),
+                |event| {
+                    if let Output::Text(text) = event {
+                        reply.push_str(text);
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+            assert_eq!(status, ReplyStatus::Completed);
+            Ok(reply)
+        }
+
+        let orig: ChatTarget = serde_json::from_value(json!({
+            "provider":"antigravity","model":"gemini-4-neon-xhigh","mode":"full-access"
+        }))
+        .unwrap();
+        let voice = crate::chat::voice_target(&orig, None).await.unwrap();
+        assert_eq!(
+            run_case("with_low", voice.clone(), Some(orig.clone()))
+                .await
+                .unwrap(),
+            "gemini-4-neon/low"
+        );
+        assert_eq!(
+            run_case("no_low", voice.clone(), Some(orig.clone()))
+                .await
+                .unwrap(),
+            "gemini-4-neon/xhigh"
+        );
+        // Without fallback (explicit user choice), unsupported thought_level still fails closed.
+        let err = run_case("no_low", voice, None).await.unwrap_err();
+        assert!(
+            err.to_string().contains("thought_level (low)"),
+            "unexpected error: {err}"
+        );
+
+        let no_thought_orig: ChatTarget = serde_json::from_value(json!({
+            "provider":"antigravity","model":"gemini-pro-orchestrator","mode":"full-access"
+        }))
+        .unwrap();
+        let no_thought_voice = crate::chat::voice_target(&no_thought_orig, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            run_case("no_thought", no_thought_voice, Some(no_thought_orig))
+                .await
+                .unwrap(),
+            "gemini-pro-orchestrator/none"
+        );
     }
 
     // Optional real compatibility check. No model prompt or user content is sent.
@@ -1138,7 +1309,7 @@ mod tests {
             };
             let result = timeout(
                 Duration::from_secs(30),
-                rpc.open(dir.to_str().unwrap(), &target),
+                rpc.open(dir.to_str().unwrap(), &target, None),
             )
             .await;
             terminate(&mut child).await;
