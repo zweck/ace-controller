@@ -187,6 +187,7 @@ struct AceWebView: UIViewRepresentable {
                 directLocal: false
               };
               window.AceNative = {
+                isolatedHtmlFrames: true,
                 getSavedHost: () => window.__aceBridgeState.savedHost || "",
                 suggestedHost: () => "",
                 connectHost: () => {},
@@ -311,7 +312,8 @@ struct AceWebView: UIViewRepresentable {
         // MARK: - WKScriptMessageHandler
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard let body = message.body as? [String: Any],
+            guard message.frameInfo.isMainFrame,
+                  let body = message.body as? [String: Any],
                   let action = body["action"] as? String else { return }
 
             switch action {
@@ -320,7 +322,7 @@ struct AceWebView: UIViewRepresentable {
             case "savePairing":
                 if case .http = target { KeychainStore.shared.saveHost(target.savedURL) }
             case "openHost", "renameHost", "removeHost":
-                guard case .direct = target, message.frameInfo.isMainFrame,
+                guard case .direct = target,
                       let id = body["id"] as? String,
                       let host = KeychainStore.shared.savedHosts().first(where: { $0.id == id }) else { return }
                 if action == "openHost", let next = AceTarget.parse(host.url) {
@@ -529,6 +531,17 @@ struct AceWebView: UIViewRepresentable {
             guard let url = navigationAction.request.url else {
                 decisionHandler(.cancel)
                 return
+            }
+
+            if navigationAction.targetFrame?.isMainFrame == false {
+                if url.absoluteString == "about:srcdoc" || url.absoluteString == "about:blank" {
+                    decisionHandler(.allow)
+                    return
+                }
+                guard navigationAction.sourceFrame.isMainFrame, url.path == "/preview-runner.html" else {
+                    decisionHandler(.cancel)
+                    return
+                }
             }
 
             if navigationAction.navigationType == .linkActivated,
