@@ -434,7 +434,7 @@ fn classify_kind(name: &str) -> &'static str {
     match ext.as_deref() {
         Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" | "bmp" | "ico" | "svg") => "image",
         Some("mp4" | "m4v" | "webm" | "mov" | "ogv") => "video",
-        Some("mp3" | "wav" | "ogg" | "opus" | "m4a" | "flac" | "aac") => "audio",
+        Some("mp3" | "wav" | "ogg" | "opus" | "m4a" | "m4b" | "flac" | "aac" | "weba") => "audio",
         _ => "file",
     }
 }

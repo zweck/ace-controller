@@ -5,6 +5,7 @@ cache.js
 chat.js
 downloads.js
 drawer.js
+file-preview.js
 hosts.js
 html-preview.js
 icon.png

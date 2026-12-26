@@ -28,10 +28,15 @@ const MAX_RANGE_CHUNK: u64 = 4 * 1024 * 1024;
 pub fn routes() -> Router<Arc<AppState>> {
     let routes = Router::new().route("/api/media", get(serve_media));
     #[cfg(unix)]
-    let routes = routes.route(
-        "/api/chats/{id}/linked-file",
-        axum::routing::post(links::read),
-    );
+    let routes = routes
+        .route(
+            "/api/chats/{id}/linked-file",
+            axum::routing::post(links::read),
+        )
+        .route(
+            "/api/chats/{id}/linked-file/pdf",
+            axum::routing::post(links::pdf_page),
+        );
     routes
 }
 
@@ -430,7 +435,8 @@ fn detect_media_mime(path: &Path, head: &[u8]) -> Option<&'static str> {
             Some("audio/wav")
         }
         "ogg" | "opus" if head.len() >= 4 && head.starts_with(b"OggS") => Some("audio/ogg"),
-        "m4a" if head.len() >= 8 && &head[4..8] == b"ftyp" => Some("audio/mp4"),
+        "weba" if head.len() >= 4 && head.starts_with(b"\x1a\x45\xdf\xa3") => Some("audio/webm"),
+        "m4a" | "m4b" if head.len() >= 8 && &head[4..8] == b"ftyp" => Some("audio/mp4"),
         "flac" if head.len() >= 4 && head.starts_with(b"fLaC") => Some("audio/flac"),
         "aac" if head.len() >= 2 && head[0] == 0xff && (head[1] & 0xf6) == 0xf0 => {
             Some("audio/aac")
@@ -577,6 +583,14 @@ mod tests {
         assert_eq!(
             detect_media_mime(Path::new("tone.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt "),
             Some("audio/wav")
+        );
+        assert_eq!(
+            detect_media_mime(Path::new("voice.weba"), b"\x1a\x45\xdf\xa3\x9f"),
+            Some("audio/webm")
+        );
+        assert_eq!(
+            detect_media_mime(Path::new("book.m4b"), b"\x00\x00\x00\x18ftypM4B "),
+            Some("audio/mp4")
         );
         assert_eq!(
             detect_media_mime(

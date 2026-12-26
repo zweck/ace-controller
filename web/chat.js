@@ -45,6 +45,15 @@ import markdownIt from "./vendor/markdown-it.min.js";
 import { icon } from "./icons.js";
 import { checkFile, chunkSize, decodeBase64Bytes, downloadFile, fileChunks, fileSize } from "./downloads.js";
 import { htmlFrame, scriptMode, scriptedFrame } from "./html-preview.js";
+import {
+  buildArchiveTailPreview,
+  buildPdfViewer,
+  buildRichPreview,
+  describePreview,
+  fileExtension,
+  inspectZipTail,
+  parseLineFragment,
+} from "./file-preview.js";
 
 const $ = (id) => document.getElementById(id);
 const md = markdownIt({ html: false, breaks: true });
@@ -63,7 +72,7 @@ const input = $("draft"),
 const IMG_EXT = /\.(?:png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i;
 const HTML_EXT = /\.html?$/i;
 const VID_EXT = /\.(?:mp4|m4v|webm|mov|ogv)$/i;
-const AUD_EXT = /\.(?:mp3|wav|ogg|opus|m4a|flac|aac)$/i;
+const AUD_EXT = /\.(?:mp3|wav|ogg|opus|m4a|m4b|flac|aac|weba)$/i;
 const MAX_MEDIA_CACHE_ITEMS = 32;
 const MAX_MEDIA_CACHE_BYTES = 24 * 1024 * 1024;
 const MAX_CONCURRENT_MEDIA = 2;
@@ -3825,11 +3834,66 @@ function fileDialog(name, filePath = "") {
     footer.append(details, actions);
     dialog.append(footer);
   }
-  return { dialog, title, controller, close, preview, status, actions, showHtml };
+  function showRich({ views, caption: captionText = "", sourceText, copyLabel = "Copy", copyText } = {}) {
+    if (!views?.length) return;
+    dialog.classList.add("file-viewer");
+    const hasSource = typeof sourceText === "string";
+    if (hasSource) {
+      preview.textContent = sourceText;
+    }
+    const stage = text("div", "", "fp-stage");
+    const items = views.slice();
+    if (hasSource) items.push({ id: "source", label: "Source", node: null });
+
+    const caption = text("small", captionText);
+    const meta = text("div", "", "html-meta");
+    meta.append(title, caption);
+
+    const modeButtons = [];
+    const selectMode = (idx) => {
+      const chosen = items[idx] || items[0];
+      const isSource = chosen.id === "source";
+      stage.hidden = isSource;
+      preview.hidden = !isSource;
+      if (!isSource && chosen.node) {
+        if (stage.firstChild !== chosen.node) stage.replaceChildren(chosen.node);
+      }
+      modeButtons.forEach((b, i) => b.setAttribute("aria-pressed", String(i === idx)));
+    };
+
+    if (items.length > 1) {
+      const modes = text("div", "", "html-modes");
+      modes.setAttribute("role", "group");
+      modes.setAttribute("aria-label", "File view");
+      items.forEach((item, idx) => {
+        const b = text("button", item.label);
+        b.type = "button";
+        b.onclick = () => selectMode(idx);
+        modeButtons.push(b);
+        modes.append(b);
+      });
+      head.prepend(meta, modes);
+    } else {
+      head.prepend(meta);
+    }
+
+    preview.before(stage);
+    selectMode(0);
+    if (hasSource) {
+      actions.append(copyButton(typeof copyText === "string" ? copyText : sourceText, copyLabel, preview));
+    }
+    const footer = text("div", "", "html-footer");
+    const details = text("div", "", "html-meta");
+    path.title = filePath;
+    details.append(path, status);
+    footer.append(details, actions);
+    dialog.append(footer);
+  }
+  return { dialog, title, controller, close, preview, status, actions, showHtml, showRich };
 }
 
 async function openLinkedFile(msg, href) {
-  const { dialog, title, controller, close, preview, status, actions, showHtml } =
+  const { dialog, title, controller, close, preview, status, actions, showHtml, showRich } =
     fileDialog(mediaFileName(href), prettyMediaPath(stripFragmentQuery(href)));
   const save = text("button", "Save file", "btn primary");
   save.type = "button";
@@ -3845,9 +3909,23 @@ async function openLinkedFile(msg, href) {
   actions.prepend(save, cancel);
   status.after(progress);
 
+  const lineRange = parseLineFragment(href);
   const read = (offset, inspect = false) => api("chats/" + msg.chat_id + "/linked-file", {
     message_id: msg.id, href, offset, inspect,
   }, "POST", { signal: controller.signal });
+  const readPdf = (page, text_only = false) => api("chats/" + msg.chat_id + "/linked-file/pdf", {
+    message_id: msg.id, href, page, text_only,
+  }, "POST", { signal: controller.signal });
+
+  const streamAllBytes = async (info, sizeLabel) => {
+    const bytes = new Uint8Array(info.size);
+    for await (const { data, offset, length } of fileChunks(info, read, controller.signal)) {
+      bytes.set(decodeBase64Bytes(data), offset);
+      status.textContent = "Opening " + fileSize(offset + length) + " of " + sizeLabel;
+    }
+    return bytes;
+  };
+
   try {
     const info = await read(0, true);
     if (!dialog.open) return;
@@ -3856,36 +3934,123 @@ async function openLinkedFile(msg, href) {
     const size = fileSize(info.size);
     status.textContent = size;
     const html = HTML_EXT.test(info.name);
+    const plan = describePreview(info.name, info.size);
     let load;
-    if (info.size && info.size <= 256 * 1024 && !localMediaKind(href) &&
-        !/\.(apk|gz|tgz|tar|zip|pdf|docx|xlsx|pptx)$/i.test(info.name)) {
-      const source = new TextDecoder().decode(decodeBase64Bytes(info.data));
-      if (html) showHtml(source);
-      else {
-        preview.textContent = source;
-        preview.hidden = false;
+
+    if (html) {
+      if (info.size && info.size <= 256 * 1024) {
+        showHtml(new TextDecoder().decode(decodeBase64Bytes(info.data)));
+      } else if (info.size > 4 * 1024 * 1024) {
+        status.textContent = size + " · HTML previews are limited to 4 MiB.";
+      } else if (info.size) {
+        // The inspection response only contains metadata for large files.
+        // Wait for an explicit tap before transferring the full document.
+        load = text("button", "Preview", "btn");
+        actions.prepend(load);
+        load.onclick = async () => {
+          load.disabled = save.disabled = true;
+          try {
+            const bytes = await streamAllBytes(info, size);
+            if (!dialog.open) return;
+            load.remove();
+            status.textContent = size;
+            showHtml(new TextDecoder().decode(bytes));
+          } catch (e) {
+            if (dialog.open) status.textContent = e.message || "Could not open preview.";
+          } finally {
+            load.disabled = save.disabled = false;
+          }
+        };
       }
-    } else if (html && info.size > 4 * 1024 * 1024) {
-      status.textContent = size + " · HTML previews are limited to 4 MiB.";
-    } else if (html && info.size) {
-      // The inspection response only contains metadata for large files.
-      // Wait for an explicit tap before transferring the full document.
-      load = text("button", "Preview", "btn");
+    } else if (plan.kind === "pdf" && plan.auto) {
+      try {
+        status.textContent = size + " · Loading PDF…";
+        const { node, stats } = await buildPdfViewer({
+          info,
+          readPdf,
+          readBytes: () => streamAllBytes(info, size),
+          signal: controller.signal,
+        });
+        if (!dialog.open) return;
+        status.textContent = size;
+        showRich({ views: [{ id: "pdf", label: "PDF", node }], caption: stats });
+      } catch (e) {
+        if (dialog.open && e.name !== "AbortError") {
+          status.textContent = size + " · " + (e.message || "PDF preview unavailable.");
+        }
+      }
+    } else if (plan.auto && info.size && info.data) {
+      const bytes = decodeBase64Bytes(info.data);
+      try {
+        const spec = await buildRichPreview({
+          kind: plan.kind,
+          name: info.name,
+          bytes,
+          lineRange,
+          signal: controller.signal,
+        });
+        if (!dialog.open) return;
+        showRich(spec);
+      } catch (e) {
+        if (dialog.open && e.name !== "AbortError") {
+          status.textContent = size + " · " + (e.message || "Preview unavailable.");
+        }
+      }
+    } else if (plan.mode === "zip-tail" && info.size) {
+      load = text("button", plan.label || "Preview contents", "btn");
       actions.prepend(load);
       load.onclick = async () => {
         load.disabled = save.disabled = true;
-        const bytes = new Uint8Array(info.size);
+        status.textContent = "Reading archive index…";
         try {
-          for await (const { data, offset, length } of fileChunks(info, read, controller.signal)) {
-            bytes.set(decodeBase64Bytes(data), offset);
-            status.textContent = "Opening " + fileSize(offset + length) + " of " + size;
-          }
+          const zipRes = await inspectZipTail(info, read, controller.signal);
           if (!dialog.open) return;
           load.remove();
           status.textContent = size;
-          showHtml(new TextDecoder().decode(bytes));
+          showRich(buildArchiveTailPreview(zipRes, fileExtension(info.name), controller.signal));
         } catch (e) {
-          if (dialog.open) status.textContent = e.message || "Could not open preview.";
+          if (dialog.open && e.name !== "AbortError") {
+            status.textContent = size + " · " + (e.message || "Could not inspect archive.");
+          }
+        } finally {
+          load.disabled = save.disabled = false;
+        }
+      };
+    } else if ((plan.mode === "full" || plan.mode === "head") && info.size) {
+      load = text("button", plan.label || "Preview", "btn");
+      actions.prepend(load);
+      load.onclick = async () => {
+        load.disabled = save.disabled = true;
+        try {
+          let bytes;
+          if (plan.mode === "head") {
+            status.textContent = "Opening first 256 KiB…";
+            const part = await read(0, false);
+            if (!dialog.open) return;
+            if (part?.revision !== info.revision || typeof part.data !== "string") {
+              throw Error("The file changed. Reopen the link.");
+            }
+            bytes = decodeBase64Bytes(part.data).subarray(0, 256 * 1024);
+          } else {
+            bytes = await streamAllBytes(info, size);
+            if (!dialog.open) return;
+          }
+          const spec = await buildRichPreview({
+            kind: plan.kind,
+            name: info.name,
+            bytes,
+            truncated: plan.mode === "head",
+            lineRange,
+            signal: controller.signal,
+          });
+          if (!dialog.open) return;
+          load.remove();
+          status.textContent = size;
+          showRich(spec);
+        } catch (e) {
+          if (dialog.open && e.name !== "AbortError") {
+            status.textContent = size + " · " + (e.message || "Could not open preview.");
+          }
         } finally {
           load.disabled = save.disabled = false;
         }
@@ -4107,6 +4272,20 @@ function body(el, msg) {
       button.setAttribute("aria-haspopup", "dialog");
       button.innerHTML = icon("preview") + "<span>Preview</span>";
       button.onclick = () => fileDialog("HTML").showHtml(code.textContent);
+      head.append(button);
+    } else if (msg.status === "completed" && /^(?:svg|mermaid|mmd|dot|gv|csv|tsv)$/i.test(lang) && code.textContent.trim()) {
+      const button = text("button", "", "preview-code copy");
+      button.type = "button";
+      button.setAttribute("aria-haspopup", "dialog");
+      button.innerHTML = icon("preview") + "<span>Preview</span>";
+      button.onclick = async () => {
+        const lower = lang.toLowerCase();
+        const kind = lower === "svg" ? "svg" : (lower === "csv" || lower === "tsv") ? "csv" : "diagram";
+        const dlg = fileDialog(lang.toUpperCase());
+        const bytes = new TextEncoder().encode(code.textContent);
+        const spec = await buildRichPreview({ kind, name: "snippet." + lower, bytes, signal: dlg.controller.signal });
+        dlg.showRich(spec);
+      };
       head.append(button);
     }
     head.append(copyButton(code.textContent));

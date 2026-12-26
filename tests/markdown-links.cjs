@@ -280,6 +280,10 @@ async function test() {
   const click = name => pg.getByRole("button", { name, exact: true }).tap();
   const close = () => click("Close file");
   await click("Report");
+  await pg.waitForSelector("#linkedFile .fp-md h1");
+  assert.equal(await pg.textContent("#linkedFile .fp-md h1"), "Update complete");
+  assert.equal(await pg.locator("#linkedFile .fp-md a, #linkedFile .fp-md script").count(), 0);
+  await click("Source");
   await pg.waitForSelector("#linkedFile pre:visible");
   assert.equal(await pg.textContent("#linkedFile pre"), report);
   assert.equal(await pg.locator("#linkedFile pre *").count(), 0);

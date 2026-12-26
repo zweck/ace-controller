@@ -20,6 +20,7 @@ const ASSETS = [
   "/browser-handoff.js",
   "/browser-handoff.css",
   "/downloads.js",
+  "/file-preview.js",
   "/html-preview.js",
   "/preview-runner.html",
   "/permissions.js",
