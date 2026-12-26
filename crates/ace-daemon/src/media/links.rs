@@ -1,15 +1,17 @@
-//! On-demand file links. Keep documents out of /api/media (including its wider
-//! search roots) and never serve a linked file as active content on the ACE origin.
+//! On-demand file links. Keep documents out of /api/media and never serve a
+//! linked file as active content on the ACE origin.
 use super::{SENSITIVE_DIRS, detect_media_mime, encode_base64, home_dir, percent_decode};
 use crate::chats::{App, Error, bad, err, internal};
+use ace_core::ace_home;
 use axum::{Json, extract::Path as RoutePath, http::StatusCode};
 use rustix::fs::{Mode, OFlags, open, openat};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -236,7 +238,229 @@ const NAMED_DOCUMENT_FILES: &[&str] = &[
     "appfile",
     "codeowners",
     "owners",
+    "sha256sums",
+    "sha512sums",
+    "md5sums",
+    "b2sums",
+    "checksums",
 ];
+
+const EXTRA_BLOCKED_DIRS: &[&str] = &["Keychains"];
+
+#[derive(Clone, Copy, Debug)]
+struct RootPolicy {
+    allow_dot_dirs: &'static [&'static str],
+    blocked_top_dirs: &'static [&'static str],
+    blocked_extensions: &'static [&'static str],
+    require_same_uid: bool,
+    is_workspace: bool,
+    is_ace_safe_subdir: bool,
+}
+
+const UPLOADS_POLICY: RootPolicy = RootPolicy {
+    allow_dot_dirs: &[],
+    blocked_top_dirs: &[],
+    blocked_extensions: &[],
+    require_same_uid: false,
+    is_workspace: false,
+    is_ace_safe_subdir: true,
+};
+
+const WORKSPACE_POLICY: RootPolicy = RootPolicy {
+    allow_dot_dirs: &[".github"],
+    blocked_top_dirs: &[],
+    blocked_extensions: &[],
+    require_same_uid: false,
+    is_workspace: true,
+    is_ace_safe_subdir: false,
+};
+
+const ACE_SAFE_SUBDIR_POLICY: RootPolicy = RootPolicy {
+    allow_dot_dirs: &[".github"],
+    blocked_top_dirs: &[],
+    blocked_extensions: &[],
+    require_same_uid: false,
+    is_workspace: false,
+    is_ace_safe_subdir: true,
+};
+
+const ACE_DATA_POLICY: RootPolicy = RootPolicy {
+    allow_dot_dirs: &[],
+    blocked_top_dirs: &[],
+    blocked_extensions: &["lock"],
+    require_same_uid: false,
+    is_workspace: false,
+    is_ace_safe_subdir: false,
+};
+
+const BRAIN_POLICY: RootPolicy = RootPolicy {
+    allow_dot_dirs: &[".system_generated"],
+    blocked_top_dirs: &[],
+    blocked_extensions: &["lock"],
+    require_same_uid: false,
+    is_workspace: false,
+    is_ace_safe_subdir: false,
+};
+
+const TEMP_POLICY: RootPolicy = RootPolicy {
+    allow_dot_dirs: &[],
+    blocked_top_dirs: &[],
+    blocked_extensions: &["lock"],
+    require_same_uid: true,
+    is_workspace: false,
+    is_ace_safe_subdir: false,
+};
+
+const HOME_POLICY: RootPolicy = RootPolicy {
+    allow_dot_dirs: &[],
+    blocked_top_dirs: &["Library"],
+    blocked_extensions: &[],
+    require_same_uid: false,
+    is_workspace: false,
+    is_ace_safe_subdir: false,
+};
+
+#[derive(Clone, Debug)]
+struct AllowedRoot {
+    raw: PathBuf,
+    canonical: PathBuf,
+    policy: RootPolicy,
+}
+
+impl AllowedRoot {
+    fn new(path: &Path, policy: RootPolicy) -> Self {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        Self {
+            raw: path.to_path_buf(),
+            canonical,
+            policy,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LinkScope {
+    workspace: PathBuf,
+    ace_home_raw: Option<PathBuf>,
+    ace_home_canon: Option<PathBuf>,
+    home: Option<PathBuf>,
+    roots: Vec<AllowedRoot>,
+}
+
+impl LinkScope {
+    fn push_root(&mut self, root: AllowedRoot) {
+        if !self
+            .roots
+            .iter()
+            .any(|existing| existing.canonical == root.canonical && existing.raw == root.raw)
+        {
+            self.roots.push(root);
+        }
+    }
+
+    fn push_existing_dir(&mut self, path: &Path, policy: RootPolicy) {
+        if path.is_dir() {
+            self.push_root(AllowedRoot::new(path, policy));
+        }
+    }
+
+    fn for_chat(
+        state: &App,
+        workspace: &Path,
+        uploads: &Path,
+        upload_only: bool,
+    ) -> Result<Self, Error> {
+        let ace_dir = ace_home();
+        let home = home_dir();
+        let mut extra_workspaces = Vec::new();
+        if !upload_only {
+            for w in state.store.workspaces().map_err(internal)? {
+                extra_workspaces.push(PathBuf::from(&w.path));
+                if w.root != w.path {
+                    extra_workspaces.push(PathBuf::from(&w.root));
+                }
+            }
+            extra_workspaces.push(PathBuf::from(&state.default_workspace));
+        }
+        let xdg_data_home = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        let mut temp_dirs = vec![PathBuf::from("/tmp")];
+        let env_tmp = std::env::temp_dir();
+        if !temp_dirs.contains(&env_tmp) {
+            temp_dirs.push(env_tmp);
+        }
+        Ok(Self::build(
+            workspace,
+            uploads,
+            upload_only,
+            Some(&ace_dir),
+            home.as_deref(),
+            xdg_data_home.as_deref(),
+            &extra_workspaces,
+            &temp_dirs,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        workspace: &Path,
+        uploads: &Path,
+        upload_only: bool,
+        ace_dir: Option<&Path>,
+        home: Option<&Path>,
+        xdg_data_home: Option<&Path>,
+        extra_workspaces: &[PathBuf],
+        temp_dirs: &[PathBuf],
+    ) -> Self {
+        let mut scope = Self {
+            workspace: workspace.to_path_buf(),
+            ace_home_raw: ace_dir.map(Path::to_path_buf),
+            ace_home_canon: ace_dir.and_then(|p| p.canonicalize().ok()),
+            home: home.map(Path::to_path_buf),
+            roots: Vec::new(),
+        };
+        scope.push_root(AllowedRoot::new(uploads, UPLOADS_POLICY));
+        if upload_only {
+            return scope;
+        }
+        scope.push_root(AllowedRoot::new(workspace, WORKSPACE_POLICY));
+        for ws in extra_workspaces {
+            scope.push_existing_dir(ws, WORKSPACE_POLICY);
+        }
+        if let Some(ace) = ace_dir {
+            for safe_sub in ["scratch", "worktrees"] {
+                scope.push_existing_dir(&ace.join(safe_sub), ACE_SAFE_SUBDIR_POLICY);
+            }
+        }
+        if let Some(xdg) = xdg_data_home {
+            scope.push_existing_dir(&xdg.join("ace-controller"), ACE_DATA_POLICY);
+        }
+        if let Some(h) = home {
+            scope.push_existing_dir(&h.join(".local/share/ace-controller"), ACE_DATA_POLICY);
+            scope.push_existing_dir(
+                &h.join("Library/Application Support/ace-controller"),
+                ACE_DATA_POLICY,
+            );
+            scope.push_existing_dir(&h.join(".gemini/antigravity-cli/brain"), BRAIN_POLICY);
+            for safe_agent_dir in [
+                ".gemini/antigravity-cli/builtin/skills",
+                ".gemini/config/skills",
+                ".agents/skills",
+                ".claude/plans",
+            ] {
+                scope.push_existing_dir(&h.join(safe_agent_dir), ACE_DATA_POLICY);
+            }
+        }
+        for tmp in temp_dirs {
+            scope.push_existing_dir(tmp, TEMP_POLICY);
+        }
+        if let Some(h) = home {
+            scope.push_existing_dir(h, HOME_POLICY);
+        }
+        scope
+    }
+}
 
 fn is_allowed_document(name: &str, extension: &str) -> bool {
     if !extension.is_empty() {
@@ -286,15 +510,14 @@ pub(super) async fn read(
     if !linked(&body, &link.href) {
         return Err(forbidden());
     }
+    let scope = LinkScope::for_chat(
+        &state,
+        Path::new(&workspace),
+        &crate::uploads::uploads_root(),
+        upload_only,
+    )?;
     tokio::task::spawn_blocking(move || {
-        chunk(
-            Path::new(&workspace),
-            &crate::uploads::uploads_root(),
-            upload_only,
-            &link.href,
-            link.offset,
-            link.inspect,
-        )
+        chunk_in_scope(&scope, &link.href, link.offset, link.inspect)
     })
     .await
     .map_err(internal)?
@@ -316,15 +539,14 @@ pub(super) async fn pdf_page(
     if !linked(&body, &req.href) {
         return Err(forbidden());
     }
+    let scope = LinkScope::for_chat(
+        &state,
+        Path::new(&workspace),
+        &crate::uploads::uploads_root(),
+        upload_only,
+    )?;
     tokio::task::spawn_blocking(move || {
-        render_pdf_page(
-            Path::new(&workspace),
-            &crate::uploads::uploads_root(),
-            upload_only,
-            &req.href,
-            req.page,
-            req.text_only,
-        )
+        render_pdf_page_in_scope(&scope, &req.href, req.page, req.text_only)
     })
     .await
     .map_err(internal)?
@@ -333,7 +555,7 @@ pub(super) async fn pdf_page(
 fn forbidden() -> Error {
     err(
         StatusCode::FORBIDDEN,
-        "Only files linked in this chat’s workspace or uploads can be opened",
+        "This file link can’t be opened. Only safe local files linked in this message can be opened.",
     )
 }
 
@@ -383,45 +605,84 @@ fn file_revision(m: &std::fs::Metadata) -> String {
     )
 }
 
-fn open_verified_file(
-    workspace: &Path,
-    uploads: &Path,
-    upload_only: bool,
-    href: &str,
-) -> Result<VerifiedFile, Error> {
-    let raw = href.split(['?', '#']).next().unwrap_or_default();
-    let raw = raw
-        .strip_prefix("file://localhost")
-        .filter(|s| s.starts_with('/'))
-        .or_else(|| raw.strip_prefix("file://").filter(|s| s.starts_with('/')))
-        .unwrap_or(raw);
-    let path = percent_decode(raw);
-    if path.starts_with("//") || path.contains([':', '\\']) || path.chars().any(char::is_control) {
+fn strip_file_scheme(raw: &str) -> &str {
+    if raw.len() >= 16 && raw[..16].eq_ignore_ascii_case("file://localhost") {
+        let tail = &raw[16..];
+        if tail.starts_with('/') {
+            return tail;
+        }
+    }
+    if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("file://") {
+        let tail = &raw[7..];
+        if tail.starts_with('/') {
+            return tail;
+        }
+    }
+    raw
+}
+
+fn match_root<'a>(path: &'a Path, roots: &'a [AllowedRoot]) -> Option<(&'a AllowedRoot, &'a Path)> {
+    let mut best: Option<(&AllowedRoot, &Path, usize)> = None;
+    for root in roots {
+        let rel = path
+            .strip_prefix(&root.raw)
+            .ok()
+            .or_else(|| path.strip_prefix(&root.canonical).ok());
+        if let Some(rel) = rel {
+            let rel_len = rel.components().count();
+            if rel_len > 0 && best.is_none_or(|(_, _, best_len)| rel_len < best_len) {
+                best = Some((root, rel, rel_len));
+            }
+        }
+    }
+    best.map(|(root, rel, _)| (root, rel))
+}
+
+fn is_sensitive_dir(name: &str) -> bool {
+    SENSITIVE_DIRS.contains(&name) || EXTRA_BLOCKED_DIRS.contains(&name)
+}
+
+fn open_verified_file(scope: &LinkScope, href: &str) -> Result<VerifiedFile, Error> {
+    let raw = strip_file_scheme(href.split(['?', '#']).next().unwrap_or_default());
+    let decoded = percent_decode(raw);
+    if decoded.starts_with("//")
+        || decoded.contains([':', '\\'])
+        || decoded.chars().any(char::is_control)
+    {
         return Err(forbidden());
     }
-    let path = if let Some(tail) = path.strip_prefix("~/") {
-        home_dir().ok_or_else(forbidden)?.join(tail)
+    let path = if let Some(tail) = decoded.strip_prefix("~/") {
+        scope.home.as_deref().ok_or_else(forbidden)?.join(tail)
     } else {
-        workspace.join(path)
+        scope.workspace.join(&decoded)
     };
-    let canon_uploads = uploads.canonicalize().ok();
-    let canon_workspace = workspace.canonicalize().ok();
-    let (root, relative) = if let Ok(rel) = path.strip_prefix(uploads) {
-        (canon_uploads.as_deref().unwrap_or(uploads), rel)
-    } else if let Some(cu) = canon_uploads.as_deref()
-        && let Ok(rel) = path.strip_prefix(cu)
-    {
-        (cu, rel)
-    } else if !upload_only && let Ok(rel) = path.strip_prefix(workspace) {
-        (canon_workspace.as_deref().unwrap_or(workspace), rel)
-    } else if !upload_only
-        && let Some(cw) = canon_workspace.as_deref()
-        && let Ok(rel) = path.strip_prefix(cw)
-    {
-        (cw, rel)
-    } else {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(forbidden());
-    };
+    }
+    let (matched, relative) = match_root(&path, &scope.roots).ok_or_else(forbidden)?;
+    if !matched.policy.is_ace_safe_subdir && !matched.policy.is_workspace {
+        let in_ace_home = scope
+            .ace_home_raw
+            .as_deref()
+            .is_some_and(|a| path.starts_with(a))
+            || scope
+                .ace_home_canon
+                .as_deref()
+                .is_some_and(|a| path.starts_with(a));
+        if in_ace_home {
+            return Err(forbidden());
+        }
+    }
+    let mut parts: Vec<&OsStr> = Vec::new();
+    for part in relative.components() {
+        let Component::Normal(n) = part else {
+            return Err(forbidden());
+        };
+        parts.push(n);
+    }
+    if parts.is_empty() {
+        return Err(forbidden());
+    }
     let name = relative
         .file_name()
         .and_then(|n| n.to_str())
@@ -432,7 +693,28 @@ fn open_verified_file(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    // Walk from the saved checkout one component at a time. A swapped symlink
+    if !extension.is_empty()
+        && matched
+            .policy
+            .blocked_extensions
+            .contains(&extension.as_str())
+    {
+        return Err(forbidden());
+    }
+    for (idx, part) in parts.iter().enumerate() {
+        let is_last = idx + 1 == parts.len();
+        let s = part.to_str().ok_or_else(forbidden)?;
+        if is_sensitive_dir(s) {
+            return Err(forbidden());
+        }
+        if idx == 0 && matched.policy.blocked_top_dirs.contains(&s) {
+            return Err(forbidden());
+        }
+        if s.starts_with('.') && (is_last || !matched.policy.allow_dot_dirs.contains(&s)) {
+            return Err(forbidden());
+        }
+    }
+    // Walk from the canonicalized root one component at a time. A swapped symlink
     // must never redirect the read after checking the path.
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let missing = |_| {
@@ -441,6 +723,7 @@ fn open_verified_file(
             "File missing or unavailable. Check the path on the computer.",
         )
     };
+    let root = matched.canonical.as_path();
     if !root.is_absolute() {
         return Err(forbidden());
     }
@@ -450,24 +733,25 @@ fn open_verified_file(
         let Component::Normal(n) = part else {
             return Err(forbidden());
         };
-        if n.to_str().is_some_and(|s| SENSITIVE_DIRS.contains(&s)) {
+        if n.to_str().is_some_and(is_sensitive_dir) {
             return Err(forbidden());
         }
         fd = openat(&fd, n, directory, Mode::empty()).map_err(missing)?;
     }
-    for part in relative.components() {
-        let Component::Normal(n) = part else {
-            return Err(forbidden());
+    for (idx, part) in parts.iter().enumerate() {
+        let step_flags = if idx + 1 == parts.len() {
+            flags
+        } else {
+            directory
         };
-        let s = n.to_str().ok_or_else(forbidden)?;
-        if s.starts_with('.') || SENSITIVE_DIRS.contains(&s) {
-            return Err(forbidden());
-        }
-        fd = openat(&fd, n, flags, Mode::empty()).map_err(missing)?;
+        fd = openat(&fd, *part, step_flags, Mode::empty()).map_err(missing)?;
     }
     let mut file = File::from(fd);
     let meta = file.metadata().map_err(internal)?;
     if !meta.is_file() || meta.nlink() != 1 {
+        return Err(forbidden());
+    }
+    if matched.policy.require_same_uid && meta.uid() != unsafe { libc::geteuid() } {
         return Err(forbidden());
     }
     let size = meta.len();
@@ -499,10 +783,8 @@ fn open_verified_file(
     })
 }
 
-fn chunk(
-    workspace: &Path,
-    uploads: &Path,
-    upload_only: bool,
+fn chunk_in_scope(
+    scope: &LinkScope,
     href: &str,
     offset: u64,
     inspect: bool,
@@ -513,7 +795,7 @@ fn chunk(
         size,
         revision: before,
         ..
-    } = open_verified_file(workspace, uploads, upload_only, href)?;
+    } = open_verified_file(scope, href)?;
     if offset > size {
         return Err(bad("File changed. Reopen the link."));
     }
@@ -648,10 +930,8 @@ fn parse_pdfinfo(raw: &str) -> (Option<u32>, Option<String>, Option<String>) {
     (pages, title, author)
 }
 
-fn render_pdf_page(
-    workspace: &Path,
-    uploads: &Path,
-    upload_only: bool,
+fn render_pdf_page_in_scope(
+    scope: &LinkScope,
     href: &str,
     requested_page: u32,
     text_only: bool,
@@ -662,7 +942,7 @@ fn render_pdf_page(
         extension,
         size,
         revision: before,
-    } = open_verified_file(workspace, uploads, upload_only, href)?;
+    } = open_verified_file(scope, href)?;
     if extension != "pdf" {
         return Err(bad("File is not a PDF"));
     }
@@ -798,6 +1078,30 @@ fn render_pdf_page(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    fn chunk(
+        workspace: &Path,
+        uploads: &Path,
+        upload_only: bool,
+        href: &str,
+        offset: u64,
+        inspect: bool,
+    ) -> Result<Json<Value>, Error> {
+        let scope = LinkScope::build(workspace, uploads, upload_only, None, None, None, &[], &[]);
+        chunk_in_scope(&scope, href, offset, inspect)
+    }
+
+    fn render_pdf_page(
+        workspace: &Path,
+        uploads: &Path,
+        upload_only: bool,
+        href: &str,
+        requested_page: u32,
+        text_only: bool,
+    ) -> Result<Json<Value>, Error> {
+        let scope = LinkScope::build(workspace, uploads, upload_only, None, None, None, &[], &[]);
+        render_pdf_page_in_scope(&scope, href, requested_page, text_only)
+    }
 
     #[test]
     fn requires_a_matching_destination() {
@@ -1033,5 +1337,230 @@ startxref\n\
             );
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn allows_safe_local_and_agent_roots_while_blocking_secrets() {
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ace-scope-{}", Uuid::new_v4()));
+        let home = base.join("home");
+        let workspace = home.join("Development/ace-controller");
+        let other_ws = home.join("Development/other-repo");
+        let ace_dir = home.join(".ace");
+        let uploads = ace_dir.join("uploads");
+        let scratch = ace_dir.join("scratch");
+        let worktrees = ace_dir.join("worktrees/app");
+        let activate = home.join(".local/share/ace-controller/activate-demo");
+        let brain = home.join(".gemini/antigravity-cli/brain/conv-1");
+        let brain_steps = brain.join(".system_generated/steps/23");
+        let brain_scratch = brain.join("scratch/verify");
+        let docs = home.join("Documents");
+        let ssh = home.join(".ssh");
+        let cfg = home.join(".config/app");
+        let lib_keychains = home.join("Library/Keychains");
+        let gh_wf = workspace.join(".github/workflows");
+        let git_dir = workspace.join(".git");
+        let temp_root = base.join("tmp");
+
+        for d in [
+            &workspace,
+            &other_ws,
+            &uploads,
+            &scratch,
+            &worktrees,
+            &activate,
+            &brain_steps,
+            &brain_scratch,
+            &docs,
+            &ssh,
+            &cfg,
+            &lib_keychains,
+            &gh_wf,
+            &git_dir,
+            &temp_root,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // Allowed files across safe local roots
+        let computer_md = activate.join("computer.md");
+        fs::write(&computer_md, b"# Host Update\nWaiting").unwrap();
+        let computer_log = activate.join("computer.log");
+        fs::write(&computer_log, b"INFO waiting").unwrap();
+        let manifest = activate.join("manifest.json");
+        fs::write(&manifest, b"{\"commit\":\"72eb5c2\"}").unwrap();
+        let sums = activate.join("SHA256SUMS");
+        fs::write(&sums, b"deadbeef  ace\n").unwrap();
+        let brain_plan = brain.join("walkthrough.md");
+        fs::write(&brain_plan, b"# Walkthrough").unwrap();
+        let brain_out = brain_steps.join("output.txt");
+        fs::write(&brain_out, b"225 passed").unwrap();
+        let brain_log = brain_scratch.join("storage.log");
+        fs::write(&brain_log, b"PASS storage").unwrap();
+        let doc_md = docs.join("report.md");
+        fs::write(&doc_md, b"# Quarterly Report").unwrap();
+        let other_readme = other_ws.join("README.md");
+        fs::write(&other_readme, b"# Other Repo").unwrap();
+        let scratch_note = scratch.join("notes.md");
+        fs::write(&scratch_note, b"# Scratch").unwrap();
+        let wt_rs = worktrees.join("main.rs");
+        fs::write(&wt_rs, b"fn main() {}").unwrap();
+        let ci_yml = gh_wf.join("ci.yml");
+        fs::write(&ci_yml, b"name: ci\n").unwrap();
+        let tmp_csv = temp_root.join("metrics.csv");
+        fs::write(&tmp_csv, b"a,b\n1,2\n").unwrap();
+        let upload_txt = uploads.join("uploaded.txt");
+        fs::write(&upload_txt, b"hello upload").unwrap();
+
+        // Secrets, locks, dotfiles, and sensitive directories that MUST stay blocked
+        let keystore = home.join(".local/share/ace-controller/ace-debug.keystore");
+        fs::write(&keystore, b"keystore").unwrap();
+        let sched_lock = home.join(".local/share/ace-controller/scheduled-update.lock");
+        fs::write(&sched_lock, b"").unwrap();
+        let oauth = home.join(".gemini/oauth_creds.json");
+        fs::write(&oauth, b"{\"token\":\"secret\"}").unwrap();
+        let agy_settings = home.join(".gemini/antigravity-cli/settings.json");
+        fs::write(&agy_settings, b"{}").unwrap();
+        let brain_hidden = brain.join(".secret.md");
+        fs::write(&brain_hidden, b"hidden").unwrap();
+        let ace_id = ace_dir.join("internet-identity.json");
+        fs::write(&ace_id, b"{\"private\":\"key\"}").unwrap();
+        let ace_db = ace_dir.join("ace.db");
+        fs::write(&ace_db, b"sqlite").unwrap();
+        let ssh_key = ssh.join("id_rsa.txt");
+        fs::write(&ssh_key, b"ssh-secret").unwrap();
+        let cfg_json = cfg.join("tokens.json");
+        fs::write(&cfg_json, b"{}").unwrap();
+        let keychain_txt = lib_keychains.join("dump.txt");
+        fs::write(&keychain_txt, b"secret").unwrap();
+        let git_cfg = git_dir.join("config.txt");
+        fs::write(&git_cfg, b"git").unwrap();
+        let tmp_lock = temp_root.join("daemon.lock");
+        fs::write(&tmp_lock, b"").unwrap();
+        let outside_file = base.join("outside.md");
+        fs::write(&outside_file, b"outside").unwrap();
+        let symlink_escape = activate.join("escape.md");
+        symlink(&outside_file, &symlink_escape).unwrap();
+
+        let scope = LinkScope::build(
+            &workspace,
+            &uploads,
+            false,
+            Some(&ace_dir),
+            Some(&home),
+            None,
+            std::slice::from_ref(&other_ws),
+            std::slice::from_ref(&temp_root),
+        );
+
+        let allowed_hrefs = [
+            format!("file://{}", computer_md.display()),
+            "~/.local/share/ace-controller/activate-demo/computer.md".to_string(),
+            format!("FILE://localhost{}", computer_log.display()),
+            manifest.display().to_string(),
+            format!("file://{}", sums.display()),
+            format!("file://{}", brain_plan.display()),
+            format!("file://{}", brain_out.display()),
+            format!("file://{}", brain_log.display()),
+            "~/Documents/report.md".to_string(),
+            format!("file://{}", other_readme.display()),
+            format!("file://{}", scratch_note.display()),
+            format!("file://{}", wt_rs.display()),
+            ".github/workflows/ci.yml".to_string(),
+            format!("file://{}", tmp_csv.display()),
+            format!("file://{}", upload_txt.display()),
+        ];
+        for href in &allowed_hrefs {
+            assert!(
+                chunk_in_scope(&scope, href, 0, false).is_ok(),
+                "expected {href} to be allowed"
+            );
+        }
+
+        let blocked_hrefs = [
+            format!("file://{}", keystore.display()),
+            format!("file://{}", sched_lock.display()),
+            format!("file://{}", oauth.display()),
+            format!("file://{}", agy_settings.display()),
+            format!("file://{}", brain_hidden.display()),
+            format!("file://{}", ace_id.display()),
+            format!("file://{}", ace_db.display()),
+            format!("file://{}", ssh_key.display()),
+            format!("file://{}", cfg_json.display()),
+            format!("file://{}", keychain_txt.display()),
+            ".git/config.txt".to_string(),
+            format!("file://{}", tmp_lock.display()),
+            format!("file://{}", outside_file.display()),
+            format!("file://{}", symlink_escape.display()),
+            format!("{}/../outside.md", docs.display()),
+        ];
+        for href in &blocked_hrefs {
+            assert!(
+                chunk_in_scope(&scope, href, 0, false).is_err(),
+                "expected {href} to be blocked"
+            );
+        }
+
+        // User-message links (upload_only = true) MUST remain strictly scoped to uploads.
+        let upload_scope = LinkScope::build(
+            &workspace,
+            &uploads,
+            true,
+            Some(&ace_dir),
+            Some(&home),
+            None,
+            std::slice::from_ref(&other_ws),
+            std::slice::from_ref(&temp_root),
+        );
+        assert!(
+            chunk_in_scope(
+                &upload_scope,
+                &format!("file://{}", upload_txt.display()),
+                0,
+                false
+            )
+            .is_ok()
+        );
+        for blocked in [
+            format!("file://{}", computer_md.display()),
+            "~/Documents/report.md".to_string(),
+            format!("file://{}", tmp_csv.display()),
+            ".github/workflows/ci.yml".to_string(),
+        ] {
+            assert!(
+                chunk_in_scope(&upload_scope, &blocked, 0, false).is_err(),
+                "upload_only must block {blocked}"
+            );
+        }
+
+        // Even a non-hidden custom ACE_HOME inside $HOME keeps private state blocked.
+        let custom_ace = home.join("custom-ace-state");
+        let custom_uploads = custom_ace.join("uploads");
+        fs::create_dir_all(&custom_uploads).unwrap();
+        let custom_id = custom_ace.join("internet-identity.json");
+        fs::write(&custom_id, b"{\"secret\":1}").unwrap();
+        let custom_scope = LinkScope::build(
+            &workspace,
+            &custom_uploads,
+            false,
+            Some(&custom_ace),
+            Some(&home),
+            None,
+            &[],
+            &[],
+        );
+        assert!(
+            chunk_in_scope(
+                &custom_scope,
+                &format!("file://{}", custom_id.display()),
+                0,
+                false
+            )
+            .is_err()
+        );
+
+        fs::remove_dir_all(base).unwrap();
     }
 }

@@ -132,15 +132,50 @@ function makeTwoPagePdf() {
 let server, browser;
 
 async function test() {
-  mkdirSync(dir + "/home");
+  const fakeHome = dir + "/fake-home";
+  const ws = fakeHome + "/Development/project";
+  const aceHome = fakeHome + "/.ace";
+  const activateDir = fakeHome + "/.local/share/ace-controller/activate-demo";
+  const brainStepsDir = fakeHome + "/.gemini/antigravity-cli/brain/demo/.system_generated/steps/23";
+  const brainScratchDir = fakeHome + "/.gemini/antigravity-cli/brain/demo/scratch/verify";
+  const docsDir = fakeHome + "/Documents";
+  const sshDir = fakeHome + "/.ssh";
+  const tmpExtra = dir + "/tmp-extra";
+  for (const d of [ws, aceHome, activateDir, brainStepsDir, brainScratchDir, docsDir, sshDir, tmpExtra]) {
+    mkdirSync(d, { recursive: true });
+  }
+
+  // Out-of-workspace files that agents commonly link (host status, brain logs, Documents, /tmp)
+  const computerMd = activateDir + "/computer.md";
+  writeFileSync(computerMd, "# ACE Linux host update\n\n**Waiting for idle window.**\n");
+  const brainOut = brainStepsDir + "/output.txt";
+  writeFileSync(brainOut, "225 passed; 0 failed\n");
+  const brainLog = brainScratchDir + "/storage.log";
+  writeFileSync(brainLog, "2026-12-26 INFO PASS storage suite\n");
+  const docsMd = docsDir + "/handoff.md";
+  writeFileSync(docsMd, "# Handoff Notes\n\nReady for review.\n");
+  const tmpCsv = tmpExtra + "/export.csv";
+  writeFileSync(tmpCsv, "Metric,Value\nLatency,11\n");
+
+  // Secrets & locks outside workspace that MUST stay blocked
+  const keystorePath = fakeHome + "/.local/share/ace-controller/ace-debug.keystore";
+  writeFileSync(keystorePath, "keystore-bytes");
+  const lockPath = fakeHome + "/.local/share/ace-controller/scheduled-update.lock";
+  writeFileSync(lockPath, "");
+  const oauthPath = fakeHome + "/.gemini/oauth_creds.json";
+  writeFileSync(oauthPath, '{"token":"secret"}');
+  const aceIdentityPath = aceHome + "/internet-identity.json";
+  writeFileSync(aceIdentityPath, '{"private":"secret"}');
+  const sshKeyPath = sshDir + "/id_rsa.txt";
+  writeFileSync(sshKeyPath, "private-key");
 
   // 1. Markdown
-  writeFileSync(dir + "/notes.md", "# Release Notes\n\n- Fast previews\n- Safe `<script>alert(1)</script>`\n\n[External](https://example.invalid/leak)\n");
+  writeFileSync(ws + "/notes.md", "# Release Notes\n\n- Fast previews\n- Safe `<script>alert(1)</script>`\n\n[External](https://example.invalid/leak)\n");
   // 2. CSV
-  writeFileSync(dir + "/metrics.csv", "Name,Score,Latency\nAlpha,92,14\nBeta,78,32\nGamma,99,9\n");
+  writeFileSync(ws + "/metrics.csv", "Name,Score,Latency\nAlpha,92,14\nBeta,78,32\nGamma,99,9\n");
   // 3. JSON & GeoJSON
-  writeFileSync(dir + "/config.json", JSON.stringify({ app: "ACE", features: ["pdf", "docx", "stl"], count: 42 }, null, 2));
-  writeFileSync(dir + "/map.geojson", JSON.stringify({
+  writeFileSync(ws + "/config.json", JSON.stringify({ app: "ACE", features: ["pdf", "docx", "stl"], count: 42 }, null, 2));
+  writeFileSync(ws + "/map.geojson", JSON.stringify({
     type: "FeatureCollection",
     features: [
       { type: "Feature", geometry: { type: "Polygon", coordinates: [[[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]] } },
@@ -148,13 +183,13 @@ async function test() {
     ],
   }));
   // 4. JSONL
-  writeFileSync(dir + "/events.jsonl", '{"step":1,"status":"ok"}\n{"step":2,"status":"done"}\n');
+  writeFileSync(ws + "/events.jsonl", '{"step":1,"status":"ok"}\n{"step":2,"status":"done"}\n');
   // 5. XML & GPX
-  writeFileSync(dir + "/route.gpx", `<?xml version="1.0"?><gpx><trk><trkseg><trkpt lat="47.37" lon="8.54"/><trkpt lat="47.38" lon="8.55"/></trkseg></trk><wpt lat="47.375" lon="8.545"/></gpx>`);
+  writeFileSync(ws + "/route.gpx", `<?xml version="1.0"?><gpx><trk><trkseg><trkpt lat="47.37" lon="8.54"/><trkpt lat="47.38" lon="8.55"/></trkseg></trk><wpt lat="47.375" lon="8.545"/></gpx>`);
   // 6. Diff
-  writeFileSync(dir + "/change.diff", "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    println!(\"old\");\n+    println!(\"new\");\n }\n");
+  writeFileSync(ws + "/change.diff", "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    println!(\"old\");\n+    println!(\"new\");\n }\n");
   // 7. Jupyter Notebook
-  writeFileSync(dir + "/analysis.ipynb", JSON.stringify({
+  writeFileSync(ws + "/analysis.ipynb", JSON.stringify({
     nbformat: 4,
     metadata: { kernelspec: { language: "python" } },
     cells: [
@@ -168,60 +203,60 @@ async function test() {
     ],
   }));
   // 8. SVG (with an embedded script that MUST stay inert in <img>)
-  writeFileSync(dir + "/logo.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><script>window.__svgXss=1</script><rect width="120" height="80" fill="#2563eb"/><circle cx="60" cy="40" r="24" fill="#fff"/></svg>');
+  writeFileSync(ws + "/logo.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><script>window.__svgXss=1</script><rect width="120" height="80" fill="#2563eb"/><circle cx="60" cy="40" r="24" fill="#fff"/></svg>');
   // 9. PDF (2 pages)
-  writeFileSync(dir + "/deck.pdf", makeTwoPagePdf());
+  writeFileSync(ws + "/deck.pdf", makeTwoPagePdf());
   // 10. DOCX
-  writeFileSync(dir + "/spec.docx", makeZip([
+  writeFileSync(ws + "/spec.docx", makeZip([
     ["word/document.xml", `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Architecture Spec</w:t></w:r></w:p><w:p><w:r><w:t>Offline previews work on every client.</w:t></w:r></w:p></w:body></w:document>`],
   ]));
   // 11. XLSX
-  writeFileSync(dir + "/budget.xlsx", makeZip([
+  writeFileSync(ws + "/budget.xlsx", makeZip([
     ["xl/sharedStrings.xml", `<?xml version="1.0"?><sst><si><t>Item</t></si><si><t>Cost</t></si><si><t>GPU</t></si></sst>`],
     ["xl/workbook.xml", `<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Q4" r:id="rId1"/></sheets></workbook>`],
     ["xl/_rels/workbook.xml.rels", `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>`],
     ["xl/worksheets/sheet1.xml", `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>1999</v></c></row></sheetData></worksheet>`],
   ]));
   // 12. PPTX
-  writeFileSync(dir + "/pitch.pptx", makeZip([
+  writeFileSync(ws + "/pitch.pptx", makeZip([
     ["ppt/presentation.xml", `<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst></p:presentation>`],
     ["ppt/_rels/presentation.xml.rels", `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/></Relationships>`],
     ["ppt/slides/slide1.xml", `<?xml version="1.0"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Intro Slide</a:t></a:r></a:p><a:p><a:r><a:t>Zero external deps</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`],
     ["ppt/slides/slide2.xml", `<?xml version="1.0"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Second Slide</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`],
   ]));
   // 13. ODT
-  writeFileSync(dir + "/memo.odt", makeZip([
+  writeFileSync(ws + "/memo.odt", makeZip([
     ["content.xml", `<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:h text:outline-level="1">Memo Title</text:h><text:p>OpenDocument body text.</text:p></office:text></office:body></office:document-content>`],
   ]));
   // 14. EPUB
-  writeFileSync(dir + "/guide.epub", makeZip([
+  writeFileSync(ws + "/guide.epub", makeZip([
     ["META-INF/container.xml", `<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`],
     ["OEBPS/content.opf", `<?xml version="1.0"?><package xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:title>ACE Field Manual</dc:title><dc:creator>ACE</dc:creator></metadata><manifest><item id="c1" href="ch1.xhtml"/></manifest><spine><itemref idref="c1"/></spine></package>`],
     ["OEBPS/ch1.xhtml", `<html><body><h1>Chapter One</h1><p>Welcome to the field manual.</p><script>window.__epubXss=1</script></body></html>`],
   ]));
   // 15. RTF
-  writeFileSync(dir + "/letter.rtf", "{\\rtf1\\ansi Hello \\b ACE\\b0\\par Second paragraph.}");
+  writeFileSync(ws + "/letter.rtf", "{\\rtf1\\ansi Hello \\b ACE\\b0\\par Second paragraph.}");
   // 16. Small ZIP & Large ZIP (for tail-read EOCD without full download)
-  writeFileSync(dir + "/bundle.zip", makeZip([["README.txt", "Inside the zip bundle!"], ["src/app.js", "console.log(1);"]]));
-  writeFileSync(dir + "/big-archive.zip", makeZip([
+  writeFileSync(ws + "/bundle.zip", makeZip([["README.txt", "Inside the zip bundle!"], ["src/app.js", "console.log(1);"]]));
+  writeFileSync(ws + "/big-archive.zip", makeZip([
     ["payload.bin", Buffer.alloc(300 * 1024, 65)],
     ["manifest.json", '{"version":1}'],
   ], { compress: false }));
   // 17. TAR.GZ
-  writeFileSync(dir + "/pkg.tar.gz", gzipSync(makeTar([["pkg/hello.txt", "Inside tar.gz!"]])));
+  writeFileSync(ws + "/pkg.tar.gz", gzipSync(makeTar([["pkg/hello.txt", "Inside tar.gz!"]])));
   // 18. Rust code with line anchor + Extensionless Makefile
-  writeFileSync(dir + "/main.rs", "fn a() {}\nfn b() {}\nfn target_line() {\n    let x = 42;\n}\n");
-  writeFileSync(dir + "/Makefile", "all:\n\techo building\n");
+  writeFileSync(ws + "/main.rs", "fn a() {}\nfn b() {}\nfn target_line() {\n    let x = 42;\n}\n");
+  writeFileSync(ws + "/Makefile", "all:\n\techo building\n");
   // 19. Log
-  writeFileSync(dir + "/server.log", "2026-12-26 INFO starting\n2026-12-26 WARN slow query\n2026-12-26 ERROR connection refused\n");
+  writeFileSync(ws + "/server.log", "2026-12-26 INFO starting\n2026-12-26 WARN slow query\n2026-12-26 ERROR connection refused\n");
   // 20. Subtitle, Calendar, vCard
-  writeFileSync(dir + "/clip.srt", "1\n00:00:01,000 --> 00:00:03,000\nHello captions!\n");
-  writeFileSync(dir + "/sync.ics", "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Design Review\nDTSTART:20261227T100000Z\nLOCATION:Studio\nEND:VEVENT\nEND:VCALENDAR\n");
-  writeFileSync(dir + "/team.vcf", "BEGIN:VCARD\nFN:Ada Lovelace\nORG:Analytical Engine\nEMAIL:ada@example.invalid\nEND:VCARD\n");
+  writeFileSync(ws + "/clip.srt", "1\n00:00:01,000 --> 00:00:03,000\nHello captions!\n");
+  writeFileSync(ws + "/sync.ics", "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Design Review\nDTSTART:20261227T100000Z\nLOCATION:Studio\nEND:VEVENT\nEND:VCALENDAR\n");
+  writeFileSync(ws + "/team.vcf", "BEGIN:VCARD\nFN:Ada Lovelace\nORG:Analytical Engine\nEMAIL:ada@example.invalid\nEND:VCARD\n");
   // 21. 3D STL, OBJ & Mermaid diagram
-  writeFileSync(dir + "/tri.stl", "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n");
-  writeFileSync(dir + "/cube.obj", "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n");
-  writeFileSync(dir + "/flow.mmd", "graph LR\n  A[Client] --> B[Daemon]\n  B --> C[Preview]\n");
+  writeFileSync(ws + "/tri.stl", "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n");
+  writeFileSync(ws + "/cube.obj", "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n");
+  writeFileSync(ws + "/flow.mmd", "graph LR\n  A[Client] --> B[Daemon]\n  B --> C[Preview]\n");
 
   const reply = [
     "[MD](notes.md) · [CSV](metrics.csv) · [JSON](config.json) · [GeoJSON](map.geojson) · [JSONL](events.jsonl)",
@@ -230,22 +265,24 @@ async function test() {
     "[ZIP](bundle.zip) · [BigZIP](big-archive.zip) · [TGZ](pkg.tar.gz)",
     "[Rust](main.rs#L3-L4) · [Make](Makefile) · [Log](server.log) · [SRT](clip.srt) · [ICS](sync.ics) · [VCF](team.vcf)",
     "[STL](tri.stl) · [OBJ](cube.obj) · [Mermaid](flow.mmd)",
+    `[computer.md](file://${computerMd}) · [BrainOut](file://${brainOut}) · [BrainLog](file://${brainLog}) · [DocNote](file://${docsMd}) · [TmpCSV](file://${tmpCsv})`,
+    `[Keystore](file://${keystorePath}) · [LockFile](file://${lockPath}) · [OAuth](file://${oauthPath}) · [Identity](file://${aceIdentityPath}) · [SSHKey](file://${sshKeyPath})`,
     "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"80\" height=\"40\"><rect width=\"80\" height=\"40\" fill=\"teal\"/></svg>\n```",
   ].join("\n\n");
 
   writeFileSync(dir + "/fixture", "#!/usr/bin/env node\nconsole.log(" + JSON.stringify(reply) + ")", { mode: 0o700 });
-  writeFileSync(dir + "/home/providers.json", JSON.stringify({
+  writeFileSync(aceHome + "/providers.json", JSON.stringify({
     previews: { provider: "custom", label: "Previews", command: ["fixture"] },
   }));
 
   server = spawn(
     process.env.ACE_TEST_BIN || "./target/debug/ace",
-    ["daemon", "--host", "127.0.0.1", "--port", port, "--workspace", dir, "--no-qr"],
+    ["daemon", "--host", "127.0.0.1", "--port", port, "--workspace", ws, "--no-qr"],
     {
       env: {
         ...process.env,
-        HOME: dir,
-        ACE_HOME: dir + "/home",
+        HOME: fakeHome,
+        ACE_HOME: aceHome,
         PATH: dir + ":" + process.env.PATH,
         ACE_NO_DESKTOP_NOTIFY: "1",
         ACE_NO_VOICE_DISCOVERY: "1",
@@ -448,6 +485,41 @@ async function test() {
   await dialog.locator(".fp-diagram-svg rect").first().waitFor();
   await close();
 
+  // Out-of-workspace safe local links: ACE host status, Antigravity brain logs, Documents, /tmp
+  await tap("computer.md");
+  await dialog.locator(".fp-md h1", { hasText: "ACE Linux host update" }).waitFor();
+  await checkFits();
+  await close();
+
+  await tap("BrainOut");
+  await dialog.locator(".fp-code-lines").getByText("225 passed").waitFor();
+  await close();
+
+  await tap("BrainLog");
+  await dialog.locator(".fp-code-lines").getByText("PASS storage suite").waitFor();
+  await close();
+
+  await tap("DocNote");
+  await dialog.locator(".fp-md h1", { hasText: "Handoff Notes" }).waitFor();
+  await close();
+
+  await tap("TmpCSV");
+  await dialog.locator(".fp-grid td", { hasText: "Latency" }).waitFor();
+  await close();
+
+  // Out-of-workspace secrets & locks MUST remain blocked
+  const msgId = (await (await request("chats/" + chat.id + "/messages")).json()).at(-1).id;
+  for (const blocked of [
+    `file://${keystorePath}`,
+    `file://${lockPath}`,
+    `file://${oauthPath}`,
+    `file://${aceIdentityPath}`,
+    `file://${sshKeyPath}`,
+  ]) {
+    const res = await request("chats/" + chat.id + "/linked-file", { message_id: msgId, href: blocked, inspect: true });
+    assert(res.status === 403 || res.status === 415, `expected ${blocked} to be rejected, got ${res.status}`);
+  }
+
   // Fenced SVG code block preview
   await pg.locator(".preview-code").tap();
   await dialog.locator(".fp-svg-img").waitFor();
@@ -457,7 +529,7 @@ async function test() {
 
   assert.deepEqual(outside, []);
   assert.deepEqual(errors, []);
-  console.log("PASS 25+ local file preview types verified (mobile + desktop, zero XSS, zero outside requests)");
+  console.log("PASS 25+ local file preview types and out-of-workspace safe links verified (mobile + desktop, zero XSS, zero outside requests)");
 }
 
 test()
