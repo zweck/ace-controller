@@ -631,6 +631,78 @@ pub fn completion_check_prompt_with_targets(
     out
 }
 
+pub struct FailureCheckContext<'a> {
+    pub recent_context: &'a str,
+    pub task_request: &'a str,
+    pub parallel_context: &'a str,
+    pub failure_error: &'a str,
+    pub activity_summary: Option<&'a str>,
+    pub previous_response: &'a str,
+    pub separate_reviewer: bool,
+    pub send_back_marker: Option<&'a str>,
+    pub targets_hint: Option<&'a str>,
+}
+
+pub fn failure_check_prompt(ctx: &FailureCheckContext<'_>) -> String {
+    let mut out = String::from(
+        "You are reviewing an interrupted or failed delegated subagent pass as the ACE completion reviewer.\n\
+         [ACE replies] Lead with the verified outcome, evidence, and any gaps without repeating already-completed work. Skip routine skill and tool introductions. Respect the user's requested output format.",
+    );
+    let recent = ctx.recent_context.trim();
+    if !recent.is_empty() {
+        out.push_str("\n\nRecent chat context (reference only):\n");
+        out.push_str(recent);
+    }
+    let parallel = ctx.parallel_context.trim();
+    if !parallel.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(parallel);
+    }
+    let switch_note = match (
+        ctx.send_back_marker,
+        ctx.targets_hint.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(_), Some(_)) => {
+            " Optionally put {\"target\":{...}} on the marker line to switch the subagent (for example, stepping up to a stronger model or avoiding a failing provider)."
+        }
+        _ => "",
+    };
+    let directive = match (ctx.separate_reviewer, ctx.send_back_marker) {
+        (true, Some(marker)) => format!(
+            "Review only—do not edit files, run mutating commands, or perform the task yourself. Check the workspace and existing outputs to determine whether the failed tool call or interrupted turn already completed the authorized work or left it partially finished. If all authorized work already succeeded and passes verification, report success clearly with evidence and do not emit the marker. If safe remaining authorized work should continue (avoiding whatever triggered the failure, such as writing large scripts to files instead of oversized inline commands), start your reply with {marker} followed by a newline and concise continuation instructions for the subagent.{switch_note} Never bypass permission, sandbox, or approval denials. If permission, user input, credentials, or manual action is needed—or the failure cannot be safely recovered—stop and explain what succeeded, what failed, and what is needed without emitting the marker."
+        ),
+        (true, None) => "Review only—do not edit files, run mutating commands, or perform the task yourself. Check the workspace and existing outputs to report whether the authorized work already succeeded or what remains incomplete or blocked. Never bypass permission, sandbox, or approval denials.".to_string(),
+        (false, Some(marker)) => format!(
+            "Check the workspace and existing outputs first—do not repeat already-completed work. Determine whether the failed tool call or interrupted turn already completed the authorized work or left it partially finished. If all authorized work already succeeded and passes verification, report success clearly with evidence and do no more work. If safe remaining authorized work should continue (avoiding whatever triggered the failure, such as writing large scripts to files instead of oversized inline commands), start your reply with {marker} followed by a newline and concise continuation instructions so ACE resumes a clean subagent pass (or finish a small remaining step directly and verify it).{switch_note} Never bypass permission, sandbox, or approval denials. If permission, user input, credentials, or manual action is needed—or the failure cannot be safely recovered—stop and explain what succeeded, what failed, and what is needed without emitting the marker."
+        ),
+        (false, None) => "Check the workspace and existing outputs first—do not repeat already-completed work. If all authorized work already succeeded and passes verification, report success clearly with evidence. Otherwise, if safe authorized work remains without bypassing any permission, sandbox, or approval denials, complete and verify it; if permission, user input, or credentials are needed, stop and explain what succeeded, what failed, and what is needed.".to_string(),
+    };
+    if let (Some(_), Some(hint)) = (
+        ctx.send_back_marker,
+        ctx.targets_hint.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        out.push_str("\n\n");
+        out.push_str(hint);
+    }
+    let activity = ctx
+        .activity_summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\n\nSubagent progress before failure:\n{s}"))
+        .unwrap_or_default();
+    let partial = if ctx.previous_response.trim().is_empty() {
+        "(No text output before failure.)"
+    } else {
+        ctx.previous_response.trim()
+    };
+    out.push_str(&format!(
+        "\n\nLatest user request:\n{}\n\nFailed subagent error:\n{}{activity}\n\nPrevious partial response (possibly truncated):\n{partial}\n\nACE failure check: {directive}",
+        ctx.task_request,
+        ctx.failure_error.trim(),
+    ));
+    out
+}
+
 pub fn orchestrator_query_prompt(
     history: &str,
     active_tasks: &[String],
@@ -2855,5 +2927,41 @@ mod tests {
         let f_end = f1.find(history.trim_end()).unwrap() + history.trim_end().len();
         assert_eq!(&f1[..f_end], &f2[..f_end]);
         assert!(f1.find("[[ACE_ORCH_SWITCH_1]]").unwrap() > f_end);
+
+        let fail_ro = failure_check_prompt(&FailureCheckContext {
+            recent_context: history,
+            task_request: "Build crates",
+            parallel_context: "",
+            failure_error: "ACE could not verify the target of this Antigravity tool request.",
+            activity_summary: Some(
+                "65 tool step(s) recorded before failure; last step: run_command (failed).",
+            ),
+            previous_response: "",
+            separate_reviewer: true,
+            send_back_marker: Some("[[ACE_ORCH_CONTINUE_abc]]"),
+            targets_hint: Some(hint_a),
+        });
+        assert!(fail_ro.contains("ACE failure check:"));
+        assert!(fail_ro.contains("Review only"));
+        assert!(fail_ro.contains("65 tool step(s) recorded before failure"));
+        assert!(fail_ro.contains("(No text output before failure.)"));
+        assert!(fail_ro.contains("[[ACE_ORCH_CONTINUE_abc]]"));
+        assert!(fail_ro.contains("report success clearly"));
+        assert!(fail_ro.contains("Never bypass permission, sandbox, or approval denials."));
+
+        let fail_same = failure_check_prompt(&FailureCheckContext {
+            recent_context: "",
+            task_request: "Build crates",
+            parallel_context: "",
+            failure_error: "Antigravity timed out after 300s of silence",
+            activity_summary: None,
+            previous_response: "Created 11 crates",
+            separate_reviewer: false,
+            send_back_marker: Some("[[ACE_ORCH_CONTINUE_def]]"),
+            targets_hint: None,
+        });
+        assert!(!fail_same.contains("Review only"));
+        assert!(fail_same.contains("Created 11 crates"));
+        assert!(fail_same.contains("[[ACE_ORCH_CONTINUE_def]]"));
     }
 }

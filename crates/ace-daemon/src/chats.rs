@@ -34,6 +34,7 @@ use uuid::Uuid;
 const MAX_ACTIVE: usize = 8;
 const MAX_MESSAGE_BYTES: usize = 65536;
 const MAX_ORCHESTRATOR_HOPS: u8 = 3;
+const MAX_FAILURE_CHECKS: u8 = 2;
 const MAX_ORCHESTRATOR_QUERIES: u8 = 6;
 const MAX_ORCHESTRATOR_QUERY_BYTES: usize = 16_384;
 const ORCHESTRATOR_TIMEOUT_SECS: u64 = 120;
@@ -3897,6 +3898,91 @@ enum ConsultationOutcome {
     },
 }
 
+fn should_check_failure(error: Option<&str>, had_progress: bool) -> bool {
+    let Some(raw) = error.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+
+    // Never auto-check explicit permission, sandbox, policy, security,
+    // auth, configuration, startup, or stop/adjustment errors.
+    const NON_RECOVERABLE: &[&str] = &[
+        "permission denied",
+        "permission expired",
+        "reviewed antigravity file link",
+        "outside the sandbox",
+        "single file target",
+        "unique allow once",
+        "waiting for permission",
+        "read-only consultation",
+        "headless sessions cannot request approval",
+        "disallowed control or formatting characters",
+        "antigravity blocked ",
+        "needs sign-in",
+        "needs a fresh login",
+        "authentication_failed",
+        "invalid api key",
+        "invalid_api_key",
+        "does not support the selected",
+        "did not apply the selected",
+        "does not offer",
+        "must support acp",
+        "unsupported agent mode",
+        "unsupported thinking level",
+        "invalid model id",
+        "not a chat agent",
+        "agent changed or became unavailable",
+        "missing workspace",
+        "utf-8 workspace",
+        "missing antigravity session",
+        "could not complete initialize",
+        "could not complete session/",
+        "stopped before accepting this adjustment",
+        "task stopped",
+        "could not resume the worker",
+        "could not safely continue after review",
+        "routing response too long",
+        "orchestrator review instructions too long",
+    ];
+    if NON_RECOVERABLE.iter().any(|p| lower.contains(p)) {
+        return false;
+    }
+
+    // Ambiguous turn/tool completion or silence-timeout failures where
+    // work may already be completed or partially completed on disk.
+    const ALWAYS_CHECKABLE: &[&str] = &[
+        "could not verify the target of this antigravity tool request",
+        "exceeded the 8 kib review limit",
+        "antigravity acp failed during the turn",
+        "antigravity stopped before completing the turn",
+        "antigravity returned an empty response",
+        "antigravity reported an executor failure",
+        "too many active antigravity tools",
+        "antigravity timed out after ",
+        "agent timed out after ",
+        "agent did not exit after ",
+    ];
+    if ALWAYS_CHECKABLE.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+
+    // Generic transport drops or non-zero exits qualify only when the pass
+    // had already recorded tool activity or streamed partial output.
+    if !had_progress {
+        return false;
+    }
+    const PROGRESS_CHECKABLE: &[&str] = &[
+        "antigravity acp closed unexpectedly",
+        "antigravity stopped reading acp messages",
+        "codex app server closed before the reply finished",
+        "agent exited without an answer",
+        "agent exited (",
+        "agent reported a failure",
+        "antigravity failed.",
+    ];
+    PROGRESS_CHECKABLE.iter().any(|p| lower.contains(p))
+}
+
 fn spawn_task(
     s: Arc<AppState>,
     id: Uuid,
@@ -3948,6 +4034,7 @@ fn spawn_task(
         let mut latest_turn_instructions = turn_instructions.clone();
         let mut latest_parallel_context = parallel_context.clone();
         let mut latest_assume_intent = assume_intent;
+        let mut failure_checks: u8 = 0;
         let mut next = Some((reply, PassKind::Initial, rx, input));
         while let Some((mut message, kind, rx, updates)) = next.take() {
             // Different profiles can have different privileges. Recompute on each
@@ -5143,7 +5230,8 @@ fn spawn_task(
                         && s.store
                             .reply_tail(message)
                             .is_ok_and(|tail| needs_user_response(&tail))));
-            if next.is_none()
+            let had_progress = has_content || activity_history.total_steps() > 0;
+            let normal_check = next.is_none()
                 && !is_check
                 && task_id.is_some()
                 && status == ReplyStatus::Completed
@@ -5152,13 +5240,41 @@ fn spawn_task(
                 && !waiting_for_user
                 && armed_clarification.is_none()
                 && current_chat.as_ref().is_some_and(|c| c.completion_check)
-                && installed(&s, &orchestrator_target).is_ok_and(|now| now == orchestrator_launcher)
-            {
-                match s
-                    .store
-                    .begin_completion_check_with_target(message, Some(&orchestrator_target))
-                {
+                && installed(&s, &orchestrator_target)
+                    .is_ok_and(|now| now == orchestrator_launcher);
+            let failure_check = !normal_check
+                && next.is_none()
+                && !is_check
+                && task_id.is_some()
+                && status == ReplyStatus::Failed
+                && run.cancel.is_some()
+                && limit_info.is_none()
+                && failure_checks < MAX_FAILURE_CHECKS
+                && (failure_checks == 0 || had_progress)
+                && should_check_failure(error.as_deref(), had_progress)
+                && current_chat.as_ref().is_some_and(|c| c.completion_check)
+                && installed(&s, &orchestrator_target)
+                    .is_ok_and(|now| now == orchestrator_launcher)
+                && s.target_limits.active_for(&orchestrator_target).is_none();
+            if normal_check || failure_check {
+                let begin = if failure_check {
+                    let failure_err = error
+                        .as_deref()
+                        .unwrap_or("The subagent pass failed unexpectedly.");
+                    s.store.begin_failure_check_with_target(
+                        message,
+                        failure_err,
+                        Some(&orchestrator_target),
+                    )
+                } else {
+                    s.store
+                        .begin_completion_check_with_target(message, Some(&orchestrator_target))
+                };
+                match begin {
                     Ok((check, tail)) => {
+                        if failure_check {
+                            failure_checks += 1;
+                        }
                         let (tx, rx) = oneshot::channel();
                         run.cancel = Some(tx);
                         run.checking = true;
@@ -5195,15 +5311,42 @@ fn spawn_task(
                             .store
                             .context_before_budget(id, task_id, latest_history_before, 4096)
                             .unwrap_or_default();
-                        let followup = cli::completion_check_prompt_with_targets(
-                            &recent_context,
-                            &latest_request_text,
-                            &latest_parallel_context,
-                            &tail,
-                            separate_reviewer,
-                            marker.as_deref(),
-                            check_targets_hint.as_deref(),
-                        );
+                        let followup = if failure_check {
+                            let failure_err = error
+                                .as_deref()
+                                .unwrap_or("The subagent pass failed unexpectedly.");
+                            let activity_summary = activity_history.failure_summary();
+                            s.push_log(
+                                "orchestrator",
+                                "info",
+                                format!(
+                                    "Scheduled post-failure check on task {} ({failure_checks}/{MAX_FAILURE_CHECKS}) after: {}",
+                                    &task_id.unwrap().to_string()[..6],
+                                    failure_err.chars().take(120).collect::<String>()
+                                ),
+                            );
+                            cli::failure_check_prompt(&cli::FailureCheckContext {
+                                recent_context: &recent_context,
+                                task_request: &latest_request_text,
+                                parallel_context: &latest_parallel_context,
+                                failure_error: failure_err,
+                                activity_summary: activity_summary.as_deref(),
+                                previous_response: &tail,
+                                separate_reviewer,
+                                send_back_marker: marker.as_deref(),
+                                targets_hint: check_targets_hint.as_deref(),
+                            })
+                        } else {
+                            cli::completion_check_prompt_with_targets(
+                                &recent_context,
+                                &latest_request_text,
+                                &latest_parallel_context,
+                                &tail,
+                                separate_reviewer,
+                                marker.as_deref(),
+                                check_targets_hint.as_deref(),
+                            )
+                        };
                         next = Some((
                             check,
                             PassKind::Check {
@@ -10384,6 +10527,344 @@ esac"#;
             assert_eq!(rec.status, ReplyStatus::Completed);
             assert_eq!(rec.text.trim(), "flaky-recovered");
             assert!(state.target_limits.active_for(&flaky_target).is_none());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn classifies_checkable_vs_non_recoverable_failures() {
+            // Always checkable mid-run tool/ACP/timeout failures (even with no prior output).
+            for err in [
+                "ACE could not verify the target of this Antigravity tool request.",
+                "ACE blocked the Antigravity command because it exceeded the 8 KiB review limit.",
+                "Antigravity ACP failed during the turn.",
+                "Antigravity stopped before completing the turn.",
+                "Antigravity returned an empty response.",
+                "Antigravity reported an executor failure.",
+                "Antigravity timed out after 300s of silence",
+                "Agent timed out after five minutes of silence",
+                "Agent did not exit after 300s of silence",
+            ] {
+                assert!(
+                    should_check_failure(Some(err), false),
+                    "expected checkable without progress: {err}"
+                );
+                assert!(
+                    should_check_failure(Some(err), true),
+                    "expected checkable with progress: {err}"
+                );
+            }
+
+            // Generic drops / non-zero exits require prior progress so broken binaries don't loop.
+            for err in [
+                "Antigravity ACP closed unexpectedly. Check agy acp and sign-in on the host.",
+                "Codex app server closed before the reply finished",
+                "Agent exited without an answer. Check its login and model.",
+                "Agent exited (exit status: 1). broken pipe",
+                "Agent reported a failure",
+            ] {
+                assert!(
+                    !should_check_failure(Some(err), false),
+                    "must require progress: {err}"
+                );
+                assert!(
+                    should_check_failure(Some(err), true),
+                    "expected checkable after progress: {err}"
+                );
+            }
+
+            // Permission, sandbox, security, auth, config, and stop failures must NEVER auto-check.
+            for err in [
+                "Antigravity permission denied.",
+                "Antigravity permission expired without approval.",
+                "ACE could no longer verify the reviewed Antigravity file link.",
+                "Antigravity blocked a terminal command outside the sandbox.",
+                "ACE blocked the Antigravity request because it could not verify a single file target.",
+                "ACE blocked the Antigravity request because it contained disallowed control or formatting characters.",
+                "Antigravity did not offer a unique Allow once option for this tool.",
+                "Antigravity blocked a terminal command. The selected permissions require approval. Headless sessions cannot request approval.",
+                "Tool permissions are disabled during read-only consultation.",
+                "Antigravity needs sign-in on the host.",
+                "Claude Code needs a fresh login on the host.",
+                "Antigravity ACP does not support the selected model (bad) on this host.",
+                "Antigravity could not complete session/new. Check agy acp, sign-in and the selected options.",
+                "The agent stopped before accepting this adjustment.",
+            ] {
+                assert!(
+                    !should_check_failure(Some(err), false),
+                    "must NOT check without progress: {err}"
+                );
+                assert!(
+                    !should_check_failure(Some(err), true),
+                    "must NOT check even with progress: {err}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn post_failure_completion_check_can_report_success_or_continue_and_stays_bounded() {
+            let dir = std::env::temp_dir().join(format!("ace-fail-check-{}", Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let state =
+                AppState::initialize(&dir.join("test.db"), 0, dir.display().to_string(), None)
+                    .unwrap();
+            state.providers.lock().clear();
+
+            let check_dump = dir.join("failure-check-prompt.txt");
+            let cont_flag = dir.join("cont-ran");
+
+            let orch_script = format!(
+                r#"prompt=""
+                for arg in "$@"; do prompt="$arg"; done
+                case "$prompt" in
+                    *"ACE failure check:"*)
+                        printf '%s' "$prompt" > '{dump}'
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_ORCH_CONTINUE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        case "$prompt" in
+                            *"Latest user request:"*"Already succeeded on disk"*"Failed subagent error:"*)
+                                echo "Verified complete — all requested artifacts already exist and passed checks." ;;
+                            *"Latest user request:"*"Resume remaining step"*"Failed subagent error:"*)
+                                printf '%s\nWrite specs.json via write_file and finish verification.\n' "$marker" ;;
+                            *"Latest user request:"*"Bounded repeated failure"*"Failed subagent error:"*)
+                                printf '%s\nTry resuming once.\n' "$marker" ;;
+                            *)
+                                echo "Checked failure: manual action needed." ;;
+                        esac ;;
+                    *"ACE completion check:"*)
+                        echo "Verified complete — resumed pass passed all checks." ;;
+                    *"user message:"*"Already succeeded on disk"*|*"User message:"*"Already succeeded on disk"*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {{"target":{{"launcher":"worker_done"}}}}\n' "$marker" ;;
+                    *"user message:"*"Resume remaining step"*|*"User message:"*"Resume remaining step"*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {{"target":{{"launcher":"worker_recover"}}}}\n' "$marker" ;;
+                    *"user message:"*"Bounded repeated failure"*|*"User message:"*"Bounded repeated failure"*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {{"target":{{"launcher":"worker_always_fails"}}}}\n' "$marker" ;;
+                    *"user message:"*"Sandbox denial must stop"*|*"User message:"*"Sandbox denial must stop"*)
+                        marker=$(printf '%s\n' "$prompt" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' | head -n 1)
+                        printf '%s {{"target":{{"launcher":"worker_denied"}}}}\n' "$marker" ;;
+                    *) echo "orch-ok" ;;
+                esac"#,
+                dump = check_dump.display(),
+            );
+
+            // Worker 1: writes partial progress then exits non-zero (simulating mid-run tool/turn drop).
+            let worker_done_script = r#"echo "Wrote all 11 crates before tool drop."
+                echo "ACE could not verify the target of this Antigravity tool request." >&2
+                exit 1"#;
+
+            // Worker 2: fails on first pass with partial output, succeeds when resumed with orchestrator instructions.
+            let worker_recover_script = format!(
+                r#"prompt=""
+                for arg in "$@"; do prompt="$arg"; done
+                case "$prompt" in
+                    *"Write specs.json via write_file"*)
+                        : > '{flag}'
+                        echo "Wrote specs.json via write_file and verified all 11 crates."
+                        exit 0 ;;
+                    *)
+                        echo "Authored 11 crates."
+                        echo "ACE blocked the Antigravity command because it exceeded the 8 KiB review limit." >&2
+                        exit 1 ;;
+                esac"#,
+                flag = cont_flag.display(),
+            );
+
+            // Worker 3: fails with progress on pass 1, then fails immediately with zero output on continuation.
+            let worker_always_fails_script = r#"prompt=""
+                for arg in "$@"; do prompt="$arg"; done
+                case "$prompt" in
+                    *"Try resuming once."*)
+                        echo "Agent timed out after 300s of silence" >&2
+                        exit 1 ;;
+                    *)
+                        echo "Partial work before failure."
+                        echo "Agent timed out after 300s of silence" >&2
+                        exit 1 ;;
+                esac"#;
+
+            // Worker 4: fails with an explicit sandbox/permission denial (must NOT trigger post-failure check).
+            let worker_denied_script = r#"echo "Partial progress."
+                echo "Antigravity blocked a terminal command outside the sandbox." >&2
+                exit 1"#;
+
+            for (id, script) in [
+                ("orch", orch_script.as_str()),
+                ("worker_done", worker_done_script),
+                ("worker_recover", worker_recover_script.as_str()),
+                ("worker_always_fails", worker_always_fails_script),
+                ("worker_denied", worker_denied_script),
+            ] {
+                let launcher: cli::Launcher = serde_json::from_value(json!({
+                    "provider": "custom",
+                    "label": id,
+                    "command": ["/bin/sh", "-c", script, id]
+                }))
+                .unwrap();
+                state.launchers.lock().insert(id.into(), launcher);
+            }
+
+            let orch_target: ChatTarget =
+                serde_json::from_value(json!({"provider":"custom","launcher":"orch"})).unwrap();
+            let chat = create(
+                State(state.clone()),
+                Json(
+                    serde_json::from_value(json!({
+                        "workspace_id": state.scratch_id,
+                        "provider": "custom",
+                        "launcher": "orch",
+                        "completion_check": true
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap()
+            .0;
+
+            // 1. Failure check inspects state and reports success without redoing work.
+            let req1 = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req1,
+                    text: "Already succeeded on disk".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, chat.id).await;
+            let turn1: Vec<_> = msgs.iter().filter(|m| m.request_id == req1).collect();
+            assert!(turn1.iter().any(|m| {
+                m.role == "assistant"
+                    && m.status == ReplyStatus::Failed
+                    && m.error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("could not verify the target"))
+            }));
+            assert!(turn1.iter().any(|m| {
+                m.role == "check"
+                    && m.status == ReplyStatus::Completed
+                    && m.text.contains("Verified complete")
+            }));
+            assert_eq!(
+                find(&state, chat.id).unwrap().attention,
+                Some(ace_protocol::ChatAttention::Unread)
+            );
+            let dumped = std::fs::read_to_string(&check_dump).unwrap();
+            assert!(dumped.contains("ACE failure check:"));
+            assert!(dumped.contains("Wrote all 11 crates before tool drop."));
+
+            // 2. Failure check sees remaining work and sends subagent back to continue cleanly.
+            let req2 = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req2,
+                    text: "Resume remaining step".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, chat.id).await;
+            let turn2: Vec<_> = msgs.iter().filter(|m| m.request_id == req2).collect();
+            assert!(cont_flag.exists(), "continuation pass should have run");
+            assert!(
+                turn2
+                    .iter()
+                    .any(|m| { m.role == "assistant" && m.status == ReplyStatus::Failed })
+            );
+            assert!(turn2.iter().any(|m| {
+                m.role == "check"
+                    && m.text
+                        .contains("Orchestrator sent subagent back to continue")
+            }));
+            assert!(turn2.iter().any(|m| {
+                m.role == "assistant"
+                    && m.status == ReplyStatus::Completed
+                    && m.text.contains("Wrote specs.json via write_file")
+            }));
+            assert_eq!(
+                find(&state, chat.id).unwrap().attention,
+                Some(ace_protocol::ChatAttention::Unread)
+            );
+
+            // 3. Repeated failure with zero progress on the resumed pass stops immediately without looping.
+            let req3 = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req3,
+                    text: "Bounded repeated failure".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, chat.id).await;
+            let turn3: Vec<_> = msgs.iter().filter(|m| m.request_id == req3).collect();
+            assert_eq!(turn3.iter().filter(|m| m.role == "check").count(), 1);
+            assert_eq!(
+                turn3
+                    .iter()
+                    .filter(|m| m.role == "assistant" && m.status == ReplyStatus::Failed)
+                    .count(),
+                2
+            );
+            assert_eq!(
+                find(&state, chat.id).unwrap().attention,
+                Some(ace_protocol::ChatAttention::Error)
+            );
+
+            // 4. Hard permission/sandbox denial NEVER launches a post-failure check.
+            let req4 = Uuid::new_v4();
+            dispatch_turn(
+                state.clone(),
+                chat.id,
+                Send {
+                    workspace_id: None,
+                    target: orch_target.clone(),
+                    request_id: req4,
+                    text: "Sandbox denial must stop".into(),
+                    answer_to: None,
+                    dictated: false,
+                    task_id: None,
+                    new_task: false,
+                    replace_message_id: None,
+                },
+            )
+            .unwrap();
+            let msgs = wait_idle(&state, chat.id).await;
+            let turn4: Vec<_> = msgs.iter().filter(|m| m.request_id == req4).collect();
+            assert_eq!(turn4.iter().filter(|m| m.role == "check").count(), 0);
+            assert_eq!(
+                turn4
+                    .iter()
+                    .filter(|m| m.role == "assistant" && m.status == ReplyStatus::Failed)
+                    .count(),
+                1
+            );
 
             let _ = std::fs::remove_dir_all(&dir);
         }

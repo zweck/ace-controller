@@ -1388,6 +1388,39 @@ impl AceStore {
         Ok((check, tail))
     }
 
+    /// Transition directly from a failed subagent pass to its post-failure
+    /// completion check. Records the failure on the worker message without
+    /// setting unresolved error attention while recovery/verification runs.
+    pub fn begin_failure_check_with_target(
+        &self,
+        reply: i64,
+        error: &str,
+        check_target: Option<&ChatTarget>,
+    ) -> Result<(i64, String)> {
+        let mut db = self.conn.lock();
+        let tx = db.transaction()?;
+        let (tail, truncated): (String, bool) = tx.query_row(
+            "UPDATE messages SET status='failed', error=?1 WHERE id=?2 AND status='running' AND role='assistant'
+             RETURNING substr(body,-4096), length(body)>4096",
+            params![error, reply],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let target_override = check_target.map(serde_json::to_string).transpose()?;
+        tx.execute(
+            "INSERT INTO messages(chat_id,role,target,status,created_at,request_id)
+            SELECT chat_id,'check',coalesce(?1, target),'running',?2,request_id FROM messages WHERE id=?3",
+            params![target_override, Utc::now().to_rfc3339(), reply],
+        )?;
+        let check = tx.last_insert_rowid();
+        tx.commit()?;
+        let tail = if truncated {
+            tail
+        } else {
+            concise_reply(&tail).into_owned()
+        };
+        Ok((check, tail))
+    }
+
     /// Record an orchestrator answer for a subagent's running question/blocker
     /// and atomically open the next running subagent pass on the same `task_id`.
     pub fn continue_task_with_orchestrator(
@@ -2008,7 +2041,7 @@ impl AceStore {
             LEFT JOIN messages o ON o.chat_id=a.chat_id AND o.request_id=a.request_id AND o.role='orchestrator' AND o.status='completed' AND o.id<?3
             LEFT JOIN chat_assignments t ON t.reply_id=a.id
             WHERE a.chat_id=?1 AND a.id<?3 AND a.role='assistant'
-            AND (a.status='completed' OR (t.task_id=?2 AND a.status IN ('adjusted','interrupted','failed','stopped')))
+            AND (a.status='completed' OR (a.status='failed' AND c.status='completed') OR (t.task_id=?2 AND a.status IN ('adjusted','interrupted','failed','stopped')))
             AND (?2 IS NULL OR t.task_id=?2 OR (a.id < (
                 SELECT min(coalesce(part.root_reply,own.reply_id)) FROM chat_assignments own
                 LEFT JOIN chat_parts part ON part.reply_id=own.reply_id WHERE own.chat_id=?1 AND own.task_id=?2
@@ -4779,5 +4812,117 @@ mod tests {
         assert_eq!(switched.target, cheap);
         assert_eq!(switched.task_id, Some(task_b));
         assert_eq!(switched.status, ReplyStatus::Running);
+    }
+
+    #[test]
+    fn failure_check_records_failed_pass_keeps_attention_clean_and_supports_report_or_continue() {
+        let db = AceStore::open_in_memory().unwrap();
+        let c = thread(&db);
+        let orch = c.target.clone();
+        let worker = ChatTarget {
+            provider: Provider::Antigravity,
+            model: Some("gemini-4-neon-xhigh".into()),
+            options: ace_protocol::ChatOptions {
+                mode: Some("full-access".into()),
+                ..Default::default()
+            },
+        };
+
+        // 1. Failed pass -> post-failure check confirms work actually succeeded on disk.
+        let req1 = Uuid::new_v4();
+        let root1 = db.start_turn(c.id, &orch, req1, "Build 11 crates").unwrap();
+        let task1 = Uuid::new_v4();
+        let [reply1] = db
+            .delegate_turn_with_targets(
+                c.id,
+                root1,
+                &[(task1, "Build 11 crates", Some(&worker))],
+                None,
+            )
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (check1, tail1) = db
+            .begin_failure_check_with_target(
+                reply1,
+                "ACE could not verify the target of this Antigravity tool request.",
+                Some(&orch),
+            )
+            .unwrap();
+        assert!(tail1.is_empty());
+        // Cannot launch a duplicate check on the same failed reply.
+        assert!(
+            db.begin_failure_check_with_target(reply1, "again", Some(&orch))
+                .is_err()
+        );
+        // No unresolved Error attention while recovery check is running.
+        assert_ne!(
+            db.chat(c.id).unwrap().unwrap().attention,
+            Some(ace_protocol::ChatAttention::Error)
+        );
+        db.append_reply(
+            check1,
+            "Verified complete — all 11 crates exist and pass tests.",
+        )
+        .unwrap();
+        db.finish_reply(check1, ReplyStatus::Completed, None)
+            .unwrap();
+        assert_eq!(
+            db.chat(c.id).unwrap().unwrap().attention,
+            Some(ace_protocol::ChatAttention::Unread)
+        );
+        let msgs = db.messages(c.id, None).unwrap();
+        let failed = msgs.iter().find(|m| m.id == reply1).unwrap();
+        assert_eq!(failed.status, ReplyStatus::Failed);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("ACE could not verify the target of this Antigravity tool request.")
+        );
+        let checked = msgs.iter().find(|m| m.id == check1).unwrap();
+        assert_eq!(checked.role, "check");
+        assert_eq!(checked.status, ReplyStatus::Completed);
+        // Main-chat history sees the completed check even though the worker pass failed.
+        let main_ctx = db.context(c.id).unwrap();
+        assert!(main_ctx.contains("Build 11 crates"), "{main_ctx}");
+        assert!(
+            main_ctx.contains("Verified complete — all 11 crates exist and pass tests."),
+            "{main_ctx}"
+        );
+
+        // 2. Failed pass -> post-failure check sends worker back to continue cleanly.
+        let req2 = Uuid::new_v4();
+        let root2 = db.start_turn(c.id, &orch, req2, "Run Wave 2").unwrap();
+        let task2 = Uuid::new_v4();
+        let [reply2] = db
+            .delegate_turn_with_targets(c.id, root2, &[(task2, "Run Wave 2", Some(&worker))], None)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        db.append_reply(reply2, "Wrote 10 crates").unwrap();
+        let (check2, tail2) = db
+            .begin_failure_check_with_target(
+                reply2,
+                "Antigravity timed out after 300s of silence",
+                Some(&orch),
+            )
+            .unwrap();
+        assert_eq!(tail2, "Wrote 10 crates");
+        let cont_reply = db
+            .continue_task_after_check(
+                c.id,
+                check2,
+                task2,
+                &worker,
+                "Orchestrator sent subagent back to continue:\n\nWrite crate 11 and verify.",
+            )
+            .unwrap();
+        let msgs = db.messages(c.id, None).unwrap();
+        let resumed = msgs.iter().find(|m| m.id == cont_reply).unwrap();
+        assert_eq!(resumed.role, "assistant");
+        assert_eq!(resumed.status, ReplyStatus::Running);
+        assert_eq!(resumed.task_id, Some(task2));
+        let task_ctx = db.context_before(c.id, Some(task2), check2).unwrap();
+        assert!(task_ctx.contains("Wrote 10 crates"), "{task_ctx}");
+        assert!(task_ctx.contains("[Work failed."), "{task_ctx}");
     }
 }

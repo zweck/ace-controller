@@ -133,6 +133,45 @@ impl History {
         )
     }
 
+    pub fn total_steps(&self) -> usize {
+        self.omitted + self.steps.len()
+    }
+
+    pub fn failure_summary(&self) -> Option<String> {
+        let total = self.total_steps();
+        if total == 0 {
+            return None;
+        }
+        let last = self.steps.back()?;
+        let state = if last.step.failed {
+            "failed"
+        } else if last.step.activity.finished {
+            "completed"
+        } else {
+            "still in progress"
+        };
+        let name = last
+            .step
+            .name
+            .as_deref()
+            .unwrap_or(match last.step.activity.action {
+                TaskAction::Command => "command",
+                TaskAction::EditFiles => "file edit",
+                TaskAction::ReadFiles => "file read",
+                TaskAction::SearchFiles => "file search",
+                TaskAction::SearchWeb => "web search",
+                TaskAction::Thinking => "thinking",
+                TaskAction::ConsultParent => "orchestrator query",
+                TaskAction::WaitApproval => "approval",
+                TaskAction::GenerateImage => "image generation",
+                TaskAction::ViewImage => "image inspection",
+                TaskAction::Tool => "tool",
+            });
+        Some(format!(
+            "{total} tool step(s) recorded before failure; last step: {name} ({state})."
+        ))
+    }
+
     fn snapshot(&mut self) -> TaskProgress {
         self.revision += 1;
         TaskProgress {
@@ -420,5 +459,42 @@ mod tests {
             assert!(result.steps[0].activity.finished);
             assert!(!json!(result).to_string().contains("private"));
         }
+    }
+
+    #[test]
+    fn failure_summary_reports_public_step_count_and_last_state_only() {
+        let mut history = History::default();
+        assert_eq!(history.total_steps(), 0);
+        assert!(history.failure_summary().is_none());
+
+        history.record(Event::new(
+            TaskAction::EditFiles,
+            true,
+            &json!("e1"),
+            Some("write_file"),
+        ));
+        let mut cmd = Event::new(
+            TaskAction::Command,
+            false,
+            &json!("c1"),
+            Some("run_command"),
+        );
+        history.record(cmd);
+        assert_eq!(history.total_steps(), 2);
+        assert_eq!(
+            history.failure_summary().as_deref(),
+            Some(
+                "2 tool step(s) recorded before failure; last step: run_command (still in progress)."
+            )
+        );
+
+        cmd = Event::new(TaskAction::Command, true, &json!("c1"), Some("run_command"));
+        cmd.step.failed = true;
+        history.record(cmd);
+        assert_eq!(history.total_steps(), 2);
+        assert_eq!(
+            history.failure_summary().as_deref(),
+            Some("2 tool step(s) recorded before failure; last step: run_command (failed).")
+        );
     }
 }
