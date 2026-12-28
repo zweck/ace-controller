@@ -1,6 +1,7 @@
 import { sharedWeb, deviceLabel, storage as localStorage } from "./web-link.js";
 import { permissionQueue } from "./permissions.js";
 import { openBrowserHandoff } from "./browser-handoff.js";
+import { openScreenHandoff, handoffSettings, syncHostHandoffBanner } from "./screen-handoff.js";
 import { localDashboard, pairedSession, pwaSettings, secureWeb, webDeviceLabel } from "./pwa.js";
 import { closeDrawer } from "./drawer.js";
 import { openComposerSheet, closeComposerSheet, isComposerSheetOpen, closePanel } from "./panel.js";
@@ -32,6 +33,7 @@ import {
   archivedChatsQuery,
   totalArchivedChats,
   setSpaces,
+  setWorkspaceUnread,
   initSpaces,
   onSpaceChange,
   workspaceGroups,
@@ -44,7 +46,14 @@ import { runWorkspaceScript } from "./terminal.js";
 import markdownIt from "./vendor/markdown-it.min.js";
 import { icon } from "./icons.js";
 import { checkFile, chunkSize, decodeBase64Bytes, downloadFile, fileChunks, fileSize } from "./downloads.js";
-import { htmlFrame, scriptMode, scriptedFrame } from "./html-preview.js";
+import {
+  htmlFrame,
+  inlineHtmlImages,
+  resolveHtmlImages,
+  scriptMode,
+  scriptedFrame,
+  unwrapApiMediaPath,
+} from "./html-preview.js";
 import {
   buildArchiveTailPreview,
   buildPdfViewer,
@@ -70,7 +79,7 @@ const input = $("draft"),
   scroll = $("scrollback");
 
 const IMG_EXT = /\.(?:png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i;
-const HTML_EXT = /\.html?$/i;
+const HTML_EXT = /\.x?html?$/i;
 const VID_EXT = /\.(?:mp4|m4v|webm|mov|ogv)$/i;
 const AUD_EXT = /\.(?:mp3|wav|ogg|opus|m4a|m4b|flac|aac|weba)$/i;
 const MAX_MEDIA_CACHE_ITEMS = 32;
@@ -858,7 +867,7 @@ async function uploadSelectedFiles(fileList) {
 }
 
 export async function api(path, body, method = body ? "POST" : "GET", opts = {}) {
-  if (direct && /^(chats|schedules|loop-configs|workspaces|profiles|folders|catalog|uploads|providers\/|media\?)/.test(path)) {
+  if (direct && /^(chats|handoff|schedules|loop-configs|workspaces|profiles|folders|catalog|uploads|providers\/|media\?)/.test(path)) {
     const result = await peerCall(path, body, method, opts);
     if (result.status >= 400) throw Object.assign(Error(result.body?.error || "Chat request failed"), { detail: result.body });
     return result.body;
@@ -965,6 +974,7 @@ export async function devices() {
     return;
   }
   pwaSettings(api, copyButton);
+  handoffSettings(api);
   $("invite").hidden = false;
   $("deviceIssue").textContent = "";
   const invite = async (path) => {
@@ -1368,11 +1378,16 @@ function renderLiveApprovalCard(approval, { inTaskPanel = false } = {}) {
   card.dataset.taskId = approval.task_id;
   card.dataset.sig = `${approval.id}|${busyDecision}|${inTaskPanel ? 1 : 0}|${live ? 1 : 0}`;
 
+  const isScreenHandoff = approval.handoff_kind === "screen";
+  const hasRealTask = approval.task_id && approval.task_id !== "00000000-0000-0000-0000-000000000000";
   const head = text("div", "", "subagent-approval-head");
   const tag = text("span", "", "subagent-approval-tag");
-  tag.append(text("span", "", "needs-input-dot"), text("span", approval.browser_handoff ? "Task paused" : "Subagent approval"));
+  tag.append(
+    text("span", "", "needs-input-dot"),
+    text("span", isScreenHandoff ? "Screen handoff" : approval.browser_handoff ? "Task paused" : "Subagent approval"),
+  );
   head.append(tag);
-  if (!inTaskPanel) {
+  if (!inTaskPanel && hasRealTask) {
     const openBtn = text("button", "Open task", "subagent-approval-open");
     openBtn.type = "button";
     openBtn.onclick = () => openTask({ chat_id: approval.chat_id, task_id: approval.task_id });
@@ -1392,6 +1407,23 @@ function renderLiveApprovalCard(approval, { inTaskPanel = false } = {}) {
   }
   if (approval.orchestrator_note) {
     card.append(text("p", "Main agent: " + approval.orchestrator_note, "subagent-approval-orch"));
+  }
+
+  if (isScreenHandoff) {
+    const actions = text("div", "", "subagent-approval-actions");
+    const take = text("button", "Take control", "genui-btn genui-primary");
+    const cancel = text("button", "Cancel handoff", "genui-btn");
+    take.type = cancel.type = "button";
+    take.disabled = cancel.disabled = !live || !!busyDecision;
+    take.onclick = (event) => {
+      if (event.isTrusted) openScreenHandoff(approval, api, notice);
+    };
+    cancel.onclick = (event) => {
+      if (event.isTrusted) decideSubagentApproval(approval, "deny");
+    };
+    actions.append(take, cancel);
+    card.append(actions);
+    return card;
   }
 
   if (approval.browser_handoff) {
@@ -3564,7 +3596,11 @@ async function handleVoiceFinishedPass(evt) {
   // - If assistant reply was already streamed & check is green, just let the assistant stream finish naturally.
   // - If check failed, warned, or assistant had no spoken text, speak the check message too!
   if (evt.is_check) {
-    const checkGreen = evt.status === "completed" && finishedMsg && isGreenCheck(finishedMsg);
+    const checkGreen =
+      evt.status === "completed" &&
+      evt.failure_verdict !== "confirmed_failure" &&
+      finishedMsg &&
+      isGreenCheck(finishedMsg);
     const alreadySpokeAssistant = !!activeFeeder && activeFeeder.pushedCount > 0;
     if (!alreadySpokeAssistant || !checkGreen) {
       const checkText =
@@ -3749,12 +3785,12 @@ function fileDialog(name, filePath = "") {
   document.body.append(dialog);
   dialog.showModal();
 
-  function showHtml(source) {
+  function showHtml(source, resolveImage = null) {
     preview.textContent = source;
     preview.hidden = false;
-    let frame, hasScripts;
+    let frame, hasScripts, localImages = [], externalImages = 0;
     try {
-      ({ frame, hasScripts } = htmlFrame(source));
+      ({ frame, hasScripts, localImages, externalImages } = htmlFrame(source));
     } catch {
       status.textContent = "Preview unavailable. Showing source.";
       return;
@@ -3765,18 +3801,28 @@ function fileDialog(name, filePath = "") {
     modes.setAttribute("aria-label", "HTML view");
     const render = text("button", "Preview");
     const code = text("button", "Source");
-    const caption = text("small", "Offline · Scripts off");
+    let resolvedSource = source;
+    let nativeFallbackSource = source;
+    let imagesLoading = false;
+    let imagesPromise = null;
+    const idleCaption = () => imagesLoading
+      ? "Offline · Loading images…"
+      : externalImages
+        ? "Offline · Scripts off · External images blocked"
+        : "Offline · Scripts off";
+    const caption = text("small", idleCaption());
     const controls = text("div", "", "html-scripts");
     const hint = text("span", "Only run scripts you trust.");
     const run = text("button", "", "btn");
     run.type = "button";
     let session;
+    let starting = false;
     const stop = () => {
       session?.abort();
       session = null;
       frame.hidden = false;
       run.innerHTML = icon("play") + "<span>Run scripts</span>";
-      caption.textContent = "Offline · Scripts off";
+      caption.textContent = idleCaption();
       hint.textContent = "Only run scripts you trust.";
     };
     const showSource = active => {
@@ -3786,22 +3832,58 @@ function fileDialog(name, filePath = "") {
       render.setAttribute("aria-pressed", String(!active));
       code.setAttribute("aria-pressed", String(active));
     };
+    if (resolveImage && localImages.length) {
+      imagesLoading = true;
+      caption.textContent = idleCaption();
+      imagesPromise = resolveHtmlImages(localImages, resolveImage, controller.signal)
+        .then(({ replacements, entries }) => {
+          if (controller.signal.aborted || !dialog.open) return;
+          if (replacements.size) {
+            const next = htmlFrame(source, replacements).frame;
+            next.hidden = frame.hidden;
+            frame.replaceWith(next);
+            frame = next;
+            resolvedSource = inlineHtmlImages(source, replacements);
+            nativeFallbackSource = resolvedSource;
+            if (resolvedSource.length > 4 * 1024 * 1024) {
+              const small = new Map();
+              let budget = Math.max(0, 3_800_000 - source.length);
+              for (const entry of entries) {
+                if (entry.dataUrl.length > budget) continue;
+                small.set(entry.ref, entry.dataUrl);
+                budget -= entry.dataUrl.length;
+              }
+              nativeFallbackSource = small.size ? inlineHtmlImages(source, small) : source;
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          imagesLoading = false;
+          imagesPromise = null;
+          if (!controller.signal.aborted && dialog.open && !session) {
+            caption.textContent = idleCaption();
+          }
+        });
+    }
     if (hasScripts) {
       stop();
       const failed = () => {
         stop();
         hint.textContent = "Couldn’t start scripts.";
       };
-      run.onclick = () => {
-        if (session) return stop();
+      const launchScripts = () => {
         try {
           showSource(false);
           if (scriptMode() === "native") {
-            if (!window.AceNative.showHtmlPreview(source)) failed();
+            const ok = window.AceNative.showHtmlPreview(resolvedSource) ||
+              (nativeFallbackSource !== resolvedSource && window.AceNative.showHtmlPreview(nativeFallbackSource)) ||
+              (resolvedSource !== source && window.AceNative.showHtmlPreview(source));
+            if (!ok) failed();
             return;
           }
           session = new AbortController();
-          const live = scriptedFrame(source, session.signal, failed);
+          const live = scriptedFrame(resolvedSource, session.signal, failed);
           session.signal.onabort = () => live.remove();
           frame.hidden = true;
           frame.after(live);
@@ -3811,6 +3893,18 @@ function fileDialog(name, filePath = "") {
         } catch {
           failed();
         }
+      };
+      run.onclick = () => {
+        if (session) return stop();
+        if (starting) return;
+        if (!imagesPromise) return launchScripts();
+        starting = true;
+        run.disabled = true;
+        imagesPromise.finally(() => {
+          starting = false;
+          run.disabled = false;
+          if (!controller.signal.aborted && dialog.open && !session) launchScripts();
+        });
       };
       controller.signal.addEventListener("abort", () => session?.abort(), { once: true });
       controls.append(hint);
@@ -3916,6 +4010,9 @@ async function openLinkedFile(msg, href) {
   const readPdf = (page, text_only = false) => api("chats/" + msg.chat_id + "/linked-file/pdf", {
     message_id: msg.id, href, page, text_only,
   }, "POST", { signal: controller.signal });
+  const readHtmlAsset = (asset) => api("chats/" + msg.chat_id + "/linked-file/asset", {
+    message_id: msg.id, href, asset,
+  }, "POST", { signal: controller.signal });
 
   const streamAllBytes = async (info, sizeLabel) => {
     const bytes = new Uint8Array(info.size);
@@ -3939,7 +4036,7 @@ async function openLinkedFile(msg, href) {
 
     if (html) {
       if (info.size && info.size <= 256 * 1024) {
-        showHtml(new TextDecoder().decode(decodeBase64Bytes(info.data)));
+        showHtml(new TextDecoder().decode(decodeBase64Bytes(info.data)), readHtmlAsset);
       } else if (info.size > 4 * 1024 * 1024) {
         status.textContent = size + " · HTML previews are limited to 4 MiB.";
       } else if (info.size) {
@@ -3954,7 +4051,7 @@ async function openLinkedFile(msg, href) {
             if (!dialog.open) return;
             load.remove();
             status.textContent = size;
-            showHtml(new TextDecoder().decode(bytes));
+            showHtml(new TextDecoder().decode(bytes), readHtmlAsset);
           } catch (e) {
             if (dialog.open) status.textContent = e.message || "Could not open preview.";
           } finally {
@@ -4172,7 +4269,12 @@ function body(el, msg) {
   if (msg.status === "running") {
     if (!reply) {
       el.classList.add("thinking");
-      el.textContent = msg.role === "check" ? "Checking progress…" : "Thinking…";
+      el.textContent =
+        msg.role === "check"
+          ? msg.failure_verdict === "checking"
+            ? "Checking whether the reported failure was legitimate or a false negative…"
+            : "Checking progress…"
+          : "Thinking…";
     } else {
       el.classList.add("is-streaming");
       el.textContent = reply;
@@ -4180,6 +4282,10 @@ function body(el, msg) {
     return;
   }
   el.innerHTML = renderMarkdownCached(reply);
+  if (msg.role === "check" && msg.failure_verdict) {
+    const verdictBanner = buildFailureVerdictBanner(msg);
+    if (verdictBanner) el.prepend(verdictBanner);
+  }
   if (!reply && msg.status === "completed") el.textContent = "Agent returned without a message.";
   const wsId = (current ? spaceFor(current)?.id : activeSpace()?.id) || null;
 
@@ -4271,7 +4377,28 @@ function body(el, msg) {
       button.type = "button";
       button.setAttribute("aria-haspopup", "dialog");
       button.innerHTML = icon("preview") + "<span>Preview</span>";
-      button.onclick = () => fileDialog("HTML").showHtml(code.textContent);
+      button.onclick = () => {
+        const dlg = fileDialog("HTML");
+        const readSnippetImage = async (asset) => {
+          const raw = unwrapApiMediaPath(asset);
+          try {
+            return await api(mediaQueryFor(raw, wsId) + "&encoding=base64", undefined, "GET", {
+              signal: dlg.controller.signal,
+            });
+          } catch (e) {
+            if (!dlg.controller.signal.aborted && raw.startsWith("/") && !raw.startsWith("//")) {
+              const rel = raw.replace(/^\/+/, "");
+              if (rel) {
+                return api(mediaQueryFor(rel, wsId) + "&encoding=base64", undefined, "GET", {
+                  signal: dlg.controller.signal,
+                });
+              }
+            }
+            throw e;
+          }
+        };
+        dlg.showHtml(code.textContent, readSnippetImage);
+      };
       head.append(button);
     } else if (msg.status === "completed" && /^(?:svg|mermaid|mmd|dot|gv|csv|tsv)$/i.test(lang) && code.textContent.trim()) {
       const button = text("button", "", "preview-code copy");
@@ -4292,29 +4419,47 @@ function body(el, msg) {
     pre.before(head);
   });
   if (msg.status !== "completed") {
-    const issue = text("div", msg.error || "Reply stopped", "issue");
     if (msg.role === "check") {
+      const issue = text("div", msg.error || "Reply stopped", "issue");
+      if (msg.failure_verdict && !hasLaterRecovery(msg)) {
+        const actions = buildFailureActions(msg);
+        if (actions) issue.append(actions);
+      }
       el.append(issue);
       return;
     }
-    const retry = text("button", "Edit & retry", "copy");
-    retry.type = "button";
-    retry.onclick = () => {
-      const request = taskRequest(msg);
-      if (request) {
-        if (dictating) voiceBridge?.stopListening?.();
-        addressTask(request.task_id || null, request.text.slice(0, 120));
-        if (input.value && input.value !== request.text) {
-          notice("There’s already a draft here. Save or send it before retrying.");
-          return;
-        }
-        input.value = request.text;
-        draftChanged(!!request.dictated);
-        input.focus();
-      }
-    };
-    issue.append(retry);
+    const resolution = failureResolutionFor(msg);
+    const rawError = msg.error || "Reply stopped";
+    if (resolution === "checking") {
+      el.append(text("div", "Reported failure (verifying…): " + rawError, "issue is-checking"));
+      return;
+    }
+    if (resolution === "false_negative") {
+      el.append(text("div", "Cleared false negative: " + rawError, "issue is-resolved"));
+      return;
+    }
+    if (resolution === "retried") {
+      el.append(text("div", "Retried after: " + rawError, "issue is-resolved"));
+      return;
+    }
+    if (resolution === "confirmed_failure") {
+      el.append(text("div", "Reported failure: " + rawError, "issue is-superseded"));
+      return;
+    }
+    const issue = text("div", "", "issue");
+    const note = retryExhaustedNote(msg);
+    issue.append(text("span", note ? rawError + " · " + note : rawError, "issue-text"));
+    const actions = buildFailureActions(msg);
+    if (actions) issue.append(actions);
     el.append(issue);
+  } else if (
+    msg.role === "check" &&
+    msg.failure_verdict === "confirmed_failure" &&
+    !msg.needs_input &&
+    !hasLaterRecovery(msg)
+  ) {
+    const actions = buildFailureActions(msg);
+    if (actions) el.append(actions);
   }
 }
 
@@ -4418,10 +4563,140 @@ chatResize.observe(list);
 chatResize.observe(topBar, { box: "border-box" });
 chatResize.observe(composeArea, { box: "border-box" });
 
-const msgSig = (m) => `${m.status}:${m.text.length}:${m.error || ""}:${m.role}`;
+const sameTurnStream = (a, b) =>
+  a.chat_id === b.chat_id && a.request_id === b.request_id && (a.task_id || null) === (b.task_id || null);
+
+function failureResolutionFor(msg) {
+  if (!msg || msg.role === "check" || msg.status !== "failed") return "";
+  let retried = false;
+  let confirmed = false;
+  for (const other of messages) {
+    if (other.id <= msg.id || !sameTurnStream(other, msg)) continue;
+    if (other.role === "check") {
+      if (other.failure_verdict === "checking" && other.status === "running") return "checking";
+      if (other.failure_verdict === "false_negative") return "false_negative";
+      if (other.failure_verdict === "retrying") retried = true;
+      if (other.failure_verdict === "confirmed_failure") confirmed = true;
+    } else if (other.role === "assistant") {
+      retried = true;
+    }
+  }
+  if (retried) return "retried";
+  if (confirmed) return "confirmed_failure";
+  return "";
+}
+
+function hasLaterRecovery(msg) {
+  if (!msg) return false;
+  if (msg.task_id) {
+    return messages.some((o) => o.id > msg.id && o.chat_id === msg.chat_id && o.task_id === msg.task_id && o.role !== "user");
+  }
+  return messages.some((o) => o.id > msg.id && o.chat_id === msg.chat_id && !o.task_id && o.role === "user");
+}
+
+function retryExhaustedNote(msg) {
+  if (!msg || msg.status !== "failed") return "";
+  let retries = 0;
+  for (const other of messages) {
+    if (other.id >= msg.id || !sameTurnStream(other, msg)) continue;
+    if (other.role === "check" && other.failure_verdict === "retrying") retries++;
+  }
+  if (!retries) return "";
+  return `Automatic retry stopped after ${retries} ${retries === 1 ? "attempt" : "attempts"}.`;
+}
+
+function buildFailureVerdictBanner(msg) {
+  const verdict = msg.failure_verdict;
+  if (!verdict) return null;
+  const spec = {
+    checking: {
+      cls: "is-checking",
+      icon: "working",
+      tag: "Failure check",
+      note: "Verifying whether the failure was legitimate or a false negative",
+    },
+    false_negative: {
+      cls: "is-false-negative",
+      icon: "check",
+      tag: "False negative",
+      note: "Work verified complete despite the reported error",
+    },
+    retrying: {
+      cls: "is-retrying",
+      icon: "refresh",
+      tag: "Auto-retry",
+      note: "Prompted the agent to continue cleanly",
+    },
+    confirmed_failure: {
+      cls: "is-confirmed-failure",
+      icon: "error",
+      tag: "Confirmed failure",
+      note: "Verified failure — choose how to proceed",
+    },
+  }[verdict];
+  if (!spec) return null;
+  const bar = text("div", "", "failure-verdict " + spec.cls);
+  bar.dataset.verdict = verdict;
+  const badge = text("span", "", "failure-verdict-badge");
+  badge.innerHTML = icon(spec.icon) + "<span></span>";
+  badge.querySelector("span").textContent = spec.tag;
+  bar.append(badge, text("span", spec.note, "failure-verdict-note"));
+  return bar;
+}
+
+function buildFailureActions(msg) {
+  const request = taskRequest(msg);
+  const actions = text("div", "", "failure-actions");
+
+  const cont = text("button", "Continue", "copy failure-action-primary");
+  cont.type = "button";
+  cont.title = "Inspect current workspace state and continue remaining work";
+  cont.onclick = async () => {
+    if (cont.disabled || current?.id !== msg.chat_id) return;
+    cont.disabled = true;
+    const ok = await submitMessage(
+      "Continue from the current workspace state, check what already succeeded, and finish the remaining work cleanly.",
+      { taskId: msg.task_id || undefined },
+    );
+    if (!ok) cont.disabled = false;
+  };
+  actions.append(cont);
+
+  if (request?.text) {
+    const again = text("button", "Try again", "copy");
+    again.type = "button";
+    again.title = "Send this request again";
+    again.onclick = async () => {
+      if (again.disabled || current?.id !== msg.chat_id) return;
+      again.disabled = true;
+      const ok = await submitMessage(request.text, { taskId: msg.task_id || undefined });
+      if (!ok) again.disabled = false;
+    };
+    actions.append(again);
+
+    const edit = text("button", "Edit & retry", "copy");
+    edit.type = "button";
+    edit.onclick = () => {
+      if (dictating) voiceBridge?.stopListening?.();
+      addressTask(request.task_id || null, request.text.slice(0, 120));
+      if (input.value && input.value !== request.text) {
+        notice("There’s already a draft here. Save or send it before retrying.");
+        return;
+      }
+      input.value = request.text;
+      draftChanged(!!request.dictated);
+      input.focus();
+    };
+    actions.append(edit);
+  }
+  return actions.childElementCount ? actions : null;
+}
+
+const msgSig = (m) =>
+  `${m.status}:${m.text.length}:${m.error || ""}:${m.role}:${m.failure_verdict || ""}:${failureResolutionFor(m)}:${m.failure_verdict === "confirmed_failure" && hasLaterRecovery(m) ? "1" : "0"}`;
 
 function isGreenCheck(m) {
-  if (m.role !== "check" || m.status !== "completed" || m.error || m.needs_input) return false;
+  if (m.role !== "check" || m.status !== "completed" || m.error || m.needs_input || m.failure_verdict) return false;
   const raw = (m.text || "").trim();
   // A clean process exit alone says nothing about the result. Leave detailed
   // findings, questions and interactive cards open for the reader.
@@ -4452,8 +4727,10 @@ function checkPreviewText(raw) {
 
 function syncCheckCollapse(row, m, timeLabel) {
   if (m.role !== "check") return;
+  if (m.failure_verdict) row.dataset.verdict = m.failure_verdict;
+  else delete row.dataset.verdict;
   const green = isGreenCheck(m);
-  const warn = m.status === "completed" && !m.error && !green;
+  const warn = m.status === "completed" && !m.error && !green && !m.failure_verdict;
   row.classList.toggle("is-green", green);
   row.classList.toggle("is-warn", warn);
 
@@ -4600,13 +4877,20 @@ function needsTaskInput(m) {
 
 function taskStatus(m) {
   const approval = liveApprovalForTask(m.task_id);
-  if (approval) return approval.browser_handoff ? "Browser handoff" : "Approval needed";
+  if (approval) {
+    if (approval.handoff_kind === "screen") return "Screen handoff";
+    return approval.browser_handoff ? "Browser handoff" : "Approval needed";
+  }
   if (reviews.pendingTask(m.task_id)) return "Permission needed";
   if (m.status === "running") {
     if (!live) return "Reconnecting…";
-    return adjustmentLabels[m.adjustment] || (m.role === "check" ? "Checking" : "Running");
+    if (m.adjustment) return adjustmentLabels[m.adjustment];
+    if (m.role === "check") return m.failure_verdict === "checking" ? "Checking failure" : "Checking";
+    return "Running";
   }
   if (needsTaskInput(m)) return pendingInputFor(m.id)?.requires_approval ? "Approval needed" : "Needs input";
+  if (m.failure_verdict === "confirmed_failure") return "Failure confirmed";
+  if (m.failure_verdict === "false_negative") return "Verified";
   return m.status[0].toUpperCase() + m.status.slice(1);
 }
 
@@ -4643,7 +4927,11 @@ function updateTaskStatus() {
   const running = m.status === "running";
   const status = taskStatus(m);
   if ($("taskStatus").textContent !== status) $("taskStatus").textContent = status;
-  $("taskStatus").dataset.status = needsTaskInput(m) ? "waiting" : m.status;
+  $("taskStatus").dataset.status = needsTaskInput(m)
+    ? "waiting"
+    : m.failure_verdict === "confirmed_failure"
+      ? "failed"
+      : m.status;
   const activity = running && live && m.activity;
   const labels = taskActions[activity?.action];
   // A new activity line takes space from the transcript on short screens.
@@ -4668,7 +4956,7 @@ function taskMessage(m, previous) {
   row.dataset.role = m.role;
   const name = m.role === "user" ? (m.dictated ? "You · Dictated" : "You")
     : m.role === "orchestrator" ? "ACE · Main chat"
-    : m.role === "check" ? "Completion check" : agentName(m);
+    : m.role === "check" ? (m.failure_verdict ? "Failure check" : "Completion check") : agentName(m);
   const label = text("div", "", "msg-meta");
   label.append(text("strong", name), text("time", contextTime.format(new Date(m.created_at))));
   if (m.status === "adjusted") label.append(text("span", "Adjusted"));
@@ -4681,10 +4969,24 @@ function taskMessage(m, previous) {
     renderTimeline(stream, m);
   } else if (!m.text && m.status === "running") {
     copy.classList.add("thinking");
-    copy.textContent = m.role === "check" ? "Checking the reply…" : "Waiting for the first update…";
+    copy.textContent = m.role === "check"
+      ? (m.failure_verdict === "checking" ? "Checking reported failure…" : "Checking the reply…")
+      : "Waiting for the first update…";
   }
-  row.append(label, copy);
-  if (m.error) row.append(text("div", m.error, "issue"));
+  row.append(label);
+  if (m.role === "check" && m.failure_verdict) {
+    const verdictBanner = buildFailureVerdictBanner(m);
+    if (verdictBanner) row.append(verdictBanner);
+  }
+  row.append(copy);
+  if (m.error) {
+    const res = failureResolutionFor(m);
+    const label = res === "false_negative" ? "Cleared false negative: " + m.error
+      : res === "retried" ? "Retried after: " + m.error
+      : res === "checking" ? "Reported failure (verifying…): " + m.error
+      : m.error;
+    row.append(text("div", label, "issue" + (res ? " is-" + (res === "checking" ? "checking" : "resolved") : "")));
+  }
   return row;
 }
 
@@ -5146,7 +5448,7 @@ function renderProgress(panel, passes) {
     previous.delete(key);
     const status = taskStatus(m);
     const label = pass.querySelector(".progress-status");
-    const title = (m.role === "orchestrator" ? "Orchestrator" : m.role === "check" ? "Completion check" : agentName(m)) + " · " + status;
+    const title = (m.role === "orchestrator" ? "Orchestrator" : m.role === "check" ? (m.failure_verdict ? "Failure check" : "Completion check") : agentName(m)) + " · " + status;
     if (label.textContent !== title) label.textContent = title;
     const omitted = pass.querySelector(".progress-limit");
     omitted.hidden = !m.progress?.omitted;
@@ -5160,7 +5462,9 @@ function renderProgress(panel, passes) {
 function updateDelegationLabel(link, reply) {
   const status = reply.status !== "running" ? (reply.needs_input ? taskStatus(reply) : "Subagent progress")
     : !live || reply.adjustment || liveApprovalForTask(reply.task_id) ? taskStatus(reply)
-    : reply.role === "check" ? "Subagent checking work" : "Sent to subagent";
+    : reply.role === "check"
+      ? (reply.failure_verdict === "checking" ? "Checking reported failure" : "Subagent checking work")
+      : "Sent to subagent";
   const label = reply.task_scope ? status + " · " + taskTitle(taskRequest(reply)) : status;
   const span = link.querySelector("span");
   if (span.textContent !== label) span.textContent = label;
@@ -5305,7 +5609,7 @@ function renderTasks() {
   ]);
   for (const m of latest.values()) {
     const heading = needsTaskInput(m) ? "Needs your input" : m.status === "running" ? "Working"
-      : m.status === "completed" ? "Completed" : "Stopped or failed";
+      : m.status === "completed" && m.failure_verdict !== "confirmed_failure" ? "Completed" : "Stopped or failed";
     groups.get(heading).push(m);
   }
   for (const [heading, group] of groups) {
@@ -5314,7 +5618,11 @@ function renderTasks() {
     group.sort((a, b) => heading === "Working" ? a.id - b.id : b.id - a.id);
     for (const m of group) {
       const row = text("div", "", "task-item task-turn");
-      row.dataset.status = needsTaskInput(m) ? "waiting" : m.status;
+      row.dataset.status = needsTaskInput(m)
+        ? "waiting"
+        : m.failure_verdict === "confirmed_failure"
+          ? "failed"
+          : m.status;
       const request = taskGoal(m);
       const view = text("button", "", "task-link");
       view.append(text("small", ""), text("span", taskTitle(request)), text("small", ""));
@@ -5485,7 +5793,11 @@ function buildMessageRow(m) {
       "strong",
       m.role === "user"
         ? (m.dictated ? "You · Dictated" : "You")
-        : (m.role === "orchestrator" ? "Orchestrator · " : m.role === "check" ? "Completion check · " : "") + display(m),
+        : (m.role === "orchestrator"
+            ? "Orchestrator · "
+            : m.role === "check"
+              ? (m.failure_verdict ? "Failure check · " : "Completion check · ")
+              : "") + display(m),
     ),
     text("time", timeLabel),
   );
@@ -7322,8 +7634,11 @@ let catalogTimer,
   connectSeq = 0,
   connectRetryTimer = null,
   connectRetryDelay = 2000;
+// Live totals can arrive while the workspace snapshot waits on other requests.
+const unreadDuringCatalogLoad = new Map();
 async function loadCatalog() {
   const seq = ++loadId;
+  unreadDuringCatalogLoad.clear();
   const [providers, folders, defAssumed] = await Promise.all([
     api("catalog"),
     api("workspaces"),
@@ -7342,11 +7657,11 @@ async function loadCatalog() {
     restoring && !Number(localStorage.getItem("ace.workspace")) && localStorage.getItem("ace.active");
   const restored = previous ? await api("chats/" + previous).catch(() => null) : null;
   if (seq !== loadId) return false;
-  cacheSet("meta:workspaces", folders, { group: "meta" });
   supportsLoopTimeout = !!providers.loop_iteration_timeout;
   setProviders(providers);
   loopBridge?.setLoopProviders?.(providers);
   for (const w of folders.items) {
+    if (unreadDuringCatalogLoad.has(w.id)) w.unread_chats = unreadDuringCatalogLoad.get(w.id);
     const cached = chatsBySpace.get(w.id);
     if (!cached || cached.loading) continue;
     if (w.archived) {
@@ -7355,6 +7670,7 @@ async function loadCatalog() {
       chatsBySpace.set(w.id, { ...cached, stale: true });
     }
   }
+  cacheSet("meta:workspaces", folders, { group: "meta" });
   const prevArchivedTotal = totalArchivedChats();
   setSpaces(folders, restored);
   const nextArchivedTotal = totalArchivedChats();
@@ -7497,6 +7813,19 @@ export async function connected() {
       notice("Sign in to a coding CLI on your computer, then choose Scan for CLIs in Settings → Host.", true);
     else if (!available(target)) notice("This agent is unavailable. Choose an installed provider.", true);
     updateTools();
+    api("handoff/status")
+      .then((st) => {
+        if (seq !== connectSeq) return;
+        const active = st?.active;
+        syncHostHandoffBanner(
+          active?.claimed
+            ? { active: true, id: active.id, chat_id: active.chat_id, kind: active.kind, claimed_by: active.claimed_by }
+            : { active: false },
+          api,
+          notice,
+        );
+      })
+      .catch(() => {});
   } catch (e) {
     if (seq !== connectSeq || isAbortError(e)) return;
     notice(e.message, true);
@@ -7545,16 +7874,22 @@ function notificationTarget(value) {
 }
 function notifyTurnCompleted(evt) {
   if (!evt.turn_done || evt.status === "stopped") return;
-  const failed = evt.status === "failed";
-  const prefix = failed
+  const confirmedFailure = evt.failure_verdict === "confirmed_failure";
+  const falseNegative = evt.failure_verdict === "false_negative";
+  const failed = evt.status === "failed" || confirmedFailure;
+  const prefix = evt.status === "failed"
     ? "ACE · Turn failed"
-    : evt.requires_approval
-      ? "ACE · Approval needed"
-      : evt.needs_input
-        ? "ACE · Input needed"
-        : evt.is_check
-          ? "ACE · Check finished"
-          : evt.task_id ? "ACE · Task finished" : "ACE · Reply ready";
+    : confirmedFailure
+      ? "ACE · Failure confirmed"
+      : evt.requires_approval
+        ? "ACE · Approval needed"
+        : evt.needs_input
+          ? "ACE · Input needed"
+          : falseNegative
+            ? "ACE · False negative cleared"
+            : evt.is_check
+              ? "ACE · Check finished"
+              : evt.task_id ? "ACE · Task finished" : "ACE · Reply ready";
   const heading = evt.title ? `${prefix} · ${evt.title}` : prefix;
   const summary =
     evt.summary || (failed ? "Turn failed — inspect the chat for details." : "Completion action finished.");
@@ -7629,6 +7964,11 @@ export function chatEvent(evt) {
     catalogTimer = setTimeout(syncCatalog, 120);
     return;
   }
+  if (evt.type === "chat_workspace_unread") {
+    unreadDuringCatalogLoad.set(evt.workspace_id, evt.unread_chats);
+    setWorkspaceUnread(evt.workspace_id, evt.unread_chats);
+    return;
+  }
   if (evt.type === "chat_finished") {
     notifyTurnCompleted(evt);
   }
@@ -7636,9 +7976,18 @@ export function chatEvent(evt) {
     notifyAssumedReminder(evt);
     return;
   }
+  if (evt.type === "handoff_state_changed") {
+    syncHostHandoffBanner(evt, api, notice);
+    return;
+  }
   if (evt.type === "chat_subagent_approval_requested") {
     if (evt.summary === "Browser handoff") {
       notifyContext(evt, "ACE · Browser handoff", "Open the paired local viewer for a simulated sign-in.", false);
+      return;
+    }
+    if (evt.summary === "Screen handoff") {
+      const heading = evt.chat_title ? `ACE · Screen handoff · ${evt.chat_title}` : "ACE · Screen handoff";
+      notifyContext(evt, heading, evt.title || "Tap Take control to interact with your host screen.", false);
       return;
     }
     const prefix = "ACE · Approval needed";

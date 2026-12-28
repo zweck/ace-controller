@@ -62,9 +62,13 @@ struct ResizeRequest {
     rows: u16,
 }
 
-#[derive(Deserialize, Default)]
+fn default_close_remove() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
 struct CloseRequest {
-    #[serde(default)]
+    #[serde(default = "default_close_remove")]
     remove: bool,
 }
 
@@ -265,12 +269,15 @@ async fn close_terminal(
     Path(id): Path<Uuid>,
     req: Option<Json<CloseRequest>>,
 ) -> Result<Json<Value>, Error> {
-    let remove = req.map(|Json(r)| r.remove).unwrap_or(false);
+    let remove = req.map(|Json(r)| r.remove).unwrap_or(true);
     let session = s
         .terminals
         .close(id, remove)
         .map_err(bad)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Terminal not found"))?;
+    if remove {
+        let _ = s.events.send(ServerEvent::TerminalRemoved { id });
+    }
     Ok(Json(json!(session)))
 }
 
@@ -331,4 +338,159 @@ async fn reauth_provider(
         .map_err(bad)?;
 
     Ok((StatusCode::CREATED, Json(json!(session))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_request_defaults_to_remove_true_and_honors_explicit_false() {
+        let empty: CloseRequest = serde_json::from_str("{}").unwrap();
+        assert!(empty.remove);
+        let remove_true: CloseRequest = serde_json::from_str(r#"{"remove":true}"#).unwrap();
+        assert!(remove_true.remove);
+        let remove_false: CloseRequest = serde_json::from_str(r#"{"remove":false}"#).unwrap();
+        assert!(!remove_false.remove);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_terminal_defaults_to_remove_and_broadcasts_terminal_removed() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!("ace-term-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ace.db");
+        let state = AppState::initialize(&db, 0, dir.display().to_string(), None).unwrap();
+        let app = routes().with_state(Arc::clone(&state));
+        let mut events = state.events.subscribe();
+
+        // Spawn a running shell terminal.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/terminals")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"title":"Shell 1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let created: Value = serde_json::from_slice(&body).unwrap();
+        let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+        assert_eq!(state.terminals.list(None).len(), 1);
+
+        // Close with empty JSON object (matching legacy clients): must remove and emit TerminalRemoved.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/terminals/{id}/close"))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(state.terminals.list(None).is_empty());
+
+        let mut saw_removed = false;
+        while let Ok(evt) = events.try_recv() {
+            if matches!(evt, ServerEvent::TerminalRemoved { id: rid } if rid == id) {
+                saw_removed = true;
+            }
+        }
+        assert!(
+            saw_removed,
+            "close_terminal must emit ServerEvent::TerminalRemoved"
+        );
+
+        // Closing again returns 404.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/terminals/{id}/close"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"remove":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // Explicit remove:false retains the session and does not emit TerminalRemoved.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/terminals")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"title":"Shell 2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let created2: Value = serde_json::from_slice(&body).unwrap();
+        let id2 = Uuid::parse_str(created2["id"].as_str().unwrap()).unwrap();
+        while events.try_recv().is_ok() {}
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/terminals/{id2}/close"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"remove":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(state.terminals.list(None).len(), 1);
+        while let Ok(evt) = events.try_recv() {
+            assert!(!matches!(evt, ServerEvent::TerminalRemoved { id: rid } if rid == id2));
+        }
+
+        // Subsequent default close (no body) removes the retained terminal and emits TerminalRemoved.
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/terminals/{id2}/close"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(state.terminals.list(None).is_empty());
+        let mut saw_removed2 = false;
+        while let Ok(evt) = events.try_recv() {
+            if matches!(evt, ServerEvent::TerminalRemoved { id: rid } if rid == id2) {
+                saw_removed2 = true;
+            }
+        }
+        assert!(saw_removed2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

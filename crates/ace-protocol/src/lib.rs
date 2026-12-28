@@ -412,6 +412,10 @@ pub enum ServerEvent {
     Telemetry(ResourceTelemetry),
     AgentUpdated(AgentSession),
     ChatCatalogChanged,
+    ChatWorkspaceUnread {
+        workspace_id: i64,
+        unread_chats: u32,
+    },
     ChatSchedulesChanged,
     ChatPermissionsChanged {
         requested: bool,
@@ -472,6 +476,8 @@ pub enum ServerEvent {
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_verdict: Option<FailureVerdict>,
     },
     /// Heads-up push notification fired ~5 minutes before Assumed Intent auto-proceeds.
     ChatAssumedIntentReminder {
@@ -496,6 +502,19 @@ pub enum ServerEvent {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+    },
+    /// Host-visible status update whenever a HITL handoff becomes active or ends.
+    /// Never carries session tokens, keystrokes, or screen pixels.
+    HandoffStateChanged {
+        active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<HandoffKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claimed_by: Option<String>,
     },
 
     LoopConfigsChanged,
@@ -531,6 +550,9 @@ pub enum ServerEvent {
     TerminalClosed {
         id: Uuid,
         exit_code: Option<i32>,
+    },
+    TerminalRemoved {
+        id: Uuid,
     },
 }
 
@@ -597,6 +619,9 @@ pub struct Workspace {
     pub pinned: bool,
     pub archived: bool,
     pub chats: u32,
+    /// Active contexts with unread results or a manual reminder, counted once each.
+    #[serde(default)]
+    pub unread_chats: u32,
     /// Manually archived contexts in this workspace (excluding auto-archived schedule runs).
     #[serde(default)]
     pub archived_chats: u32,
@@ -712,6 +737,14 @@ pub struct PendingInput {
     pub superseded: bool,
 }
 
+/// Interactive human-in-the-loop handoff backend kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffKind {
+    Screen,
+    Browser,
+}
+
 /// A live approval request from a currently running subagent that the
 /// orchestrator could not safely answer on its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -720,6 +753,9 @@ pub struct SubagentApproval {
     /// Only an authenticated viewer can return this task's isolated demo tab.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub browser_handoff: bool,
+    /// Built-in cross-platform HITL handoff kind (`screen` or `browser`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_kind: Option<HandoffKind>,
     pub chat_id: Uuid,
     pub task_id: Uuid,
     pub message_id: i64,
@@ -731,6 +767,14 @@ pub struct SubagentApproval {
     pub orchestrator_note: Option<String>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+}
+
+impl SubagentApproval {
+    /// True when this pending card is an interactive HITL handoff that cannot
+    /// be auto-approved or decided via ordinary approve/deny RPC.
+    pub fn is_handoff(&self) -> bool {
+        self.browser_handoff || self.handoff_kind.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -801,6 +845,20 @@ pub enum ReplyStatus {
     Stopped,
     Failed,
     Interrupted,
+}
+
+/// Outcome of an ACE post-failure verification pass (`role = "check"`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureVerdict {
+    /// ACE is inspecting whether the reported failure was genuine or a false negative.
+    Checking,
+    /// The reported failure was a false negative; the requested work already succeeded.
+    FalseNegative,
+    /// The failure looked transient or partial; ACE prompted the agent to continue or retry.
+    Retrying,
+    /// ACE confirmed a legitimate failure (or exhausted bounded retries); user action needed.
+    ConfirmedFailure,
 }
 
 /// Delivery of an adjustment, independent of whether the work succeeded.
@@ -883,6 +941,8 @@ pub struct ContextTask {
     #[serde(flatten)]
     pub target: ChatTarget,
     pub needs_input: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_verdict: Option<FailureVerdict>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -924,6 +984,9 @@ pub struct ChatMessage {
     pub task_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dictated: bool,
+    /// Outcome recorded when ACE checked a reported agent failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_verdict: Option<FailureVerdict>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

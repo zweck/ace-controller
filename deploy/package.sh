@@ -16,8 +16,8 @@ if [[ $# = 1 && $1 = --practice && $platform = linux ]]; then
   name=ace-practice-$platform-$(uname -m)
   mkdir "$stage/$name"
   install -m755 "$target/release-min/ace-practice" "$stage/$name/ACE Practice"
-  install -m644 docs/private-beta.md "$stage/$name/README.md"
-  install -m644 web/vendor/{markdown-it,xterm}.LICENSE "$stage/$name/"
+  install -m644 docs/practice.md "$stage/$name/README.md"
+  install -m644 LICENSE-MIT LICENSE-APACHE web/vendor/{markdown-it,whisper,xterm}.LICENSE "$stage/$name/"
 elif [[ $# = 0 ]]; then
   cargo build --locked --profile release-min --bin ace
   name=ace-controller-$platform-$(uname -m)
@@ -30,7 +30,7 @@ elif [[ $# = 0 ]]; then
     deploy/macos/build.sh "$target/release-min/ace" "$stage/$name"
     install -m755 deploy/Start-ACE.command "$stage/$name/"
   fi
-  install -m644 deploy/START.md deploy/providers.example.json web/vendor/{markdown-it,xterm}.LICENSE "$stage/$name/"
+  install -m644 deploy/START.md deploy/providers.example.json LICENSE-MIT LICENSE-APACHE web/vendor/{markdown-it,whisper,xterm}.LICENSE "$stage/$name/"
   if [[ -f android/ace-controller.apk ]]; then
     install -m644 android/ace-controller.apk "$stage/$name/"
   fi

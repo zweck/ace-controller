@@ -37,6 +37,16 @@ import {
   isTerminalMode,
 } from "./terminal.js";
 import { PrismRenderer } from "./prism.js";
+import {
+  getSttEnginePreference,
+  setSttEnginePreference,
+  getWhisperStatus,
+  onWhisperStatusChange,
+  isWhisperWebSupported,
+  isWhisperModelCached,
+  preloadWhisper,
+  startWhisperCapture,
+} from "./whisper-stt.js";
 
 const IS_MOBILE_APP = /Android|iPhone|iPad/i.test(navigator.userAgent) || Boolean(window.AceNative);
 const DEFAULT_UI_SCALE_PCT = IS_MOBILE_APP ? 106 : 100;
@@ -208,7 +218,7 @@ function resumeWS() {
 }
 
 function handleServerEvent(evt) {
-  if (evt.type?.startsWith("chat_")) return chatEvent(evt);
+  if (evt.type?.startsWith("chat_") || evt.type === "handoff_state_changed") return chatEvent(evt);
   if (evt.type?.startsWith("terminal_")) return terminalEvent(evt);
   switch (evt.type) {
     case "hello": {
@@ -853,20 +863,29 @@ function toggleVoiceListening(mode) {
   const session = state.listening;
   if (!session) return startVoiceListening(mode);
   if (session.mode === "draft") {
-    // Stop capture now, but allow the service to correct the last partial result.
+    // Stop capture now, but allow the recognizer to finalize the last segment.
     if (session.stopping) return;
     session.stopping = true;
-    if (!session.recognition && !session.nativeId) return stopVoiceListening(true);
+    if (!session.recognition && !session.nativeId && !session.whisper) return stopVoiceListening(true);
     stopMicMeter(session);
-    session.finishTimer = setTimeout(() => stopVoiceListening(true), 1500);
+    const nativeWhisper = Boolean(
+      session.nativeId && window.AceNative?.isWhisperAvailable?.() && currentSttMode() === "whisper",
+    );
+    const waitMs = session.whisper || nativeWhisper ? 10000 : 1500;
+    session.finishTimer = setTimeout(() => stopVoiceListening(true), waitMs);
     try {
-      if (session.recognition) session.recognition.stop();
+      if (session.whisper) session.whisper.stop();
+      else if (session.recognition) session.recognition.stop();
       else window.AceNative.stopListening();
       return;
     } catch {}
   }
   stopVoiceListening();
   if (session.mode === "thread") handleThreadVoiceResult("", true, { cancelled: true });
+}
+
+function shouldUseWebWhisper() {
+  return !window.AceNative?.startListening && getSttEnginePreference() === "whisper" && isWhisperWebSupported();
 }
 
 async function startVoiceListening(mode) {
@@ -894,13 +913,16 @@ async function startVoiceListening(mode) {
 
   if (window.AceNative?.startListening) return startRecognition(session);
 
-  // Hands-free turns should never wait for the optional level meter.
-  // A late stream is still closed by the session check below.
-  if (mode === "thread" && !startRecognition(session)) return false;
+  const useWhisper = shouldUseWebWhisper();
+  // Hands-free turns on Browser Web Speech should not wait for the optional meter.
+  if (!useWhisper && mode === "thread" && !startRecognition(session)) return false;
 
-  // Reuse the mic spectrum across browser recognition requests.
+  // Reuse one microphone stream for both the Prism spectrum and local Whisper STT.
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const audioConstraint = useWhisper
+      ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      : true;
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
     if (state.listening !== session) {
       stream.getTracks().forEach((t) => t.stop());
       return false;
@@ -934,8 +956,61 @@ async function startVoiceListening(mode) {
       session.micRaf = requestAnimationFrame(pump);
     };
     pump();
-  } catch {} // Speech recognition may still work without a spectrum.
-  return mode === "thread" || startRecognition(session);
+  } catch (err) {
+    if (useWhisper) {
+      const denied = err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError";
+      if (denied) {
+        voiceResult(session, "", true, 9);
+        return false;
+      }
+      session.whisperFallback = true;
+    }
+  }
+  return (!useWhisper && mode === "thread") || startRecognition(session);
+}
+
+function startBrowserSpeechRecognition(session) {
+  const draft = session.mode === "draft";
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRec) {
+    voiceResult(session, "", true, 5);
+    notice("Speech recognition is unavailable here. Use the ACE app or type a message.");
+    return false;
+  }
+  const rec = new SpeechRec();
+  session.recognition = rec;
+  rec.lang = "en-US";
+  rec.interimResults = true;
+  rec.continuous = draft;
+  let committed = 0;
+  rec.onresult = (event) => {
+    if (state.listening !== session || session.recognition !== rec) return;
+    // Web Speech repeats earlier final results and revises interim ones in place.
+    const parts = [];
+    for (let i = committed; i < event.results.length; i++) {
+      const result = event.results[i];
+      const text = result[0].transcript.trim();
+      if (draft && result.isFinal) {
+        commitPhrase(session, text);
+        committed = i + 1;
+      } else if (text) parts.push(text);
+    }
+    const final = !draft && event.results[event.results.length - 1]?.isFinal;
+    if (parts.length || final) voiceResult(session, parts.join(" "), final);
+  };
+  rec.onerror = (ev) => {
+    if (session.recognition !== rec) return;
+    if (draft && ev.error === "no-speech") return; // onend renews the recognizer
+    const denied = ev.error === "not-allowed" || ev.error === "service-not-allowed";
+    voiceResult(session, "", true, denied ? 9 : 5);
+  };
+  rec.onend = () => {
+    if (session.recognition !== rec) return;
+    session.recognition = null;
+    voiceResult(session, session.partial, true);
+  };
+  rec.start();
+  return true;
 }
 
 function startRecognition(session) {
@@ -953,46 +1028,41 @@ function startRecognition(session) {
       else window.AceNative.startListening(); // Older companion apps
       return true;
     }
-    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRec) {
-      voiceResult(session, "", true, 5);
-      notice("Speech recognition is unavailable here. Use the ACE app or type a message.");
-      return false;
+    if (shouldUseWebWhisper() && !session.whisperFallback && session.micStream && session.audioCtx) {
+      session.whisper = startWhisperCapture({
+        mode: session.mode,
+        stream: session.micStream,
+        audioCtx: session.audioCtx,
+        onStatus: (label) => {
+          if (state.listening !== session || session.stopping || !label) return;
+          if (session.mode === "thread") handleThreadVoiceResult(label, false);
+          else if (session.mode === "conductor") showTranscript("user", label);
+        },
+        onPartial: (text) => {
+          if (state.listening !== session || session.stopping || !text) return;
+          voiceResult(session, text, false);
+        },
+        onSegment: (text) => {
+          if (state.listening !== session || !text) return;
+          if (session.mode === "draft") commitPhrase(session, text);
+        },
+        onResult: (text, errorCode) => {
+          if (state.listening !== session) return;
+          session.whisper = null;
+          voiceResult(session, text || "", true, errorCode || 0);
+        },
+        onFallback: () => {
+          if (state.listening !== session) return;
+          session.whisper = null;
+          session.whisperFallback = true;
+          if (!startBrowserSpeechRecognition(session)) {
+            notice("Bundled Whisper STT is unavailable here.");
+          }
+        },
+      });
+      return true;
     }
-    const rec = new SpeechRec();
-    session.recognition = rec;
-    rec.lang = "en-US";
-    rec.interimResults = true;
-    rec.continuous = draft;
-    let committed = 0;
-    rec.onresult = (event) => {
-      if (state.listening !== session || session.recognition !== rec) return;
-      // Web Speech repeats earlier final results and revises interim ones in place.
-      const parts = [];
-      for (let i = committed; i < event.results.length; i++) {
-        const result = event.results[i];
-        const text = result[0].transcript.trim();
-        if (draft && result.isFinal) {
-          commitPhrase(session, text);
-          committed = i + 1;
-        } else if (text) parts.push(text);
-      }
-      const final = !draft && event.results[event.results.length - 1]?.isFinal;
-      if (parts.length || final) voiceResult(session, parts.join(" "), final);
-    };
-    rec.onerror = (ev) => {
-      if (session.recognition !== rec) return;
-      if (draft && ev.error === "no-speech") return; // onend renews the recognizer
-      const denied = ev.error === "not-allowed" || ev.error === "service-not-allowed";
-      voiceResult(session, "", true, denied ? 9 : 5);
-    };
-    rec.onend = () => {
-      if (session.recognition !== rec) return;
-      session.recognition = null;
-      voiceResult(session, session.partial, true);
-    };
-    rec.start();
-    return true;
+    return startBrowserSpeechRecognition(session);
   } catch {
     voiceResult(session, "", true, 5);
     return false;
@@ -1032,6 +1102,10 @@ function stopVoiceListening(finalized = false) {
   clearTimeout(session.finishTimer);
   stopMicMeter(session);
   try {
+    if (session.whisper) {
+      session.whisper.cancel();
+      session.whisper = null;
+    }
     if (session.nativeId) {
       if (window.AceNative.cancelListening) window.AceNative.cancelListening();
       else window.AceNative.stopListening();
@@ -1112,7 +1186,12 @@ setVoiceBridge({
   stopListening: stopVoiceListening,
   isListening: () => Boolean(state.listening),
   canListen: () =>
-    Boolean(window.AceNative?.startListening || window.SpeechRecognition || window.webkitSpeechRecognition),
+    Boolean(
+      window.AceNative?.startListening ||
+        (getSttEnginePreference() === "whisper" && isWhisperWebSupported()) ||
+        window.SpeechRecognition ||
+        window.webkitSpeechRecognition,
+    ),
 });
 
 initLoopConfigs(refreshAll);
@@ -1341,7 +1420,7 @@ function renderHardware() {
       <dt>Memory Tier</dt><dd><strong>${hw.memory_tier.toUpperCase()}</strong> (${hw.available_ram_mb} / ${hw.total_ram_mb} MB RAM)</dd>
       <dt>GPUs</dt><dd>${gpus}</dd>
       <dt>TTS Stack</dt><dd>${escapeHtml(hw.recommended_tts)}</dd>
-      <dt>STT Stack</dt><dd>${escapeHtml(hw.recommended_stt)}</dd>
+      <dt>STT Stack</dt><dd>${escapeHtml(activeSttDescription(hw))}</dd>
       <dt>Idle Evict</dt><dd>${hw.idle_evict_secs}s automatic RAM/VRAM release</dd>
     </dl>
   `;
@@ -1430,7 +1509,137 @@ function formatSpeed(rate) {
 const defaultSpeaker = "bf_emma";
 const speakerName = (id) => id === defaultSpeaker ? "Emma" : id;
 
+function currentSttMode() {
+  if (window.AceNative?.getSttEngine) {
+    try {
+      return window.AceNative.getSttEngine() === "system" ? "system" : "whisper";
+    } catch {}
+  }
+  return getSttEnginePreference();
+}
+
+function activeSttDescription(hw) {
+  const mode = currentSttMode();
+  if (window.AceNative?.startListening) {
+    const hasNativeWhisper = Boolean(window.AceNative.isWhisperAvailable?.());
+    if (mode === "whisper" && hasNativeWhisper) {
+      return "whisper.cpp tiny.en-q5_1 (on-device Android JNI)";
+    }
+    return "Android system SpeechRecognizer";
+  }
+  if (mode === "whisper" && isWhisperWebSupported()) {
+    return "whisper.cpp tiny.en-q5_1 (on-device Web WASM)";
+  }
+  if (window.SpeechRecognition || window.webkitSpeechRecognition) {
+    return "Browser Web Speech API";
+  }
+  return hw?.recommended_stt || "Unavailable";
+}
+
+function syncSttUi() {
+  const sel = $("sttEngineInput");
+  const statusEl = $("sttStatusText");
+  const preloadBtn = $("preloadWhisperBtn");
+  const mode = currentSttMode();
+  if (sel && document.activeElement !== sel) {
+    sel.value = mode;
+  }
+  const isNative = Boolean(window.AceNative?.startListening);
+  if (preloadBtn) {
+    preloadBtn.hidden = isNative || mode !== "whisper" || !isWhisperWebSupported();
+  }
+  if (!statusEl) return;
+  if (isNative) {
+    const avail = Boolean(window.AceNative.isWhisperAvailable?.());
+    if (mode === "whisper" && avail) {
+      statusEl.textContent = "Using bundled native whisper.cpp (tiny.en-q5_1) on Android — works offline with no Google Speech dependency.";
+    } else if (mode === "whisper") {
+      statusEl.textContent = "Bundled Whisper JNI is unavailable on this APK; using Android system speech.";
+    } else {
+      statusEl.textContent = "Using Android system SpeechRecognizer.";
+    }
+    return;
+  }
+  if (mode === "system") {
+    statusEl.textContent =
+      window.SpeechRecognition || window.webkitSpeechRecognition
+        ? "Using browser Web Speech API."
+        : "Browser Web Speech API is unavailable in this browser. Switch to Whisper Tiny for offline STT.";
+    return;
+  }
+  if (!isWhisperWebSupported()) {
+    statusEl.textContent = "WebAssembly microphone capture is unavailable in this context.";
+    return;
+  }
+  const st = getWhisperStatus();
+  if (st.state === "loading") {
+    const pct = Math.round((st.progress || 0) * 100);
+    statusEl.textContent = pct > 0 && pct < 100
+      ? `Loading bundled whisper.cpp tiny.en-q5_1 (${pct}%)…`
+      : "Initializing bundled whisper.cpp tiny.en-q5_1…";
+    if (preloadBtn) {
+      preloadBtn.disabled = true;
+      preloadBtn.textContent = pct > 0 && pct < 100 ? `Loading ${pct}%…` : "Loading…";
+    }
+  } else if (st.state === "ready") {
+    statusEl.textContent = `Bundled whisper.cpp${st.version ? ` v${st.version}` : ""} (tiny.en-q5_1) ready in Web Worker${st.cached ? " · cached offline" : ""}.`;
+    if (preloadBtn) {
+      preloadBtn.disabled = false;
+      preloadBtn.textContent = "Whisper ready";
+    }
+  } else if (st.state === "unavailable") {
+    statusEl.textContent = "Bundled Whisper model was not included on this host; falling back to browser speech.";
+    if (preloadBtn) {
+      preloadBtn.disabled = false;
+      preloadBtn.textContent = "Preload Whisper";
+    }
+  } else if (st.state === "error") {
+    statusEl.textContent = `Whisper error: ${st.error || "failed to load"}.`;
+    if (preloadBtn) {
+      preloadBtn.disabled = false;
+      preloadBtn.textContent = "Retry Whisper";
+    }
+  } else {
+    statusEl.textContent = st.cached
+      ? "Bundled whisper.cpp (tiny.en-q5_1, 31 MB) is cached locally for offline WASM transcription."
+      : "Bundled whisper.cpp (tiny.en-q5_1, 31 MB) loads on first mic tap and caches locally.";
+    if (preloadBtn) {
+      preloadBtn.disabled = false;
+      preloadBtn.textContent = st.cached ? "Warm up Whisper" : "Preload Whisper";
+    }
+  }
+}
+
+onWhisperStatusChange(syncSttUi);
+isWhisperModelCached().then(syncSttUi).catch(() => {});
+
+$("sttEngineInput")?.addEventListener("change", (e) => {
+  const next = e.target.value === "system" ? "system" : "whisper";
+  if (window.AceNative?.setSttEngine) {
+    try {
+      window.AceNative.setSttEngine(next);
+    } catch {}
+  } else {
+    setSttEnginePreference(next);
+  }
+  syncSttUi();
+  if (state.hardware) renderHardware();
+  notice(next === "whisper" ? "Speech-to-text switched to bundled Whisper Tiny." : "Speech-to-text switched to device/browser speech.");
+});
+
+$("preloadWhisperBtn")?.addEventListener("click", async () => {
+  try {
+    await preloadWhisper();
+    notice("Whisper Tiny is loaded and cached for offline use.");
+  } catch (err) {
+    notice(err?.message || "Failed to load Whisper model.");
+  } finally {
+    syncSttUi();
+  }
+});
+
 function syncVoiceForm() {
+  syncSttUi();
   if (!state.voiceConfig) return;
   const endpointEl = $("ttsEndpointInput");
   const voiceEl = $("ttsVoiceInput");

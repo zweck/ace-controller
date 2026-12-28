@@ -13,6 +13,7 @@
   <a href="#connect-your-phone">Pair a phone</a> ·
   <a href="docs/guide.md">User guide</a> ·
   <a href="docs/development.md">Developer guide</a> ·
+  <a href="SECURITY.md">Security</a> ·
   <a href="https://github.com/zweck/ace-controller/releases">Releases</a>
 </p>
 
@@ -44,18 +45,18 @@ You can also [add a custom CLI](deploy/START.md#custom-providers-and-swarm), sav
 
 Choose a trusted Linux or Mac computer and sign in to at least one coding CLI. On Linux, run the installer from your project folder. **Built-in agents default to Don’t ask** and may run commands or edit files outside the project. [Review permissions](docs/guide.md#providers-and-permissions) before your first task.
 
-These commands use the latest **published** [release](https://github.com/zweck/ace-controller/releases). Until the first release, [build from source](#build-from-source) or [use a workflow artifact](docs/releases.md#try-a-build-before-release).
+These commands use the latest **published** [release](https://github.com/zweck/ace-controller/releases). Before the first release, [build from source](#build-from-source) or [use a workflow artifact](docs/releases.md#try-a-build-before-release).
 
-**Private repository** — Sign in with [GitHub CLI](https://cli.github.com/) using `gh auth login` and an account with repository access.
-
-```bash
-(script=$(gh release download -R zweck/ace-controller -p install.sh -O -) && test -n "$script" && printf '%s\n' "$script" | bash)
-```
-
-**Public releases** — When anonymous downloads are available, use curl.
+**Install the latest release (curl)**
 
 ```bash
 (script=$(curl -fsSL https://github.com/zweck/ace-controller/releases/latest/download/install.sh) && test -n "$script" && printf '%s\n' "$script" | bash)
+```
+
+**Or with GitHub CLI** (authenticated downloads or private forks; sign in with `gh auth login` first)
+
+```bash
+(script=$(gh release download -R zweck/ace-controller -p install.sh -O -) && test -n "$script" && printf '%s\n' "$script" | bash)
 ```
 
 [Inspect the installer](install.sh) before running it. It selects your architecture and checks the archive’s SHA-256 digest. Finish active work before upgrading.
@@ -73,11 +74,19 @@ Download **`ace-controller.apk`** from the same [release](https://github.com/zwe
 
 ### Direct connections
 
-Android connects directly over certificate-pinned TLS when the host is reachable. On a trusted private network you can also use WebRTC. No ACE relay or ACE account is required. Keep HTTP port 7070 private. [Connection guide and network requirements](deploy/START.md#connect-from-mobile-data-or-another-network)
+Android connects directly over certificate-pinned TLS on **TCP port `7443`** with no ACE relay or ACE account required. On a trusted private network (LAN or VPN), no router changes are needed and you can also use WebRTC.
 
-### iPhone and iPad web app
+- **Network requirements (away from home):** Direct internet access requires a reachable public IPv4 address (or routed global IPv6) and allowing inbound **TCP `7443`** through the computer’s firewall. Automatic setup (**Set up phone → Enable direct access**) requests a temporary router mapping via **UPnP, PCP or NAT-PMP**, so one of those must be enabled on your router. Automatic mapping will not work behind carrier-grade NAT (CGNAT) or double NAT; on those networks, connect over a private VPN such as Tailscale instead.
+- **Optional manual port forwarding:** If UPnP, PCP and NAT-PMP are turned off or you prefer a fixed rule:
+  1. On your home router, forward an external **TCP** port (for example, `7443`, or another port such as `443`) to **TCP `7443`** on your computer’s local LAN IP (a DHCP reservation or static LAN IP keeps the rule stable).
+  2. In **Set up phone**, expand **Use a public hostname or IP** (turn direct access off first if already enabled), enter your public IP or dynamic DNS hostname with that external port (for example, `home.example.org:7443`, or `[2001:db8::10]:7443` for routed IPv6) and choose **Enable direct access** (CLI: `ace daemon --internet home.example.org:7443`).
+  3. Allow inbound **TCP `7443`** on the computer’s firewall, then create and scan the pairing link.
 
-[Set up private HTTPS](docs/guide.md#iphone-and-ipad-web-app), pair in Safari and choose **Share → Add to Home Screen**.
+**Keep HTTP port `7070` private** — never forward `7070` to the public internet. See the [connection guide and network requirements](deploy/START.md#connect-from-mobile-data-or-another-network) for firewall commands, IPv6 notes and troubleshooting.
+
+### iPhone and iPad
+
+[Set up private HTTPS](docs/guide.md#iphone-and-ipad-web-app), pair in Safari and choose **Share → Add to Home Screen**, or build the native SwiftUI iOS client from [ios/README.md](ios/README.md) with Xcode.
 
 ## Build from source
 
@@ -88,6 +97,14 @@ cargo build --locked --profile release-min --bin ace
 ./target/release-min/ace daemon --workspace "$PWD"
 ```
 
-Open [the dashboard](http://127.0.0.1:7070/). For a Linux walkthrough without an AI account, build **ACE Practice** with `deploy/package.sh --practice` and follow the [practice guide](docs/private-beta.md).
+Open [the dashboard](http://127.0.0.1:7070/). For a Linux walkthrough without an AI account, build **ACE Practice** with `deploy/package.sh --practice` and follow the [practice guide](docs/practice.md).
 
-[Host setup](deploy/START.md) · [Agent commands](docs/guide.md#agent-commands) · [Provider examples](deploy/providers.example.json) · [Build and test](docs/development.md) · [Release pipeline](docs/releases.md) · [Beta checklist](docs/private-beta-review.md)
+## Security
+
+ACE runs on a trusted single-user computer, trusts loopback (`127.0.0.1:7070`) without login, and defaults built-in agents to **Don’t ask**. Keep port 7070 private, pair only devices you trust, and review [SECURITY.md](SECURITY.md) for the full threat model and private vulnerability reporting.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
+
+[Host setup](deploy/START.md) · [Agent commands](docs/guide.md#agent-commands) · [Provider examples](deploy/providers.example.json) · [Build and test](docs/development.md) · [Release pipeline](docs/releases.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)

@@ -4,16 +4,26 @@ use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, Row, params};
 use std::path::Path;
 
-const SPACES: &str = "SELECT w.id,w.path,w.root,w.name,w.branch,w.pinned,w.archived,
- (SELECT count(*) FROM chats WHERE coalesce(worktree_path,workspace_path)=w.path
-    AND archived=0 AND id NOT IN (SELECT chat_id FROM archived_schedule_chats)),
+const ACTIVE_CHATS: &str = "FROM chats WHERE coalesce(worktree_path,workspace_path)=w.path
+    AND archived=0 AND id NOT IN (SELECT chat_id FROM archived_schedule_chats)";
+// Match Chat.unread even when a higher-priority status hides the unread dot.
+const UNREAD: &str = "AND (EXISTS(SELECT 1 FROM chat_unread_markers WHERE chat_id=chats.id)
+    OR EXISTS(SELECT 1 FROM chat_attention WHERE chat_id=chats.id AND kind IN ('unread','error')))";
+
+fn spaces(suffix: &str) -> String {
+    format!(
+        "SELECT w.id,w.path,w.root,w.name,w.branch,w.pinned,w.archived,
+ (SELECT count(*) {ACTIVE_CHATS}),
  (SELECT count(*) FROM chats WHERE coalesce(worktree_path,workspace_path)=w.path
     AND archived=1),
  w.branch IS NOT NULL AND EXISTS(
     SELECT 1 FROM chats c JOIN schedule_runs r ON c.id=r.chat_id
     JOIN schedules s ON s.id=r.schedule_id
-    WHERE c.worktree_path=w.path AND r.archive AND json_extract(s.data,'$.workspace_id')<>w.id)
- FROM workspaces w";
+    WHERE c.worktree_path=w.path AND r.archive AND json_extract(s.data,'$.workspace_id')<>w.id),
+ (SELECT count(*) {ACTIVE_CHATS} {UNREAD})
+ FROM workspaces w {suffix}"
+    )
+}
 
 fn workspace(r: &Row<'_>) -> rusqlite::Result<Workspace> {
     let path: String = r.get(1)?;
@@ -30,6 +40,7 @@ fn workspace(r: &Row<'_>) -> rusqlite::Result<Workspace> {
         pinned: r.get(5)?,
         archived: r.get(6)?,
         chats: r.get(7)?,
+        unread_chats: r.get(10)?,
         archived_chats: r.get(8)?,
         archived_runs_only: r.get::<_, u32>(7)? == 0 && r.get::<_, u32>(8)? == 0 && r.get(9)?,
     })
@@ -60,12 +71,12 @@ impl AceStore {
             "INSERT OR IGNORE INTO workspaces(path,root,name,branch) VALUES (?,?,?,?)",
             params![path, root, name, branch],
         )?;
-        Ok(db.query_row(&format!("{SPACES} WHERE path=?"), [path], workspace)?)
+        Ok(db.query_row(&spaces("WHERE path=?"), [path], workspace)?)
     }
     pub fn workspaces(&self) -> Result<Vec<Workspace>> {
         let db = self.conn.lock();
-        let mut q = db.prepare(&format!(
-            "{SPACES} ORDER BY archived,pinned DESC,name COLLATE NOCASE,id"
+        let mut q = db.prepare(&spaces(
+            "ORDER BY archived,pinned DESC,name COLLATE NOCASE,id",
         ))?;
         Ok(q.query_map([], workspace)?
             .collect::<rusqlite::Result<_>>()?)
@@ -74,8 +85,15 @@ impl AceStore {
         Ok(self
             .conn
             .lock()
-            .query_row(&format!("{SPACES} WHERE id=?"), [id], workspace)
+            .query_row(&spaces("WHERE id=?"), [id], workspace)
             .optional()?)
+    }
+    pub fn workspace_unread(&self, path: &str) -> Result<(i64, u32)> {
+        Ok(self.conn.lock().query_row(
+            &format!("SELECT w.id,(SELECT count(*) {ACTIVE_CHATS} {UNREAD}) FROM workspaces w WHERE w.path=?"),
+            [path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
     }
     pub fn workspace_active(&self, path: &str) -> Result<bool> {
         Ok(self.conn.lock().query_row(

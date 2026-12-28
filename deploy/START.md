@@ -2,7 +2,7 @@
 
 ACE is an Agent Control Environment that runs on the computer holding your projects. Connect from your browser or the Android app. You do not need an ACE account, a gateway or a separate web server.
 
-**Private beta participants** should follow the separate practice guide. The general setup below uses real agents. Built-in agents default to **Don’t ask** and can run commands as you and edit files outside your project. Use a trusted single-user computer.
+**Safety note:** Built-in agents default to **Don’t ask** and can run commands as you and edit files outside your project. Use a trusted single-user computer and review agent permissions before your first task.
 
 ## Start on Linux or macOS
 

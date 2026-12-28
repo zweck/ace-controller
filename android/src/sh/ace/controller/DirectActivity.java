@@ -127,13 +127,18 @@ public final class DirectActivity extends AceActivity {
             String taskId = evt.optString("task_id", "");
             String destination = taskId.isEmpty() ? chatId : chatId + "#" + taskId;
             if ("chat_subagent_approval_requested".equals(type)) {
-                String prefix = "ACE · Approval needed";
+                boolean isScreenHandoff = "Screen handoff".equals(evt.optString("summary", ""));
+                String prefix = isScreenHandoff ? "ACE · Screen handoff" : "ACE · Approval needed";
                 String chatTitle = evt.optString("chat_title", "").trim();
                 String heading = chatTitle.isEmpty() ? prefix : (prefix + " · " + chatTitle);
                 String approvalTitle = evt.optString("title", "").trim();
-                String body = approvalTitle.isEmpty()
-                        ? "A running subagent is waiting for your approval."
-                        : ("Subagent waiting: " + approvalTitle);
+                String body = isScreenHandoff
+                        ? (approvalTitle.isEmpty()
+                                ? "Tap Take control to interact with your host screen."
+                                : approvalTitle)
+                        : (approvalTitle.isEmpty()
+                                ? "A running subagent is waiting for your approval."
+                                : ("Subagent waiting: " + approvalTitle));
                 postCompletionNotification(heading, body, destination, false);
                 return;
             }
@@ -151,18 +156,25 @@ public final class DirectActivity extends AceActivity {
             if (!"chat_finished".equals(type) || !evt.optBoolean("turn_done", false)) return;
             String status = evt.optString("status", "");
             if ("stopped".equals(status)) return;
-            boolean failed = "failed".equals(status);
+            String verdict = evt.optString("failure_verdict", "");
+            boolean confirmedFailure = "confirmed_failure".equals(verdict);
+            boolean falseNegative = "false_negative".equals(verdict);
+            boolean failed = "failed".equals(status) || confirmedFailure;
             boolean isCheck = evt.optBoolean("is_check", false);
             boolean requiresApproval = evt.optBoolean("requires_approval", false);
             boolean needsInput = evt.optBoolean("needs_input", false);
-            String prefix = failed
+            String prefix = "failed".equals(status)
                     ? "ACE · Turn failed"
-                    : requiresApproval
-                            ? "ACE · Approval needed"
-                            : needsInput
-                                    ? "ACE · Input needed"
-                                    : isCheck ? "ACE · Check finished"
-                                    : (!taskId.isEmpty() ? "ACE · Task finished" : "ACE · Reply ready");
+                    : confirmedFailure
+                            ? "ACE · Failure confirmed"
+                            : requiresApproval
+                                    ? "ACE · Approval needed"
+                                    : needsInput
+                                            ? "ACE · Input needed"
+                                            : falseNegative
+                                                    ? "ACE · False negative cleared"
+                                                    : isCheck ? "ACE · Check finished"
+                                                    : (!taskId.isEmpty() ? "ACE · Task finished" : "ACE · Reply ready");
             String title = evt.optString("title", "").trim();
             String heading = title.isEmpty() ? prefix : (prefix + " · " + title);
             String summary = evt.optString("summary", "").trim();

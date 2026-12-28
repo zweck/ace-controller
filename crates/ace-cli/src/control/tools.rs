@@ -26,6 +26,38 @@ pub enum AgentTool {
     /// Request human control of an isolated browser demo from a running task
     #[command(subcommand)]
     Browser(Browser),
+    /// Request or manage interactive human-in-the-loop screen handoff on this host
+    #[command(subcommand)]
+    Handoff(Handoff),
+}
+
+#[derive(Subcommand)]
+pub enum Handoff {
+    /// Inspect host handoff toggle, display preflight status, and any active session
+    Status,
+    /// Pause this agent and let the user interact with the host screen, then resume on handback
+    Screen {
+        /// Short public reason shown in chat (never include secrets)
+        #[arg(long)]
+        reason: String,
+        /// Optional extra context shown on the handoff card
+        #[arg(long)]
+        detail: Option<String>,
+        /// Optional display ID from `ace handoff status`
+        #[arg(long)]
+        display: Option<String>,
+        /// Maximum seconds to wait for user handback (15–900, default 600)
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+        /// Context ID (defaults to ACE_CONTEXT_ID)
+        #[arg(long, env = "ACE_CONTEXT_ID")]
+        context: Option<Uuid>,
+        /// Running subagent task ID (defaults to ACE_TASK_ID when inside a subagent)
+        #[arg(long, env = "ACE_TASK_ID")]
+        task: Option<Uuid>,
+    },
+    /// Immediately cancel any pending or active handoff session on this host
+    Cancel,
 }
 
 #[derive(Subcommand)]
@@ -192,10 +224,13 @@ fn manifest() -> Value {
         "voice list",
         "voice show",
         "orchestrator ask",
+        "handoff status",
     ];
     const WRITE: &[&str] = &[
         "browser handoff",
         "browser finish-demo",
+        "handoff screen",
+        "handoff cancel",
         "workspace create",
         "workspace edit",
         "context create",
@@ -363,6 +398,89 @@ impl Host<'_> {
             AgentTool::Browser(command) => browser_command(command).await,
             #[cfg(not(unix))]
             AgentTool::Browser(_) => anyhow::bail!("Browser Handoff requires Linux"),
+            AgentTool::Handoff(cmd) => match cmd {
+                Handoff::Status => match self.get("handoff/config").await {
+                    Ok(cfg) => Ok(cfg),
+                    Err(_) => self.get("handoff/status").await,
+                },
+                Handoff::Cancel => {
+                    self.request(Method::POST, "handoff/cancel", json!({}))
+                        .await
+                }
+                Handoff::Screen {
+                    reason,
+                    detail,
+                    display,
+                    timeout,
+                    context,
+                    task,
+                } => {
+                    let clean_reason = reason.trim();
+                    ensure!(
+                        !clean_reason.is_empty(),
+                        "Provide --reason describing what the user should complete on screen"
+                    );
+                    let chat_id = context.context(
+                        "Specify --context or run inside an ACE context (ACE_CONTEXT_ID)",
+                    )?;
+                    let timeout_secs = timeout.clamp(15, 900);
+                    let mut payload = json!({
+                        "kind": "screen",
+                        "reason": clean_reason,
+                        "timeout_secs": timeout_secs,
+                    });
+                    if let Some(tid) = task {
+                        payload["task_id"] = json!(tid);
+                    }
+                    if let Some(d) = detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        payload["detail"] = json!(d);
+                    }
+                    if let Some(disp) = display.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        payload["display"] = json!(disp);
+                    }
+                    let initial = self
+                        .request_with_timeout(
+                            Method::POST,
+                            &format!("chats/{chat_id}/handoff/request"),
+                            payload,
+                            Duration::from_secs(30),
+                        )
+                        .await?;
+                    let handoff_id = initial["handoff_id"]
+                        .as_str()
+                        .context("Missing handoff_id in handoff request response")?;
+                    let deadline =
+                        std::time::Instant::now() + Duration::from_secs(timeout_secs + 15);
+                    loop {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            return Ok(json!({
+                                "action": "expired",
+                                "handoff_id": handoff_id,
+                                "reason": "Timed out waiting for screen handoff return.",
+                            }));
+                        }
+                        let wait_ms = (remaining.as_millis() as u64).clamp(100, 20_000);
+                        let mut query = format!("wait_ms={wait_ms}");
+                        if let Some(tid) = task {
+                            query.push_str(&format!("&task_id={tid}"));
+                        }
+                        let res = self
+                            .request_with_timeout(
+                                Method::GET,
+                                &format!("chats/{chat_id}/handoff/{handoff_id}/wait?{query}"),
+                                Value::Null,
+                                Duration::from_secs(30),
+                            )
+                            .await?;
+                        if !res.is_null() {
+                            return Ok(res);
+                        }
+                    }
+                }
+            },
             AgentTool::Orchestrator(Orchestrator::Ask {
                 question,
                 title,

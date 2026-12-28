@@ -6,7 +6,7 @@ const key = "/.ace-ui/" + RELEASE;
 const types = {
   js: "text/javascript", css: "text/css", html: "text/html; charset=utf-8",
   png: "image/png", jpg: "image/jpeg", svg: "image/svg+xml",
-  json: "application/manifest+json", LICENSE: "text/plain",
+  json: "application/manifest+json", wasm: "application/wasm", LICENSE: "text/plain",
 };
 
 self.addEventListener("install", event => {
@@ -63,7 +63,11 @@ async function asset(path) {
     "Referrer-Policy": "no-referrer",
     "Content-Security-Policy": path === "/preview-runner.html"
       ? "frame-ancestors 'self'; sandbox allow-scripts"
-      : "default-src 'none'; frame-ancestors 'none'; sandbox",
+      : path === "/whisper-worker.js"
+        ? "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; frame-ancestors 'none'"
+        : path === "/whisper-capture-worklet.js"
+          ? "default-src 'none'; script-src 'self'; frame-ancestors 'none'"
+          : "default-src 'none'; frame-ancestors 'none'; sandbox",
   };
   return new Response(Uint8Array.from(atob(files[path]), c => c.charCodeAt(0)), { headers });
 }

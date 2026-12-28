@@ -24,8 +24,10 @@ __pycache__/
 
 # Generated Android and iOS files
 android/build/
+android/jni/build-*/
 android/*.apk
 android/*.apk.idsig
+whisper/wasm/build/
 ios/Resources/ui/
 ios/Resources/Assets.xcassets/AppIcon.appiconset/icon.png
 ios/AceController.xcodeproj/

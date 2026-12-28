@@ -542,6 +542,7 @@ async function run() {
   await openChat(chat.id);
   await page.evaluate(() => {
     delete window.AceNative;
+    localStorage.setItem("ace.sttEngine", "system");
     window.SpeechRecognition = class {
       start(){window.rec=this;}
       abort(){window.aborted=true;}

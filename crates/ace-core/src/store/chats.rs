@@ -1,7 +1,7 @@
 use super::AceStore;
 use ace_protocol::{
     AssumedIntentConfig, Chat, ChatAttention, ChatLoopConfig, ChatMessage, ChatTarget, ContextTask,
-    PairedDevice, PendingClarification, PendingInput, ReplyStatus, TaskProgress,
+    FailureVerdict, PairedDevice, PendingClarification, PendingInput, ReplyStatus, TaskProgress,
 };
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
@@ -403,6 +403,10 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS chat_progress(
             message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
             progress TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS chat_failure_checks(
+            message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+            verdict TEXT NOT NULL CHECK(verdict IN ('checking','false_negative','retrying','confirmed_failure'))
         );
         CREATE TABLE IF NOT EXISTS chat_tool_outputs(
             message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -817,6 +821,10 @@ fn message(r: &Row<'_>) -> rusqlite::Result<ChatMessage> {
         progress: r
             .get::<_, Option<String>>(13)?
             .map(|json| serde_json::from_str(&json).map_err(decode))
+            .transpose()?,
+        failure_verdict: r
+            .get::<_, Option<String>>(17)?
+            .map(|v| serde_json::from_value(v.into()).map_err(decode))
             .transpose()?,
     })
 }
@@ -1412,6 +1420,10 @@ impl AceStore {
             params![target_override, Utc::now().to_rfc3339(), reply],
         )?;
         let check = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO chat_failure_checks(message_id, verdict) VALUES(?1, 'checking')",
+            [check],
+        )?;
         tx.commit()?;
         let tail = if truncated {
             tail
@@ -1647,18 +1659,43 @@ impl AceStore {
         worker_target: &ChatTarget,
         review_note: &str,
     ) -> Result<i64> {
+        self.continue_after_check(chat, check_id, Some(task), worker_target, review_note)
+    }
+
+    /// Complete a completion or failure check that requested follow-up work and
+    /// atomically start the continuation pass (supporting both delegated tasks
+    /// and direct main-chat turns).
+    pub fn continue_after_check(
+        &self,
+        chat: Uuid,
+        check_id: i64,
+        task: Option<Uuid>,
+        worker_target: &ChatTarget,
+        review_note: &str,
+    ) -> Result<i64> {
         let mut db = self.conn.lock();
         let tx = db.transaction()?;
         let chat_key = chat.to_string();
-        let task_key = task.to_string();
-        let (prev_reply, dictated): (i64, bool) = tx.query_row(
-            "SELECT t.reply_id, t.dictated
-             FROM messages m
-             JOIN chat_assignments t ON t.chat_id=m.chat_id AND t.request_id=m.request_id
-             WHERE m.id=?1 AND m.chat_id=?2 AND m.role='check' AND m.status='running' AND t.task_id=?3",
-            params![check_id, chat_key, task_key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let task_key = task.map(|t| t.to_string());
+        let (prev_reply, dictated): (i64, bool) = if let Some(ref tk) = task_key {
+            tx.query_row(
+                "SELECT t.reply_id, t.dictated
+                 FROM messages m
+                 JOIN chat_assignments t ON t.chat_id=m.chat_id AND t.request_id=m.request_id
+                 WHERE m.id=?1 AND m.chat_id=?2 AND m.role='check' AND m.status='running' AND t.task_id=?3",
+                params![check_id, chat_key, tk],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        } else {
+            tx.query_row(
+                "SELECT t.reply_id, t.dictated
+                 FROM messages m
+                 JOIN chat_assignments t ON t.chat_id=m.chat_id AND t.request_id=m.request_id
+                 WHERE m.id=?1 AND m.chat_id=?2 AND m.role='check' AND m.status='running' AND t.task_id IS NULL",
+                params![check_id, chat_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        };
         ensure!(
             tx.execute(
                 "UPDATE messages SET body=?1, status='completed' WHERE id=?2 AND chat_id=?3 AND status='running' AND role='check'",
@@ -1666,6 +1703,10 @@ impl AceStore {
             )? == 1,
             "Completion check is no longer running"
         );
+        tx.execute(
+            "UPDATE chat_failure_checks SET verdict='retrying' WHERE message_id=?1",
+            [check_id],
+        )?;
         let (root_reply, scope): (i64, String) = tx
             .query_row(
                 "SELECT root_reply, scope FROM chat_parts WHERE reply_id=?1",
@@ -1921,7 +1962,8 @@ impl AceStore {
             )
             SELECT t.task_id, substr(coalesce(nullif(p.scope,''),u.body),1,320), u.id,
                    m.id,m.role,m.status,m.created_at,m.target,
-                   (a.message_id IS NOT NULL OR ai.pending_message_id IS NOT NULL) waiting
+                   (a.message_id IS NOT NULL OR ai.pending_message_id IS NOT NULL) waiting,
+                   fc.verdict
             FROM tasks t JOIN messages m ON m.id=t.latest_id AND m.chat_id=?1
             JOIN chat_assignments first ON first.reply_id=t.first_id
             LEFT JOIN chat_parts p ON p.reply_id=first.reply_id
@@ -1929,6 +1971,7 @@ impl AceStore {
             JOIN messages u ON u.chat_id=?1 AND u.request_id=coalesce(root.request_id,first.request_id) AND u.role='user'
             LEFT JOIN chat_attention a ON a.message_id=m.id AND a.kind='needs_input'
             LEFT JOIN chat_assumed_intent ai ON ai.chat_id=?1 AND ai.pending_message_id=m.id
+            LEFT JOIN chat_failure_checks fc ON fc.message_id=m.id
             WHERE m.id IN recent OR (?3 IS NULL AND (m.status='running' OR waiting))
             ORDER BY m.id DESC",
         )?;
@@ -1947,6 +1990,10 @@ impl AceStore {
                     created_at: r.get::<_, String>(6)?.parse().map_err(decode)?,
                     target: serde_json::from_str(&r.get::<_, String>(7)?).map_err(decode)?,
                     needs_input: r.get(8)?,
+                    failure_verdict: r
+                        .get::<_, Option<String>>(9)?
+                        .map(|v| serde_json::from_value(v.into()).map_err(decode))
+                        .transpose()?,
                 })
             },
         )?;
@@ -1995,12 +2042,14 @@ impl AceStore {
                       CASE WHEN m.role!='user' THEN NULLIF(p.scope,'') END, progress.progress,
                       EXISTS(SELECT 1 FROM chat_attention WHERE message_id=m.id AND kind!='needs_input'),
                       EXISTS(SELECT 1 FROM chat_attention WHERE message_id=m.id AND kind='needs_input'),
-                      EXISTS(SELECT 1 FROM timed_approval_cards WHERE message_id=m.id)
+                      EXISTS(SELECT 1 FROM timed_approval_cards WHERE message_id=m.id),
+                      fc.verdict
                       FROM messages m LEFT JOIN chat_assignments t USING(chat_id,request_id)
                       LEFT JOIN chat_parts p ON p.reply_id=t.reply_id
                       LEFT JOIN chat_assignments root ON root.reply_id=p.root_reply
                       LEFT JOIN chat_summaries s ON s.message_id=m.id
                       LEFT JOIN chat_progress progress ON progress.message_id=m.id
+                      LEFT JOIN chat_failure_checks fc ON fc.message_id=m.id
                       WHERE m.chat_id=?1 AND m.id<?2 AND (?6 IS NULL OR m.id>?6)
                       AND (?3 IS NULL OR coalesce(root.request_id,m.request_id)=?3)
                       AND (?5 IS NULL OR (t.task_id=?5 AND (m.role!='user' OR p.reply_id IS NULL)))
@@ -2638,7 +2687,19 @@ impl AceStore {
         error: Option<&str>,
         needs_input: bool,
     ) -> Result<()> {
+        self.finish_reply_with_failure_verdict(id, status, error, needs_input, None)
+    }
+
+    pub fn finish_reply_with_failure_verdict(
+        &self,
+        id: i64,
+        status: ReplyStatus,
+        error: Option<&str>,
+        needs_input: bool,
+        failure_verdict: Option<FailureVerdict>,
+    ) -> Result<()> {
         let value = serde_json::to_value(status)?;
+        let verdict_val = failure_verdict.map(serde_json::to_value).transpose()?;
         let mut db = self.conn.lock();
         let tx = db.transaction()?;
         ensure!(
@@ -2648,8 +2709,18 @@ impl AceStore {
             )? == 1,
             "Reply already ended"
         );
+        if let Some(ref v) = verdict_val {
+            tx.execute(
+                "INSERT INTO chat_failure_checks(message_id, verdict) VALUES(?1, ?2)
+                 ON CONFLICT(message_id) DO UPDATE SET verdict=excluded.verdict",
+                params![id, v.as_str()],
+            )?;
+        }
         let kind = match status {
             ReplyStatus::Completed if needs_input => Some("needs_input"),
+            ReplyStatus::Completed if failure_verdict == Some(FailureVerdict::ConfirmedFailure) => {
+                Some("error")
+            }
             ReplyStatus::Completed => Some("unread"),
             ReplyStatus::Interrupted | ReplyStatus::Failed => Some("error"),
             _ => None,
@@ -2816,6 +2887,19 @@ impl AceStore {
             .optional()?)
     }
 
+    /// Look up the human-readable pairing label for an authenticated device hash.
+    pub fn device_label_by_hash(&self, hash: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT label FROM devices WHERE token_hash=?",
+                [hash],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn device_valid(&self, hash: &str) -> bool {
         self.check_device(hash).unwrap_or(false)
     }
@@ -2935,6 +3019,44 @@ mod tests {
         assert_eq!(attention(), Some(Error));
         assert!(db.mark_read(c.id, &[interrupted]).unwrap());
         assert_eq!(attention(), None);
+    }
+
+    #[test]
+    fn workspace_unread_counts_distinct_active_chats_across_pages() {
+        let db = AceStore::open_in_memory().unwrap();
+        let root = db
+            .register_workspace("/tmp/ace", "/tmp/ace", "main", None)
+            .unwrap();
+        let ws = db
+            .register_workspace("/tmp/ace/topic", "/tmp/ace", "topic", Some("topic"))
+            .unwrap();
+        let check = |expected| {
+            assert_eq!(db.workspace_unread(&ws.path).unwrap(), (ws.id, expected));
+            assert_eq!(db.workspace(ws.id).unwrap().unwrap().unread_chats, expected);
+            assert_eq!(db.workspace(root.id).unwrap().unwrap().unread_chats, 0);
+        };
+        let first = thread(&db);
+        for status in [ReplyStatus::Completed, ReplyStatus::Failed] {
+            let reply = db
+                .start_turn(first.id, &first.target, Uuid::new_v4(), "go")
+                .unwrap();
+            db.finish_reply(reply, status, None).unwrap();
+        }
+        db.set_chat_unread(first.id, true).unwrap();
+        for _ in 0..50 {
+            thread(&db);
+        }
+        let last = thread(&db);
+        assert!(!db.chats(0, Some(ws.id)).unwrap().iter().any(|c| c.unread));
+        check(1);
+        db.set_chat_unread(last.id, true).unwrap();
+        check(2);
+        db.set_chat_archived(first.id, true).unwrap();
+        check(1);
+        db.set_chat_unread(last.id, false).unwrap();
+        check(0);
+        db.set_chat_archived(first.id, false).unwrap();
+        check(1);
     }
 
     #[test]
@@ -4924,5 +5046,98 @@ mod tests {
         let task_ctx = db.context_before(c.id, Some(task2), check2).unwrap();
         assert!(task_ctx.contains("Wrote 10 crates"), "{task_ctx}");
         assert!(task_ctx.contains("[Work failed."), "{task_ctx}");
+        assert_eq!(
+            msgs.iter()
+                .find(|m| m.id == check2)
+                .unwrap()
+                .failure_verdict,
+            Some(FailureVerdict::Retrying)
+        );
+
+        // 3. Confirmed failure verdict sets Error attention and exposes verdict on both messages and tasks.
+        let req3 = Uuid::new_v4();
+        let root3 = db
+            .start_turn(c.id, &orch, req3, "Run broken deploy")
+            .unwrap();
+        let task3 = Uuid::new_v4();
+        let [reply3] = db
+            .delegate_turn_with_targets(
+                c.id,
+                root3,
+                &[(task3, "Run broken deploy", Some(&worker))],
+                None,
+            )
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (check3, _) = db
+            .begin_failure_check_with_target(reply3, "API timed out after 300 seconds", Some(&orch))
+            .unwrap();
+        assert_eq!(
+            db.messages(c.id, None)
+                .unwrap()
+                .iter()
+                .find(|m| m.id == check3)
+                .unwrap()
+                .failure_verdict,
+            Some(FailureVerdict::Checking)
+        );
+        db.append_reply(
+            check3,
+            "Confirmed legitimate failure: remote endpoint returned 500.",
+        )
+        .unwrap();
+        db.finish_reply_with_failure_verdict(
+            check3,
+            ReplyStatus::Completed,
+            None,
+            false,
+            Some(FailureVerdict::ConfirmedFailure),
+        )
+        .unwrap();
+        assert_eq!(
+            db.chat(c.id).unwrap().unwrap().attention,
+            Some(ace_protocol::ChatAttention::Error)
+        );
+        let tasks = db.context_tasks(c.id, None, Some(task3), 10).unwrap();
+        assert_eq!(
+            tasks[0].failure_verdict,
+            Some(FailureVerdict::ConfirmedFailure)
+        );
+
+        // 4. Direct main-chat failure check supports false negative and main-chat continuation.
+        let req4 = Uuid::new_v4();
+        let main_reply = db.start_turn(c.id, &orch, req4, "Direct API task").unwrap();
+        let (main_check, _) = db
+            .begin_failure_check_with_target(
+                main_reply,
+                "Agent timed out after 300s of silence",
+                Some(&orch),
+            )
+            .unwrap();
+        let main_cont = db
+            .continue_after_check(
+                c.id,
+                main_check,
+                None,
+                &orch,
+                "ACE checked the failure and prompted the agent to continue (retry 1/2):\n\nFinish.",
+            )
+            .unwrap();
+        db.append_reply(main_cont, "Completed on retry.").unwrap();
+        db.finish_reply(main_cont, ReplyStatus::Completed, None)
+            .unwrap();
+        let page = db.message_page(c.id, None, Some(req4)).unwrap();
+        assert_eq!(
+            page.iter()
+                .find(|m| m.id == main_check)
+                .unwrap()
+                .failure_verdict,
+            Some(FailureVerdict::Retrying)
+        );
+        let cont_msg = page.iter().find(|m| m.id == main_cont).unwrap();
+        assert_eq!(cont_msg.request_id, req4);
+        assert_eq!(cont_msg.task_id, None);
+        assert_eq!(cont_msg.status, ReplyStatus::Completed);
     }
 }

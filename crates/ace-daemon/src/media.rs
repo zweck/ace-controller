@@ -36,6 +36,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route(
             "/api/chats/{id}/linked-file/pdf",
             axum::routing::post(links::pdf_page),
+        )
+        .route(
+            "/api/chats/{id}/linked-file/asset",
+            axum::routing::post(links::html_asset),
         );
     routes
 }

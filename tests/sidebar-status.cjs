@@ -35,9 +35,9 @@ if (prompt.endsWith("Await confirmation")) {
 } else console.log("Reply ready");
 `;
 
-async function api(path, body) {
+async function api(path, body, method = body ? "POST" : "GET") {
   const res = await fetch(origin + "/api/" + path, {
-    method: body ? "POST" : "GET", headers: { "Content-Type": "application/json" },
+    method, headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   assert(res.ok, path + " " + res.status);
@@ -99,6 +99,16 @@ async function status(page, id, value) {
   assert.equal(await row(page, id).locator(".chat-status").count(), value ? 1 : 0);
 }
 
+async function workspaceBadge(page, count, selector = "#spaces .space-row.selected .space-link") {
+  await page.waitForFunction(([selector, count]) => {
+    const button = document.querySelector(selector);
+    const badge = button?.querySelector(".space-icon .space-unread");
+    return button && (count ? badge?.textContent === String(count) : !badge);
+  }, [selector, count]);
+  assert.equal(await page.getAttribute(selector, "aria-description"),
+    count ? count + (count === 1 ? " unread chat" : " unread chats") : null);
+}
+
 async function run() {
   mkdirSync(dir + "/home");
   mkdirSync(workspace);
@@ -114,8 +124,18 @@ async function run() {
   const failed = await create("Build Android app");
   const unread = await create("Review changes");
   const question = await create("Release checklist");
+  mkdirSync(dir + "/Other");
+  const other = await api("workspaces", { workspace_path: dir + "/Other" });
+  const otherLink = `#spaces [data-space-id="${other.id}"] .space-link`;
+  const otherChats = [];
+  for (let i = 0; i < 10; i++) {
+    const chat = await api("chats", { ...target, workspace_id: other.id, title: "Other " + i });
+    await api("chats/" + chat.id + "/read", { unread: true }, "PATCH");
+    otherChats.push(chat.id);
+  }
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM || "/usr/bin/chromium", args: ["--no-sandbox"] });
   const desktop = await client(false);
+  await workspaceBadge(desktop, 0);
   await send(running, "Hold this job");
   await send(failed, "Fail this test");
   await send(unread, "Review");
@@ -126,6 +146,19 @@ async function run() {
       await status(page, id, expected);
     assert(await row(page, question).getByText("Needs input", { exact: true }).isVisible());
     assert(await row(page, failed).getByText("Failed", { exact: true }).isVisible());
+    await workspaceBadge(page, 2);
+    await workspaceBadge(page, 2, "#workspace");
+    await workspaceBadge(page, 10, otherLink);
+    assert.equal(await page.textContent("#spaces .space-row.selected .space-link small"), "5");
+    assert.equal(await page.getAttribute(otherLink, "aria-expanded"), "false");
+    assert.equal(await page.locator("#contexts-" + other.id + " .history-row").count(), 0);
+    assert(await page.locator(otherLink).evaluate((link) => {
+      const badge = link.querySelector(".space-unread").getBoundingClientRect();
+      const label = link.querySelector("span").getBoundingClientRect();
+      const active = document.querySelector("#spaces .space-row.selected .space-link span").getBoundingClientRect();
+      return badge.width > 0 && badge.right < label.left && badge.top >= link.getBoundingClientRect().top &&
+        Math.abs(active.left - label.left) < 1;
+    }));
     assert(await page.locator("#history").evaluate((e) => e.scrollWidth <= e.clientWidth));
     if (shot) {
       await pause(500);
@@ -133,6 +166,16 @@ async function run() {
     }
   }
   console.log("PASS desktop and phone status icons on live events and initial load");
+  const otherChat = "chats/" + otherChats[0];
+  await api(otherChat + "/read", { unread: false }, "PATCH");
+  await workspaceBadge(desktop, 9, otherLink);
+  await workspaceBadge(phone, 9, otherLink);
+  await api("chats/" + otherChats[1] + "/archive", { archived: true }, "PATCH");
+  await workspaceBadge(desktop, 8, otherLink);
+  await workspaceBadge(phone, 8, otherLink);
+  await workspaceBadge(desktop, 2);
+  assert.equal(await desktop.locator("#contexts-" + other.id + " .history-row").count(), 0);
+  console.log("PASS collapsed workspace badges update without loading chats or changing the selected workspace");
   await desktop.fill("#draft", "Keep my draft");
   const order = () => desktop.locator("#spaces .history-row").evaluateAll(rows => rows.map(r => r.dataset.chatId));
   const before = await order();
@@ -143,6 +186,8 @@ async function run() {
   await desktop.fill("#contextName", "Unsaved rename");
   await desktop.click("#contextRead");
   await status(phone, unread, "");
+  await workspaceBadge(phone, 1);
+  await workspaceBadge(desktop, 1, "#workspace");
   await desktop.getByRole("button", { name: "Mark as unread", exact: true }).waitFor();
   assert.equal(await desktop.inputValue("#contextName"), "Unsaved rename");
   await desktop.keyboard.press("Escape");
@@ -159,6 +204,7 @@ async function run() {
   console.log("PASS mark read and unread sync in an open menu without navigating, reordering or losing a draft");
   await mark(phone, question, "Mark as unread");
   await desktop.waitForSelector('#spaces [data-status="needs_input"][data-unread]');
+  await workspaceBadge(desktop, 3);
   if (shot) await desktop.locator("#history").screenshot({ path: shot + "-pending.png", animations: "disabled" });
   await mark(desktop, question, "Mark as read");
   await status(phone, question, "needs_input");
@@ -236,6 +282,7 @@ async function run() {
   await start();
   const restored = await client(false);
   await status(restored, idle, "unread");
+  await workspaceBadge(restored, 2);
   await row(restored, idle).click();
   await status(restored, idle, "");
   await status(restored, unread, "unread");
@@ -244,6 +291,7 @@ async function run() {
   await status(restored, failed, "");
   await status(restored, running, "");
   await status(restored, question, "");
+  await workspaceBadge(restored, 0);
   assert.deepEqual(errors, []);
   console.log("PASS read state survives restart without browser storage");
 }

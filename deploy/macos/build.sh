@@ -17,8 +17,14 @@ done
 iconutil -c icns -o "$contents/Resources/ACE.icns" "$icons"
 
 xcrun swiftc -parse-as-library -target "$(uname -m)-apple-macosx13.0" -O deploy/macos/Launcher.swift -o "$contents/MacOS/AceLauncher"
+xcrun swiftc -parse-as-library -target "$(uname -m)-apple-macosx13.0" -O \
+  deploy/macos/ScreenHandoffHelper.swift -o "$contents/MacOS/AceScreenHandoff" \
+  -framework ScreenCaptureKit -framework CoreGraphics -framework ImageIO \
+  -framework UniformTypeIdentifiers -framework ApplicationServices -framework AppKit \
+  -framework CoreImage -framework CoreMedia -framework CoreVideo
 install -m755 "$binary" "$contents/MacOS/ace"
-install -m644 web/vendor/{markdown-it,xterm}.LICENSE "$contents/Resources/"
+install -m644 LICENSE-MIT LICENSE-APACHE web/vendor/{markdown-it,xterm}.LICENSE "$contents/Resources/"
+codesign --force --sign - "$contents/MacOS/AceScreenHandoff"
 codesign --force --sign - "$contents/MacOS/ace"
 codesign --force --sign - "$2/ACE.app"
 codesign --verify --deep --strict "$2/ACE.app"

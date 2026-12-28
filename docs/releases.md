@@ -4,7 +4,7 @@
 
 ## Outputs
 
-Each binary download has a matching `.sha256` file. The host archives include the CLI, the embedded web app, setup notes and third-party licence files.
+Each binary download has a matching `.sha256` file. The host archives include the CLI, the embedded web app, setup notes, and license files (`LICENSE-MIT`, `LICENSE-APACHE`, and third-party licences).
 
 | Actions artifact | File | Target |
 | --- | --- | --- |
@@ -38,16 +38,16 @@ The Android artifact on regular runs uses a disposable development identity. It 
 
 Both commands wait for the installer download to finish. An empty response or a download error stops the command before Bash runs the installer.
 
-For a private repository, sign in using `gh auth login` with an account that can read the repository. The [GitHub CLI release download command](https://cli.github.com/manual/gh_release_download) uses the latest published release when no tag is supplied.
-
-```bash
-(script=$(gh release download -R zweck/ace-controller -p install.sh -O -) && test -n "$script" && printf '%s\n' "$script" | bash)
-```
-
-For a public repository the [latest release asset link](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases) also works anonymously.
+For public releases, use the [latest release asset link](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases) with `curl`.
 
 ```bash
 (script=$(curl -fsSL https://github.com/zweck/ace-controller/releases/latest/download/install.sh) && test -n "$script" && printf '%s\n' "$script" | bash)
+```
+
+For authenticated downloads or private forks, sign in using `gh auth login` and run the [GitHub CLI release download command](https://cli.github.com/manual/gh_release_download).
+
+```bash
+(script=$(gh release download -R zweck/ace-controller -p install.sh -O -) && test -n "$script" && printf '%s\n' "$script" | bash)
 ```
 
 To inspect a specific version before installing it, replace `vX.Y.Z` with a published tag. Run the commands from a trusted project folder.
@@ -78,4 +78,4 @@ The release job pins the installer to its tag so a new release cannot change the
 
 For a local release APK, set `ACE_KEYSTORE` to the **file path** outside the checkout and export the other three values securely. Run `android/build-apk.sh --release`. The release path requires an existing keystore. Running without `--release` uses the development path. Keep all keys and passwords out of Git and build artifacts.
 
-For local Linux or Mac packaging, run `deploy/package.sh` on the target OS and architecture. This uses stable Rust and on Mac also needs the Xcode command line tools. Output goes to `target/dist` by default. A local archive also includes `android/ace-controller.apk` if present. CI builds the APK separately in a clean job. Keep the [Linux practice beta](private-beta.md) separate.
+For local Linux or Mac packaging, run `deploy/package.sh` on the target OS and architecture. This uses stable Rust and on Mac also needs the Xcode command line tools. Output goes to `target/dist` by default. A local archive also includes `android/ace-controller.apk` if present. CI builds the APK separately in a clean job. Keep the [Linux practice build](practice.md) separate.

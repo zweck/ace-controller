@@ -1,4 +1,5 @@
 import { scope, storage as localStorage } from "./web-link.js";
+import { cacheSet } from "./cache.js";
 import { icon } from "./icons.js";
 import { enableWorkspaceReorder } from "./workspace-reorder.js";
 
@@ -94,19 +95,58 @@ function button(label, cls = "") {
   return b;
 }
 
+function unreadBadge(link, count) {
+  const glyph = link.querySelector(".space-icon");
+  let badge = glyph.querySelector(".space-unread");
+  if (!count) {
+    if (!badge) return;
+    badge.remove();
+    link.removeAttribute("aria-description");
+    return;
+  }
+  if (badge?.textContent === String(count)) return;
+  if (!badge) {
+    badge = document.createElement("b");
+    badge.className = "space-unread";
+    glyph.append(badge);
+  }
+  badge.textContent = String(count);
+  badge.title = count === 1 ? "1 unread chat" : count + " unread chats";
+  link.setAttribute("aria-description", badge.title);
+}
+
+// Update in place so a read on another device preserves focus and dragging.
+function renderWorkspaceUnread(space) {
+  const link = $("space-link-" + space.id);
+  if (link) unreadBadge(link, space.unread_chats);
+  if (space.id === selected) unreadBadge($("workspace"), space.unread_chats);
+}
+
+export function setWorkspaceUnread(id, count) {
+  const space = data?.items.find((w) => w.id === id);
+  if (!space || space.archived || space.unread_chats === count) return;
+  space.unread_chats = count;
+  renderWorkspaceUnread(space);
+  cacheSet("meta:workspaces", data);
+}
+
 function row(w, { hidden = false, orderGroup } = {}) {
   const scratch = w.id === data.scratch_id;
   const line = document.createElement("div");
   line.className = "space-row";
   line.dataset.spaceId = String(w.id);
   const name = button("", "space-link");
-  name.innerHTML = icon(scratch ? "prism" : w.root === w.path ? "folder" : "branch");
+  name.id = "space-link-" + w.id;
+  const glyph = document.createElement("i");
+  glyph.className = "space-icon";
+  glyph.setAttribute("aria-hidden", "true");
+  glyph.innerHTML = icon(scratch ? "prism" : w.root === w.path ? "folder" : "branch");
   const label = document.createElement("span");
   label.textContent = (w.pinned && !scratch ? "★ " : "") + w.name;
   name.title = w.path;
   const count = document.createElement("small");
   count.textContent = hidden ? "Show" : w.chats;
-  name.append(label, count);
+  name.append(glyph, label, count);
   line.append(name);
   if (hidden) {
     name.setAttribute("aria-label", "Show " + w.name + " in sidebar");
@@ -252,6 +292,7 @@ function render() {
     lastArchivedSig = archivedSig;
     $("archivedSpaces").replaceChildren(...archived.map((w) => row(w)));
   }
+  for (const w of activeWorkspaces()) renderWorkspaceUnread(w);
   notifySpaces();
 }
 

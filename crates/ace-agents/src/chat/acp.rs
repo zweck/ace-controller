@@ -25,7 +25,24 @@ use uuid::Uuid;
 
 // agy can go quiet until a background command finishes. Bound that wait
 // even if the command hangs or the provider never sends its final update.
-const COMMAND_SILENCE_LIMIT: Duration = Duration::from_secs(30 * 60);
+const COMMAND_SILENCE_LIMIT: Duration = super::COMMAND_SILENCE_LIMIT;
+
+fn sanitize_acp_detail(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (i, ch) in collapsed.chars().enumerate() {
+        if i >= 240 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
 
 /// Standalone agent runs retain their configurable stall alert and recovery.
 pub struct Watchdog {
@@ -711,10 +728,17 @@ impl Connection {
             let method = event["method"].as_str();
             if method.is_none() {
                 ensure!(*id == self.id, "Unexpected response from Antigravity");
-                ensure!(
-                    event.get("error").is_none(),
-                    "Antigravity ACP failed during the turn."
-                );
+                if let Some(err) = event.get("error") {
+                    let detail = err["message"]
+                        .as_str()
+                        .or_else(|| err["data"]["message"].as_str())
+                        .map(sanitize_acp_detail)
+                        .unwrap_or_default();
+                    if detail.is_empty() {
+                        bail!("Antigravity ACP failed during the turn.");
+                    }
+                    bail!("Antigravity ACP failed during the turn. {detail}");
+                }
                 ensure!(
                     pending.is_empty(),
                     "Antigravity ended while waiting for permission."
@@ -727,14 +751,15 @@ impl Connection {
                     "Antigravity stopped before completing the turn."
                 );
                 ensure!(has_text, "Antigravity returned an empty response.");
-                ensure!(
-                    !tail.lines().last().is_some_and(|s| {
-                        let s = s.trim_start_matches(['⚠', '\u{fe0f}', ' ']);
-                        s.starts_with("agent executor error:")
-                            || s.starts_with("failed to construct executor:")
-                    }),
-                    "Antigravity reported an executor failure."
-                );
+                if let Some(last) = tail.lines().rev().find(|s| !s.trim().is_empty()) {
+                    let s = last.trim_start_matches(['⚠', '\u{fe0f}', ' ']);
+                    if s.starts_with("agent executor error:")
+                        || s.starts_with("failed to construct executor:")
+                    {
+                        let detail = sanitize_acp_detail(s);
+                        bail!("Antigravity reported an executor failure. {detail}");
+                    }
+                }
                 return Ok(ReplyStatus::Completed);
             }
             if !id.is_null() {
@@ -1522,6 +1547,77 @@ mod tests {
             let reply = run_oversized_case("full-access", "clean").await.unwrap();
             assert_eq!(reply, "ran-clean-big");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_error_and_executor_failure_preserve_sanitized_detail() {
+        async fn run_err_case(mode: &str) -> anyhow::Error {
+            let mut cmd = Command::new("sh");
+            cmd.current_dir(std::env::temp_dir()).args([
+                "-c",
+                r#"
+                read -r init
+                echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+                read -r new
+                echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}'
+                read -r prompt
+                if [ "$1" = "rpc_error" ]; then
+                    echo '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"API timed out after 300 seconds\nwith no answer"}}'
+                else
+                    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Working...\n⚠ agent executor error: 300s API stream timeout\n\n"}}}}'
+                    echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+                fi
+                "#,
+                "fixture",
+                mode,
+            ]);
+            let (events, _) = broadcast::channel(4);
+            let review = Review {
+                permissions: Permissions::new(events),
+                source: Source::Agent {
+                    agent_id: Uuid::new_v4(),
+                    title: "err-detail".into(),
+                },
+            };
+            let target: ChatTarget =
+                serde_json::from_value(json!({"provider":"antigravity"})).unwrap();
+            run(
+                cmd,
+                &target,
+                Turn {
+                    prompt: "test",
+                    review,
+                    watchdog: Watchdog {
+                        limit: Duration::from_secs(2),
+                        on_stall: None,
+                    },
+                    idle_paused: None,
+                    fallback_target: None,
+                },
+                std::future::pending(),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap_err()
+        }
+
+        let rpc_err = run_err_case("rpc_error").await.to_string();
+        assert!(
+            rpc_err.starts_with("Antigravity ACP failed during the turn."),
+            "{rpc_err}"
+        );
+        assert!(
+            rpc_err.contains("API timed out after 300 seconds with no answer"),
+            "{rpc_err}"
+        );
+
+        let exec_err = run_err_case("executor_error").await.to_string();
+        assert!(
+            exec_err.starts_with("Antigravity reported an executor failure."),
+            "{exec_err}"
+        );
+        assert!(exec_err.contains("300s API stream timeout"), "{exec_err}");
     }
 
     // Optional real compatibility check. No model prompt or user content is sent.

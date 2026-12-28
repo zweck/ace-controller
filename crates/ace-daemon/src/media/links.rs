@@ -23,6 +23,8 @@ const PDF_RENDER_MAX_BYTES: usize = 2 * 1024 * 1024;
 const PDF_TEXT_MAX_BYTES: usize = 128 * 1024;
 const PDF_INFO_MAX_BYTES: usize = 64 * 1024;
 const PDF_TOOL_TIMEOUT: Duration = Duration::from_secs(12);
+const HTML_ASSET_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const HTML_ASSET_SNIFF_BYTES: usize = 2048;
 // Non-final chunks must encode without base64 padding for the Android picker.
 const CHUNK: u64 = 384 * 1024;
 const DOCUMENT_TYPES: &[&str] = &[
@@ -344,6 +346,7 @@ struct LinkScope {
     ace_home_raw: Option<PathBuf>,
     ace_home_canon: Option<PathBuf>,
     home: Option<PathBuf>,
+    upload_only: bool,
     roots: Vec<AllowedRoot>,
 }
 
@@ -418,6 +421,7 @@ impl LinkScope {
             ace_home_raw: ace_dir.map(Path::to_path_buf),
             ace_home_canon: ace_dir.and_then(|p| p.canonicalize().ok()),
             home: home.map(Path::to_path_buf),
+            upload_only,
             roots: Vec::new(),
         };
         scope.push_root(AllowedRoot::new(uploads, UPLOADS_POLICY));
@@ -482,6 +486,13 @@ pub(super) struct PdfPageRequest {
     page: u32,
     #[serde(default)]
     text_only: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct HtmlAssetRequest {
+    message_id: i64,
+    href: String,
+    asset: String,
 }
 
 #[derive(Deserialize)]
@@ -552,6 +563,38 @@ pub(super) async fn pdf_page(
     .map_err(internal)?
 }
 
+pub(super) async fn html_asset(
+    state: App,
+    RoutePath(chat): RoutePath<Uuid>,
+    Json(req): Json<HtmlAssetRequest>,
+) -> Result<Json<Value>, Error> {
+    if req.href.is_empty()
+        || req.href.len() > 2048
+        || req.asset.trim().is_empty()
+        || req.asset.len() > 2048
+        || req.asset.contains('\0')
+    {
+        return Err(bad("Invalid HTML asset request"));
+    }
+    let (workspace, body, upload_only) = state
+        .store
+        .link_context(chat, req.message_id)
+        .map_err(internal)?
+        .ok_or_else(forbidden)?;
+    if !linked(&body, &req.href) {
+        return Err(forbidden());
+    }
+    let scope = LinkScope::for_chat(
+        &state,
+        Path::new(&workspace),
+        &crate::uploads::uploads_root(),
+        upload_only,
+    )?;
+    tokio::task::spawn_blocking(move || load_html_asset_in_scope(&scope, &req.href, &req.asset))
+        .await
+        .map_err(internal)?
+}
+
 fn forbidden() -> Error {
     err(
         StatusCode::FORBIDDEN,
@@ -590,6 +633,9 @@ struct VerifiedFile {
     extension: String,
     size: u64,
     revision: String,
+    canonical_path: PathBuf,
+    root_canonical: PathBuf,
+    media_mime: Option<&'static str>,
 }
 
 fn file_revision(m: &std::fs::Metadata) -> String {
@@ -656,10 +702,18 @@ fn open_verified_file(scope: &LinkScope, href: &str) -> Result<VerifiedFile, Err
     } else {
         scope.workspace.join(&decoded)
     };
+    open_verified_path(scope, &path, false)
+}
+
+fn open_verified_path(
+    scope: &LinkScope,
+    path: &Path,
+    image_only: bool,
+) -> Result<VerifiedFile, Error> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(forbidden());
     }
-    let (matched, relative) = match_root(&path, &scope.roots).ok_or_else(forbidden)?;
+    let (matched, relative) = match_root(path, &scope.roots).ok_or_else(forbidden)?;
     if !matched.policy.is_ace_safe_subdir && !matched.policy.is_workspace {
         let in_ace_home = scope
             .ace_home_raw
@@ -755,7 +809,17 @@ fn open_verified_file(scope: &LinkScope, href: &str) -> Result<VerifiedFile, Err
         return Err(forbidden());
     }
     let size = meta.len();
-    if size > LIMIT {
+    if image_only {
+        if size == 0 {
+            return Err(bad("Image file is empty"));
+        }
+        if size > HTML_ASSET_MAX_BYTES {
+            return Err(err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Image exceeds the 4 MiB HTML preview limit",
+            ));
+        }
+    } else if size > LIMIT {
         return Err(err(
             StatusCode::PAYLOAD_TOO_LARGE,
             "File exceeds the 2 GiB download limit",
@@ -763,16 +827,31 @@ fn open_verified_file(scope: &LinkScope, href: &str) -> Result<VerifiedFile, Err
     }
     // Media can exceed the inline preview limit. Still require the same
     // extension and file signature, inside the narrower chat link scope.
-    if !is_allowed_document(&name, &extension) {
+    let media_mime = if image_only {
+        let mut head = [0u8; HTML_ASSET_SNIFF_BYTES];
+        let n = file.read(&mut head).map_err(internal)?;
+        let Some(mime) =
+            detect_media_mime(relative, &head[..n]).filter(|m| m.starts_with("image/"))
+        else {
+            return Err(err(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Asset is not a supported image format",
+            ));
+        };
+        Some(mime)
+    } else if !is_allowed_document(&name, &extension) {
         let mut head = [0; 512];
         let n = file.read(&mut head).map_err(internal)?;
-        if detect_media_mime(relative, &head[..n]).is_none() {
+        let Some(mime) = detect_media_mime(relative, &head[..n]) else {
             return Err(err(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "ACE can’t open this file type. You can copy its path.",
             ));
-        }
-    }
+        };
+        Some(mime)
+    } else {
+        None
+    };
     let revision = file_revision(&meta);
     Ok(VerifiedFile {
         file,
@@ -780,7 +859,182 @@ fn open_verified_file(scope: &LinkScope, href: &str) -> Result<VerifiedFile, Err
         extension,
         size,
         revision,
+        canonical_path: root.join(relative),
+        root_canonical: root.to_path_buf(),
+        media_mime,
     })
+}
+
+fn normalize_lexical(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    let mut depth: usize = 0;
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                out.push(part);
+                depth += 1;
+            }
+            Component::ParentDir => {
+                if depth == 0 {
+                    return None;
+                }
+                out.pop();
+                depth -= 1;
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn extract_api_media_path(raw: &str) -> Option<String> {
+    let query = raw.strip_prefix("/api/media?")?;
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "path"
+            && !v.is_empty()
+        {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn html_asset_candidates(
+    scope: &LinkScope,
+    parent_dir: &Path,
+    parent_root: &Path,
+    raw_asset: &str,
+) -> Result<Vec<PathBuf>, Error> {
+    let trimmed = raw_asset.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(forbidden());
+    }
+    let unwrapped = extract_api_media_path(trimmed);
+    let candidate_raw = unwrapped.as_deref().unwrap_or(trimmed);
+    let without_query = candidate_raw.split(['?', '#']).next().unwrap_or_default();
+    let stripped = strip_file_scheme(without_query);
+    let decoded = percent_decode(stripped);
+    if decoded.is_empty()
+        || decoded.starts_with("//")
+        || decoded.contains([':', '\\'])
+        || decoded.chars().any(char::is_control)
+    {
+        return Err(forbidden());
+    }
+
+    let mut out = Vec::new();
+    if let Some(tail) = decoded.strip_prefix("~/") {
+        if scope.upload_only {
+            return Err(forbidden());
+        }
+        let home = scope.home.as_deref().ok_or_else(forbidden)?;
+        let norm = normalize_lexical(&home.join(tail)).ok_or_else(forbidden)?;
+        out.push(norm);
+        return Ok(out);
+    }
+
+    if decoded.starts_with('/') {
+        let abs = normalize_lexical(Path::new(&decoded)).ok_or_else(forbidden)?;
+        if scope.upload_only {
+            let Some((matched, rel)) = match_root(&abs, &scope.roots) else {
+                return Err(forbidden());
+            };
+            let canonical_abs = matched.canonical.join(rel);
+            if canonical_abs.starts_with(parent_dir) {
+                out.push(canonical_abs);
+            } else {
+                return Err(forbidden());
+            }
+        } else if match_root(&abs, &scope.roots).is_some() {
+            out.push(abs);
+        } else {
+            // Site-root-relative web paths like "/images/logo.png" resolve inside
+            // the HTML file's matched root (and optional "public/" subdir).
+            let rel = decoded.trim_start_matches('/');
+            if !rel.is_empty() {
+                if let Some(direct) = normalize_lexical(&parent_root.join(rel))
+                    && direct.starts_with(parent_root)
+                {
+                    out.push(direct);
+                }
+                if let Some(pub_path) = normalize_lexical(&parent_root.join("public").join(rel))
+                    && pub_path.starts_with(parent_root)
+                {
+                    out.push(pub_path);
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err(forbidden());
+        }
+        return Ok(out);
+    }
+
+    let rel = normalize_lexical(&parent_dir.join(&decoded)).ok_or_else(forbidden)?;
+    if scope.upload_only {
+        if !rel.starts_with(parent_dir) {
+            return Err(forbidden());
+        }
+    } else if !rel.starts_with(parent_root) {
+        return Err(forbidden());
+    }
+    out.push(rel);
+    Ok(out)
+}
+
+fn load_html_asset_in_scope(
+    scope: &LinkScope,
+    href: &str,
+    asset: &str,
+) -> Result<Json<Value>, Error> {
+    let parent = open_verified_file(scope, href)?;
+    if !matches!(parent.extension.as_str(), "html" | "htm" | "xhtml") {
+        return Err(bad("Asset previews are only available for HTML files"));
+    }
+    let parent_dir = parent.canonical_path.parent().ok_or_else(forbidden)?;
+    let candidates = html_asset_candidates(scope, parent_dir, &parent.root_canonical, asset)?;
+    let mut last_err = None;
+    for candidate in candidates {
+        match open_verified_path(scope, &candidate, true) {
+            Ok(VerifiedFile {
+                mut file,
+                name,
+                size,
+                revision: before,
+                media_mime,
+                ..
+            }) => {
+                let mime = media_mime.ok_or_else(|| {
+                    err(
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "Asset is not a supported image format",
+                    )
+                })?;
+                let mut bytes = vec![0u8; size as usize];
+                file.seek(SeekFrom::Start(0)).map_err(internal)?;
+                if file.read_exact(&mut bytes).is_err()
+                    || file_revision(&file.metadata().map_err(internal)?) != before
+                {
+                    return Err(bad("Image changed or could not be read. Reopen the link."));
+                }
+                return Ok(Json(json!({
+                    "mime": mime,
+                    "name": name,
+                    "size": bytes.len(),
+                    "data": encode_base64(&bytes),
+                })));
+            }
+            Err(e) if e.0 == StatusCode::NOT_FOUND => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| err(StatusCode::NOT_FOUND, "Image asset not found")))
 }
 
 fn chunk_in_scope(
@@ -942,6 +1196,7 @@ fn render_pdf_page_in_scope(
         extension,
         size,
         revision: before,
+        ..
     } = open_verified_file(scope, href)?;
     if extension != "pdf" {
         return Err(bad("File is not a PDF"));
@@ -1560,6 +1815,199 @@ startxref\n\
             )
             .is_err()
         );
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn html_asset_inlines_scoped_local_images_and_blocks_escapes() {
+        const TINY_PNG: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R',
+        ];
+        const TINY_JPG: &[u8] = &[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+        const TINY_SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\" fill=\"teal\"/></svg>";
+
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ace-html-asset-{}", Uuid::new_v4()));
+        let home = base.join("home");
+        let workspace = home.join("project");
+        let docs = workspace.join("docs");
+        let docs_images = docs.join("images");
+        let assets = workspace.join("assets");
+        let public_dir = workspace.join("public");
+        let pictures = home.join("Pictures");
+        let ace_dir = home.join(".ace");
+        let uploads = ace_dir.join("uploads");
+        let u1 = uploads.join("u1");
+        let u2 = uploads.join("u2");
+        let ssh = home.join(".ssh");
+        let git_dir = workspace.join(".git");
+
+        for d in [
+            &docs_images,
+            &assets,
+            &public_dir,
+            &pictures,
+            &u1,
+            &u2,
+            &ssh,
+            &git_dir,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        fs::write(docs.join("report.html"), b"<img src='chart.png'>").unwrap();
+        fs::write(docs.join("notes.md"), b"# Notes").unwrap();
+        fs::write(docs.join("chart.png"), TINY_PNG).unwrap();
+        fs::write(docs_images.join("my logo.svg"), TINY_SVG).unwrap();
+        fs::write(assets.join("hero.jpg"), TINY_JPG).unwrap();
+        fs::write(public_dir.join("banner.png"), TINY_PNG).unwrap();
+        fs::write(pictures.join("shot.png"), TINY_PNG).unwrap();
+        fs::write(docs.join("spoof.png"), b"API_KEY=secret").unwrap();
+        fs::write(docs.join("empty.png"), b"").unwrap();
+        fs::write(docs.join("clip.mp4"), b"1234ftypisom").unwrap();
+        fs::write(docs.join(".hidden.png"), TINY_PNG).unwrap();
+        fs::write(git_dir.join("leak.png"), TINY_PNG).unwrap();
+        fs::write(ssh.join("key.png"), TINY_PNG).unwrap();
+        fs::write(ace_dir.join("secret.png"), TINY_PNG).unwrap();
+        let big = File::create(docs.join("huge.png")).unwrap();
+        big.set_len(HTML_ASSET_MAX_BYTES + 1).unwrap();
+        let outside_img = base.join("outside.png");
+        fs::write(&outside_img, TINY_PNG).unwrap();
+        symlink(&outside_img, docs.join("escape.png")).unwrap();
+
+        fs::write(u1.join("page.html"), b"<img src='pic.png'>").unwrap();
+        fs::write(u1.join("pic.png"), TINY_PNG).unwrap();
+        fs::write(u2.join("other.png"), TINY_PNG).unwrap();
+
+        let scope = LinkScope::build(
+            &workspace,
+            &uploads,
+            false,
+            Some(&ace_dir),
+            Some(&home),
+            None,
+            &[],
+            &[],
+        );
+
+        for (asset, expected_mime) in [
+            ("chart.png", "image/png"),
+            ("./images/my%20logo.svg?v=2#icon", "image/svg+xml"),
+            ("../assets/hero.jpg", "image/jpeg"),
+            ("/assets/hero.jpg", "image/jpeg"),
+            ("/banner.png", "image/png"),
+            ("~/Pictures/shot.png", "image/png"),
+            (
+                &format!("file://{}", pictures.join("shot.png").display()),
+                "image/png",
+            ),
+            ("/api/media?path=chart.png&workspace_id=1", "image/png"),
+        ] {
+            let res = load_html_asset_in_scope(&scope, "docs/report.html", asset)
+                .unwrap_or_else(|e| panic!("expected {asset} to succeed, got {}: {}", e.0, e.1.0))
+                .0;
+            assert_eq!(res["mime"], expected_mime, "{asset}");
+            assert!(
+                res["data"].as_str().is_some_and(|d| !d.is_empty()),
+                "{asset}"
+            );
+        }
+
+        // Relative traversal out of the workspace root must be blocked.
+        assert_eq!(
+            load_html_asset_in_scope(&scope, "docs/report.html", "../../Pictures/shot.png")
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        // Security, type, size, and non-HTML parent rejections.
+        for (href, asset, expected) in [
+            ("docs/notes.md", "chart.png", StatusCode::BAD_REQUEST),
+            (
+                "docs/report.html",
+                "spoof.png",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                "docs/report.html",
+                "clip.mp4",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                "docs/report.html",
+                "notes.md",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            ("docs/report.html", "empty.png", StatusCode::BAD_REQUEST),
+            (
+                "docs/report.html",
+                "huge.png",
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            ("docs/report.html", ".hidden.png", StatusCode::FORBIDDEN),
+            (
+                "docs/report.html",
+                "../.git/leak.png",
+                StatusCode::FORBIDDEN,
+            ),
+            ("docs/report.html", "escape.png", StatusCode::NOT_FOUND),
+            (
+                "docs/report.html",
+                "https://example.invalid/a.png",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "docs/report.html",
+                "//example.invalid/a.png",
+                StatusCode::FORBIDDEN,
+            ),
+            ("docs/report.html", "~/.ssh/key.png", StatusCode::FORBIDDEN),
+            (
+                "docs/report.html",
+                "~/.ace/secret.png",
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let err = load_html_asset_in_scope(&scope, href, asset).unwrap_err();
+            assert_eq!(err.0, expected, "href={href} asset={asset} msg={}", err.1.0);
+        }
+
+        // Uploaded HTML (upload_only = true) may only load images in its own upload dir.
+        let upload_scope = LinkScope::build(
+            &workspace,
+            &uploads,
+            true,
+            Some(&ace_dir),
+            Some(&home),
+            None,
+            &[],
+            &[],
+        );
+        let page_href = format!("file://{}", u1.join("page.html").display());
+        assert_eq!(
+            load_html_asset_in_scope(&upload_scope, &page_href, "pic.png")
+                .unwrap()
+                .0["mime"],
+            "image/png"
+        );
+        for blocked in [
+            "../u2/other.png",
+            "~/Pictures/shot.png",
+            &format!("file://{}", assets.join("hero.jpg").display()),
+            &format!("file://{}", u2.join("other.png").display()),
+        ] {
+            assert_eq!(
+                load_html_asset_in_scope(&upload_scope, &page_href, blocked)
+                    .unwrap_err()
+                    .0,
+                StatusCode::FORBIDDEN,
+                "upload_only must block {blocked}"
+            );
+        }
 
         fs::remove_dir_all(base).unwrap();
     }

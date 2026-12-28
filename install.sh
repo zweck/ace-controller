@@ -20,7 +20,7 @@ download() {
     if [[ $tag == latest ]]; then base+=/latest/download; else base+="/download/$tag"; fi
     for file in "$archive" "$archive.sha256"; do
       curl --proto '=https' --proto-redir '=https' -fsSL "$base/$file" -o "$tmp/$file" ||
-        fail "Download failed. For a private release, sign in with gh auth login first."
+        fail "Download failed. Verify a release is published for your platform (or sign in with gh auth login for a private repository)."
     done
   fi
 }

@@ -142,6 +142,7 @@ pub struct AppState {
     pub prism_state: Mutex<PrismState>,
     pub permissions: Arc<ace_agents::chat::permissions::Permissions>,
     pub subagent_approvals: Arc<crate::chats::subagent_approvals::SubagentApprovals>,
+    pub handoff: Arc<crate::handoff::HandoffBroker>,
     pub target_limits: Arc<crate::chats::limits::TargetLimits>,
     pub chat_runs: crate::chats::Runs,
     pub device_changes: tokio::sync::watch::Sender<u64>,
@@ -180,6 +181,11 @@ impl AppState {
         let permissions = ace_agents::chat::permissions::Permissions::new(events.clone());
         let subagent_approvals =
             Arc::new(crate::chats::subagent_approvals::SubagentApprovals::new());
+        let handoff_path = db_path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("handoff.json");
+        let handoff = Arc::new(crate::handoff::HandoffBroker::new(handoff_path));
         let target_limits = Arc::new(crate::chats::limits::TargetLimits::new());
         let agents = Arc::new(AgentManager::new(existing_agents, permissions.clone()));
         let terminals = Arc::new(TerminalManager::new());
@@ -252,6 +258,7 @@ impl AppState {
                 prism_state: Mutex::new(PrismState::Idle),
                 permissions,
                 subagent_approvals,
+                handoff,
                 target_limits,
                 chat_runs: Default::default(),
                 device_changes: tokio::sync::watch::channel(0).0,

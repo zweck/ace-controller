@@ -4,7 +4,7 @@ use super::{Output, Session, activity, read_record};
 use ace_protocol::{ChatTarget, ReplyStatus};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
@@ -54,9 +54,15 @@ pub(super) async fn run(
     // Some server versions only supply the text in deltas. Prefer the final
     // record, and keep separate, bounded fallbacks per item until completion.
     let mut commands = HashMap::<String, activity::output::Buffer>::new();
+    let mut active_commands = HashSet::<String>::new();
     let mut summaries = HashMap::<String, (u64, activity::output::Buffer)>::new();
     let mut line = Vec::new();
     loop {
+        let silence_limit = if active_commands.is_empty() {
+            super::AGENT_IDLE_LIMIT
+        } else {
+            super::COMMAND_SILENCE_LIMIT
+        };
         tokio::select! {
             Some(()) = session.updates.recv(), if !turn.is_empty() && !pending => {
                 let Some(text) = (session.take_update)()? else {
@@ -69,7 +75,12 @@ pub(super) async fn run(
                 pending = true;
                 continue;
             }
-            _ = super::sleep_unless_paused(std::time::Duration::from_secs(300), &mut session.idle_paused) => bail!("Agent timed out after five minutes of silence"),
+            _ = super::sleep_unless_paused(silence_limit, &mut session.idle_paused) => {
+                if active_commands.is_empty() {
+                    bail!("Agent timed out after five minutes of silence");
+                }
+                bail!("Agent timed out after {}s of silence", silence_limit.as_secs());
+            }
             n = read_record(&mut reader, &mut line, 8*1024*1024) => {
                 ensure!(n? != 0,"Codex app server closed before the reply finished");
             }
@@ -146,6 +157,7 @@ pub(super) async fn run(
                         *closed = true;
                     }
                     commands.clear();
+                    active_commands.clear();
                     summaries.clear();
                     emit(Output::Adjusted)?;
                 }
@@ -251,6 +263,13 @@ pub(super) async fn run(
             Some(method @ ("item/started" | "item/completed")) => {
                 let item = &params["item"];
                 let id = item["id"].as_str().unwrap_or_default();
+                if item["type"] == "commandExecution" && !id.is_empty() && id.len() <= 256 {
+                    if method == "item/started" {
+                        active_commands.insert(id.to_owned());
+                    } else {
+                        active_commands.remove(id);
+                    }
+                }
                 if session.task.is_some()
                     && method == "item/completed"
                     && item["type"] == "reasoning"

@@ -10,6 +10,37 @@ use std::sync::LazyLock;
 #[folder = "../../web/"]
 struct WebAssets;
 
+#[derive(RustEmbed)]
+#[folder = "../../assets/whisper/"]
+struct WhisperAssets;
+
+pub const WHISPER_MODEL_FILE: &str = "ggml-tiny.en-q5_1.bin";
+pub const WHISPER_MODEL_CHUNK_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct WhisperModelMeta {
+    pub name: &'static str,
+    pub size: usize,
+    pub sha256: String,
+}
+
+static WHISPER_META: LazyLock<Option<WhisperModelMeta>> = LazyLock::new(|| {
+    let asset = WhisperAssets::get(WHISPER_MODEL_FILE)?;
+    Some(WhisperModelMeta {
+        name: WHISPER_MODEL_FILE,
+        size: asset.data.len(),
+        sha256: hex::encode(asset.metadata.sha256_hash()),
+    })
+});
+
+pub fn whisper_model_meta() -> Option<WhisperModelMeta> {
+    WHISPER_META.clone()
+}
+
+pub fn whisper_model_bytes() -> Option<std::borrow::Cow<'static, [u8]>> {
+    WhisperAssets::get(WHISPER_MODEL_FILE).map(|asset| asset.data)
+}
+
 // Releases can share a package version. Bind the navigation (including a
 // service worker's offline copy) to the actual UI that served it.
 pub(crate) static UI_REVISION: LazyLock<String> = LazyLock::new(|| {
@@ -80,6 +111,51 @@ fn asset_response(uri: Uri) -> Response {
     let raw = uri.path().trim_start_matches('/');
     let path = if raw.is_empty() { "index.html" } else { raw };
 
+    if let Some(sub) = path.strip_prefix("whisper/") {
+        if sub == "meta.json" {
+            let body = match whisper_model_meta() {
+                Some(meta) => serde_json::json!({
+                    "available": true,
+                    "name": meta.name,
+                    "size": meta.size,
+                    "sha256": meta.sha256,
+                    "url": format!("/whisper/{}", meta.name),
+                    "chunk_bytes": WHISPER_MODEL_CHUNK_BYTES,
+                }),
+                None => serde_json::json!({
+                    "available": false,
+                    "name": WHISPER_MODEL_FILE,
+                }),
+            };
+            return (
+                [
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+                body.to_string(),
+            )
+                .into_response();
+        }
+        if sub == WHISPER_MODEL_FILE
+            && let (Some(data), Some(meta)) = (whisper_model_bytes(), whisper_model_meta())
+        {
+            let etag = format!("\"{}\"", meta.sha256);
+            return (
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (
+                        header::CACHE_CONTROL,
+                        "public, max-age=31536000, immutable".to_string(),
+                    ),
+                    (header::ETAG, etag),
+                ],
+                data,
+            )
+                .into_response();
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
     let (path, asset) = match WebAssets::get(path) {
         Some(asset) => (path, asset),
         // Old clients must not see a successful save for a retired API.
@@ -115,6 +191,8 @@ fn asset_response(uri: Uri) -> Response {
                 header::CONTENT_TYPE,
                 if path == "manifest.json" {
                     "application/manifest+json"
+                } else if path.ends_with(".wasm") {
+                    "application/wasm"
                 } else {
                     mime.as_ref()
                 },
@@ -124,4 +202,45 @@ fn asset_response(uri: Uri) -> Response {
         content,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn whisper_routes_and_wasm_mime() {
+        let wasm_res = asset_response("/vendor/whisper-wasm.wasm".parse().unwrap());
+        assert_eq!(wasm_res.status(), StatusCode::OK);
+        assert_eq!(
+            wasm_res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/wasm")
+        );
+
+        let missing = asset_response("/whisper/does-not-exist.bin".parse().unwrap());
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let meta_res = asset_response("/whisper/meta.json".parse().unwrap());
+        assert_eq!(meta_res.status(), StatusCode::OK);
+        let body = to_bytes(meta_res.into_body(), 16 * 1024).await.unwrap();
+        let meta: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["name"], WHISPER_MODEL_FILE);
+        if meta["available"].as_bool() == Some(true) {
+            let model_res =
+                asset_response(format!("/whisper/{WHISPER_MODEL_FILE}").parse().unwrap());
+            assert_eq!(model_res.status(), StatusCode::OK);
+            assert_eq!(
+                model_res
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/octet-stream")
+            );
+            assert!(model_res.headers().contains_key(header::ETAG));
+        }
+    }
 }

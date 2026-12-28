@@ -1,6 +1,6 @@
 //! Ephemeral live approval requests raised by running subagents when the
 //! orchestrator cannot safely answer or approve on the user's behalf.
-use ace_protocol::SubagentApproval;
+use ace_protocol::{HandoffKind, SubagentApproval};
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -99,7 +99,7 @@ impl SubagentApprovals {
     }
 
     pub fn create(&self, input: CreateApproval) -> Result<SubagentApproval, CreateError> {
-        self.insert(input, false)
+        self.insert(input, false, None, None)
     }
 
     #[cfg(unix)]
@@ -107,13 +107,24 @@ impl SubagentApprovals {
         &self,
         input: CreateApproval,
     ) -> Result<SubagentApproval, CreateError> {
-        self.insert(input, true)
+        self.insert(input, true, None, None)
+    }
+
+    pub(crate) fn create_typed_handoff(
+        &self,
+        input: CreateApproval,
+        kind: HandoffKind,
+        ttl: Duration,
+    ) -> Result<SubagentApproval, CreateError> {
+        self.insert(input, false, Some(kind), Some(ttl))
     }
 
     fn insert(
         &self,
         input: CreateApproval,
         browser_handoff: bool,
+        handoff_kind: Option<HandoffKind>,
+        ttl_override: Option<Duration>,
     ) -> Result<SubagentApproval, CreateError> {
         let now = Utc::now();
         let mut entries = self.entries.lock();
@@ -122,6 +133,7 @@ impl SubagentApprovals {
             e.state.borrow().is_pending()
                 && e.approval.chat_id == input.chat_id
                 && e.approval.task_id == input.task_id
+                && (!input.task_id.is_nil() || e.approval.message_id == input.message_id)
         }) {
             return Err(CreateError::AlreadyPendingForTask);
         }
@@ -133,7 +145,9 @@ impl SubagentApprovals {
         {
             return Err(CreateError::QueueFull);
         }
-        let ttl = if browser_handoff {
+        let ttl = if let Some(custom) = ttl_override {
+            custom.clamp(Duration::seconds(5), Duration::minutes(15))
+        } else if browser_handoff {
             approval_timeout().min(Duration::minutes(5))
         } else {
             approval_timeout()
@@ -141,6 +155,7 @@ impl SubagentApprovals {
         let approval = SubagentApproval {
             id: Uuid::new_v4(),
             browser_handoff,
+            handoff_kind,
             chat_id: input.chat_id,
             task_id: input.task_id,
             message_id: input.message_id,
@@ -206,20 +221,35 @@ impl SubagentApprovals {
             .map(|e| e.approval.clone())
     }
 
-    #[cfg(unix)]
-    pub(super) fn return_handoff(&self, chat_id: Uuid, id: Uuid) -> bool {
+    pub(crate) fn return_handoff(&self, chat_id: Uuid, id: Uuid) -> bool {
         let now = Utc::now();
         let mut entries = self.entries.lock();
         let Some(entry) = entries.iter_mut().find(|e| {
             e.approval.id == id
                 && e.approval.chat_id == chat_id
-                && e.approval.browser_handoff
+                && e.approval.is_handoff()
                 && e.approval.expires_at > now
                 && e.state.borrow().is_pending()
         }) else {
             return false;
         };
         entry.state.send_replace(Resolution::Returned);
+        entry.resolved_at = Some(now);
+        true
+    }
+
+    pub(crate) fn cancel_by_id(&self, chat_id: Uuid, id: Uuid, reason: &str) -> bool {
+        let now = Utc::now();
+        let mut entries = self.entries.lock();
+        Self::prune_locked(&mut entries, now);
+        let Some(entry) = entries.iter_mut().find(|e| {
+            e.approval.id == id && e.approval.chat_id == chat_id && e.state.borrow().is_pending()
+        }) else {
+            return false;
+        };
+        entry.state.send_replace(Resolution::Cancelled {
+            reason: reason.to_string(),
+        });
         entry.resolved_at = Some(now);
         true
     }
@@ -238,7 +268,7 @@ impl SubagentApprovals {
         let entry = entries
             .iter_mut()
             .find(|e| e.approval.id == id && e.approval.chat_id == chat_id)?;
-        if !entry.state.borrow().is_pending() || (entry.approval.browser_handoff && approve) {
+        if !entry.state.borrow().is_pending() || (entry.approval.is_handoff() && approve) {
             return None;
         }
         let resolution = if approve {

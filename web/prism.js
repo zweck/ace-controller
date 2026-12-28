@@ -1,87 +1,182 @@
 /**
- * ACE Chromatic Louver Prism Engine (60fps Canvas Renderer)
- * Recreates the exact translucent overlapping vertical optical louver silhouette
- * and crimson -> amber -> solar -> cyan -> indigo spectrum, driven live by
- * real-time voice FFT / TTS envelopes and agent loop state.
+ * ACE Chorus Prism Engine (60fps Canvas Renderer)
+ * Renders the ACE overlapping translucent hexagon mark ("Chorus") in dark and
+ * light themes, driven live by voice FFT / TTS envelopes, pointer parallax,
+ * tap ripples, and agent / swarm / loop state.
  */
 
-const STATE_PROFILES = {
-  idle: {
-    aura: [84, 240, 242, 0.12],
-    secondary: [255, 146, 51, 0.06],
-    core: [84, 242, 245],
-    floorRms: 0.06,
-    bloom: 0.5,
+const DESIGN_SIZE = 512;
+const VIEW_SPAN = 420;
+const COMPACT_SPAN = 356;
+const HEX_RADIUS = 109.04;
+const HEX_CORNER = 23.2;
+const HEX_CORNER_FRAC = HEX_CORNER / HEX_RADIUS;
+const HEX_HALF_W = HEX_RADIUS * (Math.sqrt(3) * 0.5);
+const STROKE_BASE = 2.32;
+
+// Exact equilateral offsets centered on the 3-hexagon mark's visual midpoint (256, 252.52).
+const PLANES = [
+  {
+    ox: 0,
+    oy: -45.24,
+    dirX: 0,
+    dirY: -1,
+    depth: 0.85,
+    tapAnchor: 0.5,
+    phase: 0,
+    bandStart: 5,
+    bandEnd: 11,
+    seqPhase: 0,
   },
-  listening: {
-    aura: [84, 240, 242, 0.21],
-    secondary: [255, 146, 51, 0.08],
-    core: [76, 248, 250],
-    floorRms: 0.07,
-    bloom: 0.58,
+  {
+    ox: -52.24,
+    oy: 45.24,
+    dirX: -0.8660254,
+    dirY: 0.5,
+    depth: 1.1,
+    tapAnchor: 0.2,
+    phase: (2 * Math.PI) / 3,
+    bandStart: 0,
+    bandEnd: 5,
+    seqPhase: (4 * Math.PI) / 3,
   },
-  thinking: {
-    aura: [102, 236, 248, 0.17],
-    secondary: [255, 158, 66, 0.08],
-    core: [104, 238, 255],
-    floorRms: 0.18,
-    bloom: 0.56,
+  {
+    ox: 52.24,
+    oy: 45.24,
+    dirX: 0.8660254,
+    dirY: 0.5,
+    depth: 1.25,
+    tapAnchor: 0.8,
+    phase: (4 * Math.PI) / 3,
+    bandStart: 11,
+    bandEnd: 16,
+    seqPhase: (2 * Math.PI) / 3,
   },
-  speaking: {
-    aura: [94, 244, 244, 0.19],
-    secondary: [255, 138, 58, 0.1],
-    core: [90, 246, 244],
-    floorRms: 0.38,
-    bloom: 0.62,
+];
+
+// Palettes match web/icon.svg (dark) and web/prism-light.svg (light).
+const PALETTES = {
+  dark: {
+    planes: [
+      { start: [112, 227, 255, 0.86], end: [59, 136, 247, 0.66], glow: [96, 212, 255] },
+      { start: [191, 174, 254, 0.86], end: [120, 100, 244, 0.66], glow: [168, 146, 252] },
+      { start: [255, 195, 130, 0.88], end: [247, 120, 84, 0.72], glow: [255, 162, 106] },
+    ],
+    overlaps: [
+      [204, 227, 255, 0.62], // 0 ∩ 1
+      [226, 245, 242, 0.58], // 0 ∩ 2
+      [246, 206, 232, 0.62], // 1 ∩ 2
+    ],
+    core: [255, 255, 255, 0.96],
+    stroke: [255, 255, 255, 0.34],
   },
-  looping: {
-    aura: [116, 224, 255, 0.17],
-    secondary: [255, 148, 70, 0.08],
-    core: [118, 230, 255],
-    floorRms: 0.22,
-    bloom: 0.58,
-  },
-  error: {
-    aura: [255, 59, 56, 0.25],
-    secondary: [255, 146, 51, 0.1],
-    core: [255, 112, 92],
-    floorRms: 0.1,
-    bloom: 0.56,
-  },
-  needs_approval: {
-    aura: [255, 96, 56, 0.24],
-    secondary: [255, 176, 64, 0.11],
-    core: [255, 172, 94],
-    floorRms: 0.14,
-    bloom: 0.56,
+  light: {
+    planes: [
+      { start: [34, 166, 230, 0.9], end: [37, 99, 235, 0.84], glow: [37, 99, 235] },
+      { start: [132, 108, 242, 0.9], end: [91, 66, 219, 0.84], glow: [114, 90, 234] },
+      { start: [251, 153, 73, 0.92], end: [229, 90, 60, 0.86], glow: [244, 124, 68] },
+    ],
+    overlaps: [
+      [86, 97, 230, 0.9], // 0 ∩ 1
+      [77, 166, 189, 0.88], // 0 ∩ 2
+      [199, 88, 156, 0.9], // 1 ∩ 2
+    ],
+    core: [255, 255, 255, 0.95],
+    stroke: [255, 255, 255, 0.65],
   },
 };
 
-function buildLouverOrder(count) {
-  const order = new Int8Array(count);
-  const mid = (count - 1) >> 1;
-  let k = 0;
-  for (let d = mid; d >= 0; d--) {
-    if (d === 0) {
-      order[k++] = mid;
-    } else {
-      order[k++] = mid - d;
-      order[k++] = mid + d;
-    }
+const STATE_PROFILES = {
+  idle: {
+    aura: [255, 255, 255, 0.11],
+    secondary: [140, 200, 255, 0.04],
+    core: [255, 255, 255],
+    alertMix: 0,
+    floorRms: 0.04,
+    bloom: 0.16,
+  },
+  listening: {
+    aura: [112, 227, 255, 0.22],
+    secondary: [191, 174, 254, 0.08],
+    core: [222, 248, 255],
+    alertMix: 0,
+    floorRms: 0.07,
+    bloom: 0.25,
+  },
+  thinking: {
+    aura: [132, 212, 255, 0.18],
+    secondary: [191, 174, 254, 0.08],
+    core: [236, 246, 255],
+    alertMix: 0,
+    floorRms: 0.14,
+    bloom: 0.22,
+  },
+  speaking: {
+    aura: [120, 232, 255, 0.22],
+    secondary: [255, 195, 130, 0.1],
+    core: [255, 255, 255],
+    alertMix: 0,
+    floorRms: 0.28,
+    bloom: 0.28,
+  },
+  looping: {
+    aura: [120, 218, 255, 0.18],
+    secondary: [168, 152, 250, 0.08],
+    core: [236, 248, 255],
+    alertMix: 0,
+    floorRms: 0.16,
+    bloom: 0.22,
+  },
+  error: {
+    aura: [255, 78, 72, 0.27],
+    secondary: [255, 140, 92, 0.11],
+    core: [255, 216, 210],
+    alertMix: 1,
+    floorRms: 0.09,
+    bloom: 0.24,
+  },
+  needs_approval: {
+    aura: [255, 148, 74, 0.26],
+    secondary: [255, 195, 118, 0.11],
+    core: [255, 234, 210],
+    alertMix: 0.7,
+    floorRms: 0.12,
+    bloom: 0.24,
+  },
+};
+
+function rgba(r, g, b, a) {
+  return `rgba(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)}, ${Math.max(0, Math.min(1, a)).toFixed(3)})`;
+}
+
+function buildHexPath(hx, hy, radius, rot) {
+  const path = new Path2D();
+  const vx = new Float64Array(6);
+  const vy = new Float64Array(6);
+  for (let k = 0; k < 6; k++) {
+    const angle = -Math.PI * 0.5 + rot + k * (Math.PI / 3);
+    vx[k] = hx + radius * Math.cos(angle);
+    vy[k] = hy + radius * Math.sin(angle);
   }
-  return order;
+  for (let k = 0; k < 6; k++) {
+    const prev = (k + 5) % 6;
+    const next = (k + 1) % 6;
+    const sx = vx[k] + (vx[prev] - vx[k]) * HEX_CORNER_FRAC;
+    const sy = vy[k] + (vy[prev] - vy[k]) * HEX_CORNER_FRAC;
+    const ex = vx[k] + (vx[next] - vx[k]) * HEX_CORNER_FRAC;
+    const ey = vy[k] + (vy[next] - vy[k]) * HEX_CORNER_FRAC;
+    if (k === 0) path.moveTo(sx, sy);
+    else path.lineTo(sx, sy);
+    path.quadraticCurveTo(vx[k], vy[k], ex, ey);
+  }
+  path.closePath();
+  return path;
 }
 
 export class PrismRenderer {
   constructor(canvas) {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d", { alpha: true });
-    this.glow = document.createElement("canvas");
-    this.glowCtx = this.glow.getContext("2d", { alpha: true });
-
-    this.orderHero = buildLouverOrder(15);
-    this.orderCompact = buildLouverOrder(9);
-    this.louverCount = 15;
 
     this.state = "idle";
     this.working = false;
@@ -105,7 +200,7 @@ export class PrismRenderer {
     this.tapEnergy = 0;
     this.tapAge = 0;
 
-    // Smoothly lerped color & energy scalars (zero per-frame allocations)
+    // Smoothly lerped profile scalars (zero per-frame allocations)
     const init = STATE_PROFILES.idle;
     this.curAuraR = init.aura[0];
     this.curAuraG = init.aura[1];
@@ -118,11 +213,14 @@ export class PrismRenderer {
     this.curCoreR = init.core[0];
     this.curCoreG = init.core[1];
     this.curCoreB = init.core[2];
+    this.curAlertMix = init.alertMix;
     this.curFloorRms = init.floorRms;
     this.curBloom = init.bloom;
     this.colorTransitioning = false;
 
     this.reduce = matchMedia("(prefers-reduced-motion: reduce)");
+    this.lightQuery = matchMedia("(prefers-color-scheme: light)");
+    this.isLight = this.lightQuery.matches;
     this.lastFrame = 0;
     this.rafId = 0;
     this.visible = true;
@@ -164,6 +262,16 @@ export class PrismRenderer {
       }
     });
 
+    this.lightQuery.addEventListener?.("change", () => {
+      this.isLight = this.lightQuery.matches;
+      if (!this.visible || document.hidden) return;
+      if (this.reduce.matches) this.renderStaticFrame();
+      else {
+        this.draw();
+        this.wake();
+      }
+    });
+
     window.addEventListener(
       "pointermove",
       (e) => {
@@ -197,7 +305,6 @@ export class PrismRenderer {
     const changed = this.canvas.width !== pixelW || this.canvas.height !== pixelH;
     this.w = nextW;
     this.h = nextH;
-    this.louverCount = nextW < 96 ? 9 : 15;
     if (changed) {
       this.canvas.width = pixelW;
       this.canvas.height = pixelH;
@@ -380,6 +487,7 @@ export class PrismRenderer {
     this.curCoreR = profile.core[0];
     this.curCoreG = profile.core[1];
     this.curCoreB = profile.core[2];
+    this.curAlertMix = profile.alertMix;
     this.curFloorRms = profile.floorRms;
     this.curBloom = profile.bloom;
     this.colorTransitioning = false;
@@ -393,11 +501,8 @@ export class PrismRenderer {
     this.targetTiltY = 0;
     this.time = 0;
     this.smoothRms = profile.floorRms;
-    for (let i = 0; i < 16; i++) {
-      const center = 1 - Math.abs(i - 7.5) / 7.5;
-      this.smoothSpectrum[i] = profile.floorRms * (0.45 + 0.55 * center);
-    }
-    this.draw();
+    this.smoothSpectrum.fill(0);
+    this.draw(true);
   }
 
   loop(ts) {
@@ -420,7 +525,7 @@ export class PrismRenderer {
     this.time += dt;
 
     this.stepPhysics(dt);
-    this.draw();
+    this.draw(false);
 
     if (this.isCompact() && this.isSettled()) return;
 
@@ -450,6 +555,7 @@ export class PrismRenderer {
     const dCoreR = profile.core[0] - this.curCoreR;
     const dCoreG = profile.core[1] - this.curCoreG;
     const dCoreB = profile.core[2] - this.curCoreB;
+    const dAlert = profile.alertMix - this.curAlertMix;
     const dFloor = profile.floorRms - this.curFloorRms;
     const dBloom = profile.bloom - this.curBloom;
 
@@ -465,6 +571,7 @@ export class PrismRenderer {
       Math.abs(dCoreR) > 0.6 ||
       Math.abs(dCoreG) > 0.6 ||
       Math.abs(dCoreB) > 0.6 ||
+      Math.abs(dAlert) > 0.003 ||
       Math.abs(dFloor) > 0.003 ||
       Math.abs(dBloom) > 0.003;
 
@@ -480,6 +587,7 @@ export class PrismRenderer {
       this.curCoreR += dCoreR * colorAlpha;
       this.curCoreG += dCoreG * colorAlpha;
       this.curCoreB += dCoreB * colorAlpha;
+      this.curAlertMix += dAlert * colorAlpha;
       this.curFloorRms += dFloor * colorAlpha;
       this.curBloom += dBloom * colorAlpha;
       this.colorTransitioning = true;
@@ -495,6 +603,7 @@ export class PrismRenderer {
       this.curCoreR = profile.core[0];
       this.curCoreG = profile.core[1];
       this.curCoreB = profile.core[2];
+      this.curAlertMix = profile.alertMix;
       this.curFloorRms = profile.floorRms;
       this.curBloom = profile.bloom;
       this.colorTransitioning = false;
@@ -515,7 +624,7 @@ export class PrismRenderer {
       this.swarmMix = swarmTarget;
     }
 
-    // Smooth pointer tilt (neutralized in compact header badge)
+    // Smooth pointer tilt (neutralized in compact badge)
     const wantTiltX = this.isCompact() ? 0 : this.targetTiltX;
     const wantTiltY = this.isCompact() ? 0 : this.targetTiltY;
     this.tiltX += (wantTiltX - this.tiltX) * tiltAlpha;
@@ -523,10 +632,10 @@ export class PrismRenderer {
     if (Math.abs(wantTiltX - this.tiltX) < 0.001) this.tiltX = wantTiltX;
     if (Math.abs(wantTiltY - this.tiltY) < 0.001) this.tiltY = wantTiltY;
 
-    // Tap chromatic ripple decay
+    // Tap ripple decay
     if (this.tapEnergy > 0.004) {
       this.tapAge += dt;
-      this.tapEnergy *= Math.exp(-3.6 * dt);
+      this.tapEnergy *= Math.exp(-3.4 * dt);
       if (this.tapEnergy <= 0.004) this.tapEnergy = 0;
     } else {
       this.tapEnergy = 0;
@@ -538,35 +647,35 @@ export class PrismRenderer {
     const isThinking = this.state === "thinking";
     const isListening = this.state === "listening";
     const isAlert = this.state === "error" || this.state === "needs_approval";
-    const sweepCenter = 7.5 + Math.sin(t * 2.8) * 5.2;
+    const sweepCenter = 7.5 + Math.sin(t * 2.6) * 5.2;
 
     for (let i = 0; i < 16; i++) {
       let target = this.targetSpectrum[i];
       if (isSpeaking) {
         const vocal =
-          0.28 + 0.34 * Math.abs(Math.sin(t * 7.2 + i * 0.55) * Math.cos(t * 3.1 - i * 0.3));
+          0.26 + 0.34 * Math.abs(Math.sin(t * 6.8 + i * 0.52) * Math.cos(t * 2.9 - i * 0.28));
         target = Math.max(target, vocal);
       } else if (isLooping) {
-        const s = 0.5 + 0.5 * Math.sin(t * 3.2 - Math.abs(i - 7.5) * 0.52);
-        const wave = 0.18 + 0.24 * s * s;
+        const s = 0.5 + 0.5 * Math.sin(t * 3.0 - Math.abs(i - 7.5) * 0.5);
+        const wave = 0.16 + 0.22 * s * s;
         target = Math.max(target, wave);
       } else if (isThinking) {
         const d = (i - sweepCenter) / 2.6;
-        const sweep = 0.15 + 0.25 * Math.exp(-(d * d));
+        const sweep = 0.14 + 0.24 * Math.exp(-(d * d));
         target = Math.max(target, sweep);
       } else if (isAlert) {
-        const pulse = 0.1 + 0.12 * (0.5 + 0.5 * Math.sin(t * 3.6 - Math.abs(i - 7.5) * 0.35));
+        const pulse = 0.1 + 0.12 * (0.5 + 0.5 * Math.sin(t * 3.4 - Math.abs(i - 7.5) * 0.35));
         target = Math.max(target, pulse);
       } else if (!isListening) {
-        let idle = 0.05 + 0.04 * Math.sin(t * 1.4 + i * 0.45);
+        let idle = 0.03 + 0.025 * Math.sin(t * 1.35 + i * 0.42);
         if (this.workingMix > 0.01) {
           const d = (i - sweepCenter) / 2.6;
-          const workSweep = 0.15 + 0.25 * Math.exp(-(d * d));
+          const workSweep = 0.14 + 0.24 * Math.exp(-(d * d));
           idle += (workSweep - idle) * this.workingMix;
         }
         if (this.swarmMix > 0.01 && !this.isCompact()) {
-          const sh = 0.5 + 0.5 * Math.sin(t * 2.9 - i * 0.58) * Math.cos(t * 1.9 + i * 0.37);
-          idle = Math.max(idle, (0.08 + 0.11 * sh * sh) * this.swarmMix);
+          const sh = 0.5 + 0.5 * Math.sin(t * 2.7 - i * 0.55) * Math.cos(t * 1.8 + i * 0.35);
+          idle = Math.max(idle, (0.07 + 0.1 * sh * sh) * this.swarmMix);
         }
         target = Math.max(target, idle);
       }
@@ -582,7 +691,16 @@ export class PrismRenderer {
     if (this.targetRms < 0.001) this.targetRms = 0;
   }
 
-  draw() {
+  _planeEnergy(plane) {
+    let sum = 0;
+    const count = plane.bandEnd - plane.bandStart;
+    for (let i = plane.bandStart; i < plane.bandEnd; i++) {
+      sum += this.smoothSpectrum[i];
+    }
+    return count > 0 ? sum / count : 0;
+  }
+
+  draw(staticFrame = false) {
     const w = this.w;
     const h = this.h;
     if (w <= 0 || h <= 0 || this.canvas.width === 0 || this.canvas.height === 0) return;
@@ -590,217 +708,243 @@ export class PrismRenderer {
     const ctx = this.ctx;
     ctx.clearRect(0, 0, w, h);
 
-    const cx = w * 0.5 + this.tiltX * w * 0.012;
-    const cy = h * 0.5 + this.tiltY * h * 0.008;
-    const baseHeight = h * 0.77;
-    const baseWidth = Math.min(w * 0.78, baseHeight * 0.76);
     const compact = this.isCompact();
-    const order = compact ? this.orderCompact : this.orderHero;
-    const n = order.length;
-    const mid = (n - 1) * 0.5;
-    const invSpan = 1 / (n - 1);
+    const isLight = this.isLight;
+    const palette = isLight ? PALETTES.light : PALETTES.dark;
+    const minDim = Math.min(w, h);
+    const unit = minDim / (compact ? COMPACT_SPAN : VIEW_SPAN);
 
-    const auraR = Math.round(this.curAuraR);
-    const auraG = Math.round(this.curAuraG);
-    const auraB = Math.round(this.curAuraB);
-    const secR = Math.round(this.curSecR);
-    const secG = Math.round(this.curSecG);
-    const secB = Math.round(this.curSecB);
-    const coreR = Math.round(this.curCoreR);
-    const coreG = Math.round(this.curCoreG);
-    const coreB = Math.round(this.curCoreB);
-
-    const workingMix = this.workingMix;
-    const swarmMix = this.swarmMix;
-    const swarmActive = swarmMix > 0.01;
-    const tapEnergy = this.tapEnergy;
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const t = staticFrame ? 0 : this.time;
+    const workingMix = staticFrame ? 0 : Math.max(this.workingMix, this.state === "thinking" ? 1 : 0);
+    const swarmMix = staticFrame ? 0 : this.swarmMix;
+    const loopMix = !staticFrame && this.state === "looping" ? 1 : 0;
+    const tapEnergy = staticFrame ? 0 : this.tapEnergy;
     const tapActive = tapEnergy > 0.004;
-    const tapOrigin = this.tapOrigin;
-    const waveFront = this.tapAge * 1.85;
-    const t = this.time;
+    const rmsDelta = staticFrame ? 0 : Math.max(0, this.smoothRms - STATE_PROFILES.idle.floorRms);
+    const activeMotion = staticFrame ? 0 : 1;
 
-    // Subtle atmospheric radial aura behind the prism
-    const aura = ctx.createRadialGradient(cx, cy, Math.min(12, baseWidth * 0.1), cx, cy, baseHeight * 0.58);
-    const auraAlpha = Math.min(0.42, this.curAuraA + workingMix * 0.05 + tapEnergy * 0.06 + swarmMix * 0.03);
-    const secAlpha = Math.min(0.24, this.curSecA + workingMix * 0.025);
-    aura.addColorStop(0, `rgba(${auraR}, ${auraG}, ${auraB}, ${auraAlpha.toFixed(3)})`);
-    aura.addColorStop(0.58, `rgba(${secR}, ${secG}, ${secB}, ${secAlpha.toFixed(3)})`);
-    aura.addColorStop(1, "rgba(27, 27, 35, 0)");
+    // 1. Subtle atmospheric radial aura behind the mark (matches ch-aura in icon.svg).
+    const auraRadius = Math.min(minDim * 0.49, 224 * unit * (1 + rmsDelta * 0.14 + tapEnergy * 0.08));
+    const auraX = cx + this.tiltX * 5 * unit;
+    const auraY = cy + this.tiltY * 4 * unit;
+    const aura = ctx.createRadialGradient(auraX, auraY, 0, auraX, auraY, auraRadius);
+    if (isLight) {
+      const alertAura = this.curAlertMix;
+      const aR = 37 + (this.curAuraR - 37) * alertAura;
+      const aG = 99 + (this.curAuraG - 99) * alertAura;
+      const aB = 235 + (this.curAuraB - 235) * alertAura;
+      const aAlpha = Math.min(
+        0.16,
+        0.045 + alertAura * 0.075 + rmsDelta * 0.08 + workingMix * 0.025 + tapEnergy * 0.05,
+      );
+      aura.addColorStop(0, rgba(aR, aG, aB, aAlpha));
+      aura.addColorStop(0.55, rgba(132, 108, 242, aAlpha * 0.38));
+      aura.addColorStop(1, rgba(aR, aG, aB, 0));
+    } else {
+      const auraAlpha = Math.min(
+        0.34,
+        this.curAuraA + workingMix * 0.03 + swarmMix * 0.025 + rmsDelta * 0.12 + tapEnergy * 0.06,
+      );
+      const secAlpha = Math.min(0.18, this.curSecA + workingMix * 0.02 + rmsDelta * 0.05);
+      aura.addColorStop(0, rgba(this.curAuraR, this.curAuraG, this.curAuraB, auraAlpha));
+      aura.addColorStop(0.52, rgba(this.curSecR, this.curSecG, this.curSecB, secAlpha));
+      aura.addColorStop(1, "rgba(0, 0, 0, 0)");
+    }
     ctx.fillStyle = aura;
     ctx.fillRect(0, 0, w, h);
 
-    // Warm and cool light spills extend past the glass before the panes are composited.
-    const spillRadius = baseWidth * 0.7;
-    const warmSpillA = Math.min(0.62, 0.46 + tapEnergy * 0.06);
-    const coolSpillA = Math.min(0.66, 0.46 + workingMix * 0.08 + swarmMix * 0.05 + tapEnergy * 0.06);
-    const coolRgb = `${coreR},${coreG},${coreB}`;
+    // 2. Compute animated geometry for each of the 3 translucent hexagonal planes.
+    const paths = new Array(3);
+    const centers = new Array(3);
+    const radii = new Float64Array(3);
+    const glows = new Float64Array(3);
 
-    for (let side = -1; side <= 1; side += 2) {
-      // Warm amber-coral spill
-      ctx.save();
-      ctx.translate(cx, cy + side * baseHeight * 0.31);
-      ctx.scale(1, 0.64);
-      const warmBloom = ctx.createRadialGradient(0, 0, 0, 0, 0, spillRadius);
-      warmBloom.addColorStop(0, `rgba(255,113,60,${warmSpillA.toFixed(3)})`);
-      warmBloom.addColorStop(0.55, "rgba(255,113,60,.13)");
-      warmBloom.addColorStop(1, "rgba(255,113,60,0)");
-      ctx.fillStyle = warmBloom;
-      ctx.fillRect(-spillRadius, -spillRadius, spillRadius * 2, spillRadius * 2);
-      ctx.restore();
+    const orbitAngle = loopMix ? Math.sin(t * 1.45) * 0.045 : 0;
+    const cosOrb = Math.cos(orbitAngle);
+    const sinOrb = Math.sin(orbitAngle);
+    const alertPulse =
+      !staticFrame && this.curAlertMix > 0.05 ? 0.5 + 0.5 * Math.sin(t * 4.2) : 0;
 
-      // Cool cyan / core spill
+    for (let i = 0; i < 3; i++) {
+      const p = PLANES[i];
+      const energy = staticFrame ? 0 : this._planeEnergy(p);
+      const voiceLift = Math.max(0, energy - 0.045);
+
+      // Gentle breathing at idle; reactive expansion on voice, tap, working, and swarm.
+      const breath = activeMotion * Math.sin(t * 1.55 + p.phase);
+      const workWave =
+        workingMix > 0.01 ? (0.5 + 0.5 * Math.sin(t * 3.1 - p.seqPhase)) * workingMix : 0;
+      const swarmWave =
+        swarmMix > 0.01 && !compact
+          ? (0.5 + 0.5 * Math.sin(t * 2.8 + p.phase) * Math.cos(t * 1.9 - p.phase)) * swarmMix
+          : 0;
+
+      let tapBoost = 0;
+      if (tapActive) {
+        const dist = Math.abs(p.tapAnchor - this.tapOrigin);
+        const wave = Math.max(0, this.tapAge * 2.4 - dist * 0.35);
+        tapBoost = tapEnergy * Math.exp(-((wave - 0.18) * (wave - 0.18)) / 0.14);
+      }
+
+      // Base position rotated gently during looping
+      const rx = p.ox * cosOrb - p.oy * sinOrb;
+      const ry = p.ox * sinOrb + p.oy * cosOrb;
+
+      // Radial displacement kept tight so the 3-way synthesis core stays lush and intact
+      const radialPush =
+        breath * 1.6 +
+        voiceLift * 9.5 +
+        rmsDelta * 5.0 +
+        workWave * 2.4 +
+        swarmWave * 2.6 +
+        tapBoost * 6.5;
+
+      // Parallax depth glide across the 3 frosted planes
+      const px = this.tiltX * 6.5 * p.depth;
+      const py = this.tiltY * 5.2 * p.depth;
+
+      const hx = cx + (rx + p.dirX * radialPush + px) * unit;
+      const hy = cy + (ry + p.dirY * radialPush + py) * unit;
+
+      const scale =
+        1 +
+        breath * 0.009 +
+        voiceLift * 0.068 +
+        rmsDelta * 0.045 +
+        workWave * 0.02 +
+        swarmWave * 0.022 +
+        tapBoost * 0.055 +
+        alertPulse * this.curAlertMix * 0.015;
+
+      const rot =
+        orbitAngle * 0.7 +
+        activeMotion * Math.sin(t * 1.1 + p.phase) * 0.008 +
+        swarmWave * 0.014;
+
+      const r = HEX_RADIUS * scale * unit;
+      centers[i] = [hx, hy];
+      radii[i] = r;
+      glows[i] = Math.min(1, voiceLift * 0.8 + workWave * 0.55 + swarmWave * 0.5 + tapBoost * 0.9);
+      paths[i] = buildHexPath(hx, hy, r, rot);
+    }
+
+    // Tight fill rectangle covering the mark for clipped overlap regions.
+    const boxHalf = DESIGN_SIZE * 0.44 * unit;
+    const bx = cx - boxHalf;
+    const by = cy - boxHalf;
+    const bSize = boxHalf * 2;
+
+    // 3. Silky analytical plane radiance behind the frosted glass (zero downscale aliasing).
+    if (!isLight) {
+      const bloomScale = Math.min(
+        1.5,
+        this.curBloom / STATE_PROFILES.idle.bloom + workingMix * 0.25 + swarmMix * 0.18 + rmsDelta * 0.65,
+      );
+      for (let i = 0; i < 3; i++) {
+        const [hx, hy] = centers[i];
+        const glowColor = palette.planes[i].glow;
+        const glowRadius = Math.min(minDim * 0.44, radii[i] * (1.58 + glows[i] * 0.2));
+        const glowInner = Math.min(radii[i] * 0.18, glowRadius * 0.5);
+        const glowAlpha = Math.min(0.24, (0.085 + glows[i] * 0.085) * bloomScale);
+        const spill = ctx.createRadialGradient(hx, hy, glowInner, hx, hy, glowRadius);
+        spill.addColorStop(0, rgba(glowColor[0], glowColor[1], glowColor[2], glowAlpha));
+        spill.addColorStop(0.58, rgba(glowColor[0], glowColor[1], glowColor[2], glowAlpha * 0.28));
+        spill.addColorStop(1, rgba(glowColor[0], glowColor[1], glowColor[2], 0));
+        ctx.fillStyle = spill;
+        ctx.fillRect(0, 0, w, h);
+      }
+    }
+
+    // 4. Draw the 3 hexagonal agent planes (glacial blue, violet, coral amber).
+    for (let i = 0; i < 3; i++) {
+      const [hx, hy] = centers[i];
+      const r = radii[i];
+      const halfW = (r / HEX_RADIUS) * HEX_HALF_W;
+      const grad = ctx.createLinearGradient(hx - 0.8 * halfW, hy - r, hx + 0.8 * halfW, hy + r);
+      const spec = palette.planes[i];
+      const alphaLift = glows[i] * (isLight ? 0.05 : 0.09);
+      grad.addColorStop(0, rgba(spec.start[0], spec.start[1], spec.start[2], spec.start[3] + alphaLift));
+      grad.addColorStop(1, rgba(spec.end[0], spec.end[1], spec.end[2], spec.end[3] + alphaLift));
+      ctx.fillStyle = grad;
+      ctx.fill(paths[i]);
+    }
+
+    // 5. Exact pairwise frosted overlaps via canvas clipping: (0∩1), (0∩2), (1∩2).
+    const pairs = [
+      [0, 1, 0],
+      [0, 2, 1],
+      [1, 2, 2],
+    ];
+    for (let k = 0; k < 3; k++) {
+      const [a, b, idx] = pairs[k];
+      const ov = palette.overlaps[idx];
+      const boost = (glows[a] + glows[b]) * (isLight ? 0.03 : 0.06);
       ctx.save();
-      ctx.translate(cx, cy + side * baseHeight * 0.145);
-      ctx.scale(1, 0.64);
-      const coolBloom = ctx.createRadialGradient(0, 0, 0, 0, 0, spillRadius);
-      coolBloom.addColorStop(0, `rgba(${coolRgb},${coolSpillA.toFixed(3)})`);
-      coolBloom.addColorStop(0.55, `rgba(${coolRgb},${(0.13 + workingMix * 0.03).toFixed(3)})`);
-      coolBloom.addColorStop(1, `rgba(${coolRgb},0)`);
-      ctx.fillStyle = coolBloom;
-      ctx.fillRect(-spillRadius, -spillRadius, spillRadius * 2, spillRadius * 2);
+      ctx.clip(paths[a]);
+      ctx.clip(paths[b]);
+      ctx.fillStyle = rgba(ov[0], ov[1], ov[2], ov[3] + boost);
+      ctx.fillRect(bx, by, bSize, bSize);
       ctx.restore();
     }
 
-    const louverW = (baseWidth / (n * 0.64)) * 1.15;
-    const stepX = (baseWidth - louverW) / (n - 1);
-    const strokeW = compact ? 0.75 : 1;
-    const edgeSolarB = Math.round(235 - swarmMix * 28);
-    const edgeCyanR = Math.round(140 - swarmMix * 32);
-    const edgeCyanG = Math.round(240 + swarmMix * 14);
+    // 6. Luminous shared synthesis core (0∩1∩2).
+    const coreColor = palette.core;
+    const coreMix = this.curAlertMix * 0.35;
+    const coreR = coreColor[0] + (this.curCoreR - coreColor[0]) * coreMix;
+    const coreG = coreColor[1] + (this.curCoreG - coreColor[1]) * coreMix;
+    const coreB = coreColor[2] + (this.curCoreB - coreColor[2]) * coreMix;
+    const coreA = Math.min(1, coreColor[3] + rmsDelta * 0.04 + tapEnergy * 0.04);
 
-    // Draw outer louvers first, stepping inward toward the central luminous core
-    for (let o = 0; o < n; o++) {
-      const idx = order[o];
-      const distNorm = Math.abs(idx - mid) / mid; // 0 at center, 1 at outer edge
-      const normX = idx * invSpan;
-      const bandIdx = Math.min(15, Math.floor((idx / n) * 16));
-      const energy = this.smoothSpectrum[bandIdx];
+    ctx.save();
+    ctx.clip(paths[0]);
+    ctx.clip(paths[1]);
+    ctx.clip(paths[2]);
+    ctx.fillStyle = rgba(coreR, coreG, coreB, coreA);
+    ctx.fillRect(bx, by, bSize, bSize);
+    ctx.restore();
 
-      let tapBoost = 0;
-      let tapPush = 0;
-      if (tapActive) {
-        const delta = Math.abs(normX - tapOrigin) - waveFront;
-        tapBoost = tapEnergy * Math.exp(-(delta * delta) / 0.022);
-        tapPush = (normX - tapOrigin) * tapBoost;
-      }
-
-      let shimmer = 0;
-      if (swarmActive) {
-        const pA = Math.sin(t * 3.8 - normX * 6.8);
-        const pB = Math.sin(t * 2.3 + normX * 9.4 + 1.1);
-        shimmer = (0.5 + 0.5 * (pA * 0.62 + pB * 0.38)) * swarmMix;
-      }
-
-      // Hourglass optical taper: outer echo ribbons sit slightly wider & softer,
-      // while central core ribbons gleam bright with solar-cyan waist
-      const breathe = Math.sin(t * 1.65 - distNorm * 2.1) * 0.018;
-      const dynamicStretch = (energy * 0.14 + this.smoothRms * 0.06) * (1.15 - distNorm * 0.55);
-      const tapStretch = tapBoost * 0.135;
-      const swarmStretch = swarmActive ? (shimmer - 0.5 * swarmMix) * 0.042 : 0;
-      const ribbonH = baseHeight * (0.98 + breathe + dynamicStretch + tapStretch + swarmStretch);
-      const ribbonW = louverW * (1.02 - distNorm * 0.08 + tapBoost * 0.04);
-
-      const spreadBoost = 1 + this.smoothRms * 0.07 + tapEnergy * 0.03 + tapBoost * 0.05;
-      const x = cx + (idx - mid) * stepX * spreadBoost + tapPush * stepX * 0.85 - ribbonW * 0.5;
-      const y = cy - ribbonH * 0.5;
-
-      // Smooth optical falloff across lateral echoes
-      const edgeFade = Math.pow(1 - distNorm * 0.92, 1.35);
-      const alpha = Math.max(
-        0.06,
-        Math.min(0.95, edgeFade * 0.88 + energy * 0.16 + tapBoost * 0.14 + shimmer * 0.08),
-      );
-
-      // Vertical chromatic gradient: symmetric crimson -> amber -> solar -> cyan -> deep indigo core
-      const grad = ctx.createLinearGradient(x, y, x, y + ribbonH);
-      const waistWidth = 0.09 + distNorm * 0.12;
-      const cyanBand = Math.max(
-        0.06,
-        0.14 - distNorm * 0.06 + energy * 0.05 + shimmer * 0.032 + tapBoost * 0.03,
-      );
-      const solarBand = Math.max(0.08, 0.24 - distNorm * 0.1 + energy * 0.03);
-
-      const coreAlpha = Math.max(0.04, (1 - distNorm * 0.95) * 0.95);
-      const waistColor = `rgba(28, 41, 64, ${0.14 + (1 - distNorm) * 0.35})`;
-      const cyanAlpha = Math.min(1, coreAlpha * (0.85 + energy * 0.25 + shimmer * 0.22 + tapBoost * 0.28));
-      const cyanColor = `rgba(${coreR}, ${coreG}, ${coreB}, ${cyanAlpha})`;
-      const solarColor = `rgba(255, 246, 138, ${Math.min(1, coreAlpha * (1.05 + shimmer * 0.12 + tapBoost * 0.15))})`;
-      const amberColor = `rgba(255, 146, 51, ${Math.min(1, 0.22 + edgeFade * 0.72)})`;
-      const crimsonColor = `rgba(255, 56, 52, ${Math.min(1, 0.18 + edgeFade * 0.78)})`;
-
-      grad.addColorStop(0.0, crimsonColor);
-      grad.addColorStop(0.11, amberColor);
-      grad.addColorStop(Math.min(0.32, solarBand), solarColor);
-      grad.addColorStop(Math.min(0.45, solarBand + cyanBand), cyanColor);
-      grad.addColorStop(Math.max(0.46, 0.5 - waistWidth * 0.5), waistColor);
-      grad.addColorStop(0.5, "rgba(25, 34, 52, 0.25)");
-      grad.addColorStop(Math.min(0.54, 0.5 + waistWidth * 0.5), waistColor);
-      grad.addColorStop(Math.max(0.55, 1 - (solarBand + cyanBand)), cyanColor);
-      grad.addColorStop(Math.max(0.68, 1 - solarBand), solarColor);
-      grad.addColorStop(0.89, amberColor);
-      grad.addColorStop(1.0, crimsonColor);
-
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.globalCompositeOperation = distNorm < 0.35 ? "screen" : "source-over";
-
-      const radius = ribbonW * 0.5;
-      this.roundRectPath(ctx, x, y, ribbonW, ribbonH, radius);
-      ctx.fillStyle = grad;
-      ctx.fill();
-
-      // Ultra-thin 1px luminous vertical specular edge hairline
-      const edgeGrad = ctx.createLinearGradient(x, y, x, y + ribbonH);
-      const spec = Math.min(
+    // 7. Crisp frosted glass edges around each hexagon.
+    const strokeWidth = Math.max(compact ? 0.85 : 1.0, STROKE_BASE * unit);
+    ctx.lineWidth = strokeWidth;
+    for (let i = 0; i < 3; i++) {
+      const edgeAlpha = Math.min(
         0.92,
-        (0.17 - distNorm * 0.12) * (0.85 + energy * 0.5) + tapBoost * 0.38 + shimmer * 0.18,
+        palette.stroke[3] + glows[i] * (isLight ? 0.16 : 0.24) + alertPulse * this.curAlertMix * 0.16,
       );
-      const edgeMidAlpha = Math.min(1, spec * (0.65 + swarmMix * 0.35 + tapBoost * 0.3));
-      edgeGrad.addColorStop(0.0, `rgba(255, 180, 140, ${spec * 0.5})`);
-      edgeGrad.addColorStop(0.24, `rgba(255, 255, ${edgeSolarB}, ${spec})`);
-      edgeGrad.addColorStop(0.5, `rgba(${edgeCyanR}, ${edgeCyanG}, 255, ${edgeMidAlpha})`);
-      edgeGrad.addColorStop(0.76, `rgba(255, 255, ${edgeSolarB}, ${spec})`);
-      edgeGrad.addColorStop(1.0, `rgba(255, 180, 140, ${spec * 0.5})`);
+      ctx.strokeStyle = rgba(palette.stroke[0], palette.stroke[1], palette.stroke[2], edgeAlpha);
+      ctx.stroke(paths[i]);
+    }
 
-      ctx.lineWidth = strokeW;
-      ctx.strokeStyle = edgeGrad;
+    // 8. Soft central luminous halo over the synthesis core during active dark-mode energy.
+    if (!isLight) {
+      const coreHaloA = Math.min(0.22, 0.04 + rmsDelta * 0.14 + workingMix * 0.04 + tapEnergy * 0.1);
+      const coreHaloR = Math.min(minDim * 0.34, 118 * unit * (1 + rmsDelta * 0.22 + tapEnergy * 0.12));
+      const coreHalo = ctx.createRadialGradient(cx, cy + 12 * unit, 0, cx, cy + 12 * unit, coreHaloR);
+      coreHalo.addColorStop(0, rgba(this.curCoreR, this.curCoreG, this.curCoreB, coreHaloA));
+      coreHalo.addColorStop(0.55, rgba(this.curCoreR, this.curCoreG, this.curCoreB, coreHaloA * 0.22));
+      coreHalo.addColorStop(1, rgba(this.curCoreR, this.curCoreG, this.curCoreB, 0));
+      ctx.save();
+      ctx.globalCompositeOperation = "screen";
+      ctx.fillStyle = coreHalo;
+      ctx.fillRect(bx, by, bSize, bSize);
+      ctx.restore();
+    }
+
+    // 9. Subtle expanding frosted ring on tap.
+    if (tapActive && !compact) {
+      const ringRadius = (128 + this.tapAge * 135) * unit;
+      const ringAlpha = tapEnergy * (isLight ? 0.28 : 0.34);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
+      ctx.lineWidth = Math.max(1, 2.2 * unit);
+      ctx.strokeStyle = isLight
+        ? rgba(37, 99, 235, ringAlpha)
+        : rgba(this.curAuraR, this.curAuraG, this.curAuraB, ringAlpha);
       ctx.stroke();
       ctx.restore();
     }
-
-    // Composite the light at lower resolution for a diffuse bloom on mobile GPUs.
-    const smallWidth = Math.max(12, Math.round(w / 9));
-    const smallHeight = Math.max(12, Math.round(h / 9));
-    if (this.glow.width !== smallWidth || this.glow.height !== smallHeight) {
-      this.glow.width = smallWidth;
-      this.glow.height = smallHeight;
-    }
-    this.glowCtx.clearRect(0, 0, smallWidth, smallHeight);
-    this.glowCtx.drawImage(this.canvas, 0, 0, smallWidth, smallHeight);
-
-    const bloomAlpha = Math.min(
-      0.78,
-      this.curBloom + workingMix * 0.15 + swarmMix * 0.04 + tapEnergy * 0.08,
-    );
-    ctx.save();
-    ctx.globalAlpha = bloomAlpha;
-    ctx.globalCompositeOperation = "screen";
-    ctx.drawImage(this.glow, -w * 0.035, -h * 0.018, w * 1.07, h * 1.036);
-    ctx.restore();
-  }
-
-  roundRectPath(ctx, x, y, w, h, r) {
-    const rr = Math.min(r, w * 0.5, h * 0.5);
-    ctx.beginPath();
-    ctx.moveTo(x + rr, y);
-    ctx.lineTo(x + w - rr, y);
-    ctx.arcTo(x + w, y, x + w, y + rr, rr);
-    ctx.lineTo(x + w, y + h - rr);
-    ctx.arcTo(x + w, y + h, x + w - rr, y + h, rr);
-    ctx.lineTo(x + rr, y + h);
-    ctx.arcTo(x, y + h, x, y + h - rr, rr);
-    ctx.lineTo(x, y + rr);
-    ctx.arcTo(x, y, x + rr, y, rr);
-    ctx.closePath();
   }
 }

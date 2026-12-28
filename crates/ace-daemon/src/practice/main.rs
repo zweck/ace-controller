@@ -1,4 +1,4 @@
-//! Standalone Linux beta. No installer, existing ACE service or provider CLI required.
+//! Standalone Linux practice launcher. No installer, existing ACE service or provider CLI required.
 #[cfg(target_os = "linux")]
 mod launcher;
 

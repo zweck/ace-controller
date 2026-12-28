@@ -1,5 +1,6 @@
 mod catalog;
 mod chats;
+pub(crate) mod handoff;
 mod internet;
 mod link;
 mod loop_configs;

@@ -18,6 +18,7 @@
     <link rel="stylesheet" href="/vendor/xterm.css" />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/browser-handoff.css" />
+    <link rel="stylesheet" href="/screen-handoff.css" />
   </head>
   <body>
     <div class="app-shell">
@@ -73,6 +74,13 @@
         <span data-icon="shield"></span><span id="permissionCount" role="status"></span>
         <strong>Review</strong><span data-icon="chevronRight"></span>
       </button>
+      <div id="handoffHostBanner" role="status" aria-live="polite" hidden>
+        <div class="sh-banner-copy">
+          <span class="sh-live-dot" aria-hidden="true"></span>
+          <span id="handoffHostBannerText">Screen handoff active</span>
+        </div>
+        <button type="button" class="btn danger" id="handoffHostCancelBtn">Cancel handoff</button>
+      </div>
       <main class="views">
         <section class="view prism-view active" id="view-prism">
           <button id="scrim" type="button" aria-label="Close contexts" inert></button>
@@ -233,6 +241,15 @@
                     title="Jump to latest output"
                     hidden
                   ></button>
+                  <button
+                    type="button"
+                    id="termSelectBtn"
+                    class="icon-button term-select-btn"
+                    data-icon="select"
+                    aria-label="Select text"
+                    aria-pressed="false"
+                    title="Select text (touch and mouse-tracking apps)"
+                  ></button>
                   <button type="button" id="termPasteBtn" class="term-key" data-term-key="paste">Paste</button>
                   <button
                     type="button"
@@ -254,7 +271,44 @@
               </div>
               <div id="termAuthBanner" class="term-auth-banner" hidden></div>
               <p id="termError" class="form-error" role="alert"></p>
-              <div id="termStage" class="term-stage" aria-label="Interactive terminal"></div>
+              <div id="termStage" class="term-stage" aria-label="Interactive terminal">
+                <div id="termSelOverlay" class="term-sel-overlay" hidden>
+                  <button
+                    type="button"
+                    id="termSelStart"
+                    class="term-sel-handle is-start"
+                    data-sel-handle="start"
+                    aria-label="Adjust selection start"
+                    hidden
+                  ><i></i></button>
+                  <button
+                    type="button"
+                    id="termSelEnd"
+                    class="term-sel-handle is-end"
+                    data-sel-handle="end"
+                    aria-label="Adjust selection end"
+                    hidden
+                  ><i></i></button>
+                </div>
+                <div id="termSelectBar" class="term-select-bar" role="toolbar" aria-label="Terminal selection" hidden>
+                  <span id="termSelectMeta" class="term-select-meta" role="status" aria-live="polite">Drag to select</span>
+                  <div class="term-select-actions">
+                    <button type="button" id="termSelectCopyBtn" class="term-sel-btn primary" hidden>
+                      <span data-icon="copy"></span><span>Copy</span>
+                    </button>
+                    <button type="button" id="termSelectLineBtn" class="term-sel-btn" hidden>Line</button>
+                    <button type="button" id="termSelectAllBtn" class="term-sel-btn">All</button>
+                    <button
+                      type="button"
+                      id="termSelectDoneBtn"
+                      class="icon-button term-sel-close"
+                      data-icon="close"
+                      aria-label="Clear selection"
+                      title="Clear selection"
+                    ></button>
+                  </div>
+                </div>
+              </div>
               <div id="termTouchBar" class="term-touch-bar" role="group" aria-label="Terminal keys">
                 <button type="button" class="term-key" data-term-key="esc">Esc</button>
                 <button type="button" class="term-key" data-term-key="tab">Tab</button>
@@ -282,7 +336,7 @@
                 >
               </button>
               <button id="workspace" type="button" class="folder-button" title="Choose workspace">
-                <span data-icon="folder"></span><span id="folderName">Workspace</span
+                <i class="space-icon" data-icon="folder" aria-hidden="true"></i><span id="folderName">Workspace</span
                 ><span data-icon="down" class="change-folder"></span>
               </button>
             </div>
@@ -1276,6 +1330,42 @@
                   </p>
                 </div>
 
+                <details class="glass-card settings-disclosure" id="handoffCard" hidden>
+                  <summary>
+                    <span class="disc-title"><span data-icon="shield"></span>Screen Handoff</span>
+                    <span class="disc-meta" id="handoffMeta">Off</span>
+                    <span class="disc-chev" data-icon="down"></span>
+                  </summary>
+                  <div class="disc-body">
+                    <p class="card-sub" style="margin-bottom: 10px">
+                      Let paired devices temporarily view and control this computer’s screen when an agent pauses
+                      for a native app sign-in (such as Unity Hub, Keychain, or OAuth). Off by default; never
+                      auto-approved by Assumed Intent; cancel anytime from this computer.
+                    </p>
+                    <button
+                      type="button"
+                      id="handoffToggleBtn"
+                      class="turn-switch sheet-switch"
+                      role="switch"
+                      aria-checked="false"
+                    >
+                      <span class="switch-copy">
+                        <strong>Allow Native Screen Handoff</strong>
+                        <small>Linux (wlroots Wayland / X11) and macOS (ScreenCaptureKit + CGEvent)</small>
+                      </span>
+                      <i></i>
+                    </button>
+                    <p class="card-sub" id="handoffPreflightStatus" style="margin-top: 10px">Checking host display…</p>
+                    <div id="handoffPermissions" class="sh-perm-row" hidden></div>
+                    <div id="handoffDisplays" hidden></div>
+                    <div id="handoffGuidance" hidden></div>
+                    <p class="form-error" id="handoffIssue" role="alert"></p>
+                    <div class="btn-row" style="margin-top: 10px">
+                      <button type="button" class="btn" id="handoffRecheckBtn">Re-check permissions</button>
+                    </div>
+                  </div>
+                </details>
+
                 <details class="glass-card settings-disclosure" id="voiceDisclosure">
                   <summary>
                     <span class="disc-title"><span data-icon="volume"></span>Voice &amp; Speech</span>
@@ -1307,9 +1397,20 @@
                         <option value="1.5">1.5× (Rapid)</option>
                       </select>
                     </div>
+                    <div class="field">
+                      <label for="sttEngineInput">Speech-to-Text (Dictation &amp; Voice Mode)</label>
+                      <select id="sttEngineInput" aria-label="Speech-to-text engine">
+                        <option value="whisper" selected>Whisper Tiny (bundled, offline)</option>
+                        <option value="system">Device / Browser speech</option>
+                      </select>
+                      <p class="card-sub" id="sttStatusText" style="margin-top: 6px">
+                        Bundled <code>whisper.cpp</code> (<code>tiny.en-q5_1</code>) runs locally on this device.
+                      </p>
+                    </div>
                     <div class="btn-row">
                       <button class="btn primary" type="submit">Save Voice Stack</button>
                       <button class="btn" type="button" id="detectTtsBtn">Auto-detect local TTS</button>
+                      <button class="btn" type="button" id="preloadWhisperBtn">Preload Whisper</button>
                     </div>
                     <div class="detected-tts-list" id="detectedTtsList" hidden></div>
                   </form>
@@ -1632,6 +1733,28 @@
         <div class="btn-row">
           <button class="btn primary" value="paste">Paste into terminal</button>
           <button class="btn" type="button" data-close>Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="termCopyDialog" aria-labelledby="termCopyTitle">
+      <form method="dialog">
+        <h2 id="termCopyTitle">Copy terminal text</h2>
+        <p class="card-sub">ACE couldn’t write to the clipboard directly. Copy the selected text below.</p>
+        <div class="field">
+          <label for="termCopyText">Selected text</label>
+          <textarea
+            id="termCopyText"
+            rows="6"
+            readonly
+            autocapitalize="off"
+            autocomplete="off"
+            autocorrect="off"
+            spellcheck="false"
+            autofocus
+          ></textarea>
+        </div>
+        <div class="btn-row">
+          <button class="btn primary" type="button" data-close>Done</button>
         </div>
       </form>
     </dialog>

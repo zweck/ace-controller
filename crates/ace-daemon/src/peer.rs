@@ -52,6 +52,7 @@ pub fn is_chat(event: &ServerEvent) -> bool {
     matches!(
         event,
         ServerEvent::ChatCatalogChanged
+            | ServerEvent::ChatWorkspaceUnread { .. }
             | ServerEvent::ChatSchedulesChanged
             | ServerEvent::ChatPermissionsChanged { .. }
             | ServerEvent::ChatUpdated(_)
@@ -63,9 +64,11 @@ pub fn is_chat(event: &ServerEvent) -> bool {
             | ServerEvent::ChatFinished { .. }
             | ServerEvent::ChatAssumedIntentReminder { .. }
             | ServerEvent::ChatSubagentApprovalRequested { .. }
+            | ServerEvent::HandoffStateChanged { .. }
             | ServerEvent::TerminalUpdated(_)
             | ServerEvent::TerminalOutput { .. }
             | ServerEvent::TerminalClosed { .. }
+            | ServerEvent::TerminalRemoved { .. }
     )
 }
 
@@ -122,6 +125,11 @@ impl EventQueue {
                     return;
                 }
             }
+            ServerEvent::ChatWorkspaceUnread { workspace_id, .. } => {
+                self.items.retain(|e| {
+                    !matches!(e, ServerEvent::ChatWorkspaceUnread { workspace_id: id, .. } if id == workspace_id)
+                });
+            }
             ServerEvent::ChatSchedulesChanged => {
                 if self
                     .items
@@ -151,6 +159,16 @@ impl EventQueue {
                     return;
                 }
             }
+            ServerEvent::HandoffStateChanged { .. } => {
+                if let Some(slot) = self
+                    .items
+                    .iter_mut()
+                    .find(|e| matches!(e, ServerEvent::HandoffStateChanged { .. }))
+                {
+                    *slot = event;
+                    return;
+                }
+            }
             ServerEvent::ChatUpdated(chat) => {
                 let id = chat.id;
                 if let Some(slot) = self
@@ -159,6 +177,36 @@ impl EventQueue {
                     .find(|e| matches!(e, ServerEvent::ChatUpdated(c) if c.id == id))
                 {
                     *slot = event;
+                    return;
+                }
+            }
+            ServerEvent::TerminalUpdated(session) => {
+                let id = session.id;
+                if let Some(slot) = self
+                    .items
+                    .iter_mut()
+                    .find(|e| matches!(e, ServerEvent::TerminalUpdated(t) if t.id == id))
+                {
+                    *slot = event;
+                    return;
+                }
+            }
+            ServerEvent::TerminalRemoved { id } => {
+                let target = *id;
+                self.items.retain(|e| {
+                    !matches!(
+                        e,
+                        ServerEvent::TerminalUpdated(t) if t.id == target
+                    ) && !matches!(
+                        e,
+                        ServerEvent::TerminalOutput { id, .. } if *id == target
+                    )
+                });
+                if self
+                    .items
+                    .iter()
+                    .any(|e| matches!(e, ServerEvent::TerminalRemoved { id } if *id == target))
+                {
                     return;
                 }
             }
@@ -392,7 +440,11 @@ impl Call {
         // Speech synthesis accepts text via POST but doesn't change settings.
         match self.method {
             MethodName::Get => self.path != "metrics",
-            MethodName::Post => self.path == "voice/speak",
+            MethodName::Post => {
+                self.path == "voice/speak"
+                    || self.path.ends_with("/frame")
+                    || self.path.ends_with("/linked-file/asset")
+            }
             _ => false,
         }
     }
@@ -404,7 +456,9 @@ impl Call {
         self.path.starts_with("media?")
             || self.path.starts_with("providers/")
             || self.path == "voice/speak"
+            || self.path.starts_with("voice/whisper-model")
             || self.path.starts_with("folders?")
+            || self.path.ends_with("/linked-file/asset")
     }
 }
 
@@ -766,6 +820,7 @@ mod tests {
             requires_approval: false,
             title: Some("Other".into()),
             summary: Some("Done".into()),
+            failure_verdict: None,
         };
         let bg_term = ServerEvent::TerminalOutput {
             id: Uuid::new_v4(),
@@ -864,6 +919,30 @@ mod tests {
     }
 
     #[test]
+    fn workspace_unread_keeps_the_latest_total_per_workspace() {
+        let mut queue = EventQueue::default();
+        for (workspace_id, unread_chats) in [(1, 4), (2, 3), (1, 0)] {
+            let event = ServerEvent::ChatWorkspaceUnread {
+                workspace_id,
+                unread_chats,
+            };
+            assert!(is_chat(&event));
+            assert!(should_deliver_event(&event, Some(&Focus::default())));
+            queue.push(event);
+        }
+        let mut totals = Vec::new();
+        while let Some(ServerEvent::ChatWorkspaceUnread {
+            workspace_id,
+            unread_chats,
+        }) = queue.pop_front()
+        {
+            totals.push((workspace_id, unread_chats));
+        }
+        totals.sort_unstable();
+        assert_eq!(totals, [(1, 0), (2, 3)]);
+    }
+
+    #[test]
     fn read_scheduler_reserves_slots_for_navigation_ahead_of_heavy_reads() {
         let mut waiting = VecDeque::from([
             make_call(1, "media?path=a.png&encoding=base64"),
@@ -900,5 +979,61 @@ mod tests {
         let call: Inbound =
             serde_json::from_str(r#"{"id":7,"path":"chats","method":"GET"}"#).unwrap();
         assert!(matches!(call, Inbound::Call(Call { id: 7, .. })));
+    }
+
+    #[test]
+    fn terminal_removed_is_delivered_globally_and_prunes_stale_terminal_events() {
+        let tid = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let focus = Focus {
+            chat_id: None,
+            terminal_id: Some(other),
+        };
+        let removed = ServerEvent::TerminalRemoved { id: tid };
+        assert!(is_chat(&removed));
+        assert!(should_deliver_event(&removed, Some(&focus)));
+
+        let mut q = EventQueue::default();
+        let now = Utc::now();
+        q.push(ServerEvent::TerminalUpdated(
+            ace_protocol::TerminalSession {
+                id: tid,
+                title: "Shell".into(),
+                workspace_id: Some(1),
+                workspace_path: "/tmp".into(),
+                kind: ace_protocol::TerminalKind::Shell,
+                provider: None,
+                launcher: None,
+                status: ace_protocol::TerminalStatus::Running,
+                exit_code: None,
+                cols: 80,
+                rows: 24,
+                created_at: now,
+                updated_at: now,
+            },
+        ));
+        q.push(ServerEvent::TerminalOutput {
+            id: tid,
+            seq: 1,
+            data: "hello".into(),
+        });
+        q.push(ServerEvent::TerminalOutput {
+            id: other,
+            seq: 1,
+            data: "keep".into(),
+        });
+        q.push(ServerEvent::TerminalRemoved { id: tid });
+        q.push(ServerEvent::TerminalRemoved { id: tid });
+
+        let drained: Vec<_> = std::iter::from_fn(|| q.pop_front()).collect();
+        assert_eq!(drained.len(), 2);
+        assert!(matches!(
+            &drained[0],
+            ServerEvent::TerminalOutput { id, .. } if *id == other
+        ));
+        assert!(matches!(
+            &drained[1],
+            ServerEvent::TerminalRemoved { id } if *id == tid
+        ));
     }
 }

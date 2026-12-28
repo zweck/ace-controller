@@ -36,7 +36,7 @@ fi
 DIST_APK="${ROOT_DIR}/ace-controller.apk"
 
 # Only replace compiler outputs. A locally supplied keystore may live in build/.
-rm -rf "${GEN_DIR}" "${OBJ_DIR}" "${DEX_DIR}" "${RES_DIR}" "${OUT_DIR}/assets" "${OUT_DIR}/res"
+rm -rf "${GEN_DIR}" "${OBJ_DIR}" "${DEX_DIR}" "${RES_DIR}" "${OUT_DIR}/assets" "${OUT_DIR}/res" "${OUT_DIR}/native"
 rm -f "${OUT_DIR}/unsigned.apk" "${OUT_DIR}/aligned.apk"
 mkdir -p "${GEN_DIR}" "${OBJ_DIR}" "${DEX_DIR}" "${RES_DIR}"
 
@@ -45,6 +45,17 @@ cp -R "${ROOT_DIR}/assets" "${OUT_DIR}/assets"
 mkdir -p "${OUT_DIR}/assets/ui"
 cp "${ROOT_DIR}/../web/"{*.js,*.css,*.html,*.svg,icon.png,manifest.json} "${OUT_DIR}/assets/ui/"
 cp -R "${ROOT_DIR}/../web/vendor" "${OUT_DIR}/assets/ui/"
+# Android uses native JNI whisper.cpp + assets/whisper/ggml-tiny.en-q5_1.bin; omit unused WASM copies.
+rm -f "${OUT_DIR}/assets/ui/whisper-worker.js" \
+      "${OUT_DIR}/assets/ui/whisper-capture-worklet.js" \
+      "${OUT_DIR}/assets/ui/vendor/whisper-wasm.js" \
+      "${OUT_DIR}/assets/ui/vendor/whisper-wasm.wasm"
+
+WHISPER_MODEL="${ROOT_DIR}/../assets/whisper/ggml-tiny.en-q5_1.bin"
+if [[ -f "${WHISPER_MODEL}" ]]; then
+  mkdir -p "${OUT_DIR}/assets/whisper"
+  cp "${WHISPER_MODEL}" "${OUT_DIR}/assets/whisper/"
+fi
 
 echo "[1/6] Compiling Android resources with aapt2..."
 cp -R "${ROOT_DIR}/res" "${OUT_DIR}/res"
@@ -57,6 +68,7 @@ echo "[2/6] Linking resources & generating R.java..."
   -I "${PLATFORM_JAR}" \
   --manifest "${ROOT_DIR}/AndroidManifest.xml" \
   -A "${OUT_DIR}/assets" \
+  -0 .bin \
   -o "${OUT_DIR}/unsigned.apk" \
   --java "${GEN_DIR}" \
   --min-sdk-version 26 \
@@ -83,9 +95,16 @@ done < <(find "${OBJ_DIR}" -name '*.class' -print0)
   --output "${DEX_DIR}" \
   "${CLASS_FILES[@]}"
 
-echo "[5/6] Packaging classes.dex & aligning APK..."
+echo "[5/6] Packaging classes.dex, native libraries & aligning APK..."
 (cd "${DEX_DIR}" && zip -q -u "${OUT_DIR}/unsigned.apk" classes.dex)
-"${BUILD_TOOLS}/zipalign" -f -p 4 "${OUT_DIR}/unsigned.apk" "${OUT_DIR}/aligned.apk"
+if [[ -d "${ROOT_DIR}/libs" ]]; then
+  mkdir -p "${OUT_DIR}/native/lib"
+  cp -R "${ROOT_DIR}/libs/"* "${OUT_DIR}/native/lib/" 2>/dev/null || true
+  if find "${OUT_DIR}/native/lib" -name '*.so' | grep -q .; then
+    (cd "${OUT_DIR}/native" && zip -0 -q -r -u "${OUT_DIR}/unsigned.apk" lib)
+  fi
+fi
+"${BUILD_TOOLS}/zipalign" -P 16 -f 4 "${OUT_DIR}/unsigned.apk" "${OUT_DIR}/aligned.apk"
 
 echo "[6/6] Signing APK and verifying its signature..."
 if [[ $# == 0 && ! -f "$KEYSTORE" ]]; then

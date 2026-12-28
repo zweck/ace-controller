@@ -1375,9 +1375,23 @@ async function test() {
       if (first.getBoundingClientRect().top < rect.bottom - 1) return false;
       if (scrollerRect.top > rect.top + 1) return false;
       el.scrollTop = 120;
-      return Math.abs(bar.getBoundingClientRect().top - rect.top) < 1 &&
-        first.getBoundingClientRect().top < rect.bottom &&
-        bar.contains(document.elementFromPoint(Math.round(rect.left + 20), Math.round(rect.top + rect.height / 2)));
+      if (Math.abs(bar.getBoundingClientRect().top - rect.top) >= 1 ||
+          first.getBoundingClientRect().top >= rect.bottom ||
+          !bar.contains(document.elementFromPoint(Math.round(rect.left + 20), Math.round(rect.top + rect.height / 2)))) {
+        return false;
+      }
+      // Showing any banner between the header and transcript yields scroll-behind cleanly; hiding restores it.
+      for (const id of ["permissionBanner", "handoffHostBanner", "contextLoopBanner"]) {
+        const banner = document.getElementById(id);
+        if (!banner || !banner.hidden) return false;
+        banner.hidden = false;
+        const shownTop = el.getBoundingClientRect().top;
+        const bannerBottom = banner.getBoundingClientRect().bottom;
+        banner.hidden = true;
+        const restoredTop = el.getBoundingClientRect().top;
+        if (shownTop < bannerBottom - 1 || restoredTop > rect.top + 1) return false;
+      }
+      return true;
     }));
     await scrollback.evaluate((el) => { el.scrollTop = el.scrollHeight; });
     await pg.waitForFunction(() => {

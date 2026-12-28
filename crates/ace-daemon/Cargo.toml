@@ -1,8 +1,10 @@
 [package]
 name = "ace-daemon"
+description = "Host daemon, embedded web UI, Direct TLS, and WebRTC server for ACE Controller"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 default-run = "ace-daemon"
 
 [features]
@@ -21,6 +23,7 @@ ace-protocol.workspace = true
 ace-voice.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+base64 = "0.22"
 bytes.workspace = true
 chrono.workspace = true
 chrono-tz = "0.10"
@@ -53,7 +56,6 @@ url = "2"
 tokio-util = { version = "0.7", features = ["codec"] }
 
 [target.'cfg(unix)'.dependencies]
-base64 = "0.22"
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 

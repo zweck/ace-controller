@@ -86,10 +86,11 @@ pub(crate) fn user_routes() -> Router<Arc<AppState>> {
         .route("/api/voice/command", post(post_voice_command))
         .route("/api/voice/speak", post(post_voice_speak))
         .route("/api/voice/discover", post(post_voice_discover))
+        .route("/api/voice/whisper-model", get(get_voice_whisper_model))
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let routes = user_routes();
+    let routes = user_routes().merge(crate::handoff::admin_routes());
     // The demo requires an actual loopback connection and a paired HTTPS
     // viewer. Never expose the claim endpoint via transport RPC.
     #[cfg(unix)]
@@ -174,6 +175,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
             bg_state.voice.evict_if_idle();
             chats::process_due_clarifications(&bg_state).await;
             chats::expire_subagent_approvals(&bg_state);
+            bg_state.handoff.expire_due(&bg_state);
             cleanup_ticks = cleanup_ticks.wrapping_add(1);
             if cleanup_ticks.is_multiple_of(900) {
                 tokio::task::spawn_blocking(crate::uploads::run_scheduled_cleanup);
@@ -268,6 +270,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
+        state.handoff.shutdown(&state);
         #[cfg(unix)]
         chats::browser::shutdown(&state);
         state.terminals.close_all();
@@ -587,6 +590,69 @@ async fn post_voice_discover(
         current
     };
     Json(DiscoverTtsResponse { detected, config })
+}
+
+#[derive(Deserialize)]
+struct WhisperModelQuery {
+    meta: Option<u8>,
+    offset: Option<usize>,
+    length: Option<usize>,
+}
+
+async fn get_voice_whisper_model(
+    Query(query): Query<WhisperModelQuery>,
+) -> Result<impl IntoResponse, chats::Error> {
+    let Some(meta) = crate::static_ui::whisper_model_meta() else {
+        if query.meta == Some(1) || query.offset.is_none() {
+            return Ok(Json(serde_json::json!({
+                "available": false,
+                "name": crate::static_ui::WHISPER_MODEL_FILE,
+            })));
+        }
+        return Err(chats::err(
+            StatusCode::NOT_FOUND,
+            "Bundled Whisper model is not available on this host",
+        ));
+    };
+
+    if query.meta == Some(1) || query.offset.is_none() {
+        return Ok(Json(serde_json::json!({
+            "available": true,
+            "name": meta.name,
+            "size": meta.size,
+            "sha256": meta.sha256,
+            "chunk_bytes": crate::static_ui::WHISPER_MODEL_CHUNK_BYTES,
+        })));
+    }
+
+    let Some(bytes) = crate::static_ui::whisper_model_bytes() else {
+        return Err(chats::err(
+            StatusCode::NOT_FOUND,
+            "Bundled Whisper model is not available on this host",
+        ));
+    };
+
+    let offset = query.offset.unwrap_or(0);
+    if offset > bytes.len() {
+        return Err(chats::bad("Whisper model offset out of range"));
+    }
+    let requested = query
+        .length
+        .unwrap_or(crate::static_ui::WHISPER_MODEL_CHUNK_BYTES)
+        .clamp(1, crate::static_ui::WHISPER_MODEL_CHUNK_BYTES);
+    let end = offset.saturating_add(requested).min(bytes.len());
+    let slice = &bytes[offset..end];
+
+    use base64::Engine as _;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(slice);
+    Ok(Json(serde_json::json!({
+        "name": meta.name,
+        "offset": offset,
+        "length": slice.len(),
+        "total": bytes.len(),
+        "sha256": meta.sha256,
+        "data_base64": data_base64,
+    })))
 }
 
 #[derive(Deserialize)]

@@ -64,7 +64,7 @@ pub async fn authorize(
         let policy = if preview {
             "frame-ancestors 'self'; sandbox allow-scripts"
         } else if secure {
-            "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; script-src 'self'"
+            "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'"
         } else {
             "frame-ancestors 'none'"
         };
@@ -97,9 +97,11 @@ pub async fn authorize(
         && (path == "/api/pair"
             || path.starts_with("/api/pwa")
             || path.starts_with("/api/devices")
-            || path.starts_with("/api/internet"))
+            || path.starts_with("/api/internet")
+            || path == "/api/handoff/config"
+            || path == "/api/handoff/cancel")
     {
-        return err(StatusCode::FORBIDDEN, "Manage pairing from localhost").into_response();
+        return err(StatusCode::FORBIDDEN, "Manage host settings from localhost").into_response();
     }
     let mut credential = None;
     if !local && path != "/api/pair/redeem" {

@@ -70,6 +70,9 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
     protected WebView webView;
     private HtmlPreviewDialog htmlPreview;
     private SpeechRecognizer speechRecognizer;
+    private WhisperRecognizer whisperRecognizer;
+    private boolean usingWhisper;
+    private static final String PREF_STT_ENGINE = "stt_engine";
     private int speechRequest = -1;
     private boolean dictating;
     private TextToSpeech tts;
@@ -473,11 +476,20 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
 
     private void cancelRecognition() {
         speechRequest = -1;
+        usingWhisper = false;
+        if (whisperRecognizer != null) {
+            whisperRecognizer.cancel();
+        }
         if (speechRecognizer != null) {
             speechRecognizer.cancel();
             speechRecognizer.destroy();
             speechRecognizer = null;
         }
+    }
+
+    private String getPreferredSttEngine() {
+        String pref = prefs != null ? prefs.getString(PREF_STT_ENGINE, "whisper") : "whisper";
+        return "system".equals(pref) ? "system" : "whisper";
     }
 
     private void deliverResult(int id, String text, int error) {
@@ -497,6 +509,41 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
     }
 
     private void beginRecognition(int id) {
+        if ("whisper".equals(getPreferredSttEngine()) && WhisperRecognizer.isAvailable(this)) {
+            usingWhisper = true;
+            if (whisperRecognizer == null) {
+                whisperRecognizer = new WhisperRecognizer(this);
+            }
+            whisperRecognizer.start(id, dictating, new WhisperRecognizer.Listener() {
+                @Override
+                public void onRms(int sessionId, float normalizedRms) {
+                    if (speechRequest == sessionId && Float.isFinite(normalizedRms)) {
+                        evalJs("window.__aceNativeRms?.(" + normalizedRms + "," + sessionId + ",true);");
+                    }
+                }
+
+                @Override
+                public void onPartial(int sessionId, String text) {
+                    if (speechRequest == sessionId) {
+                        evalJs("window.__aceNativePartial?.(" + jsonQuote(text) + "," + sessionId + ");");
+                    }
+                }
+
+                @Override
+                public void onSegment(int sessionId, String text) {
+                    if (speechRequest == sessionId) {
+                        evalJs("window.__aceNativeSegment?.(" + jsonQuote(text) + "," + sessionId + ");");
+                    }
+                }
+
+                @Override
+                public void onResult(int sessionId, String text, int errorCode) {
+                    finishRecognition(sessionId, text, errorCode);
+                }
+            });
+            return;
+        }
+        usingWhisper = false;
         if (speechRecognizer == null) {
             if (!SpeechRecognizer.isRecognitionAvailable(this)) {
                 finishRecognition(id, "", SpeechRecognizer.ERROR_CLIENT);
@@ -624,6 +671,10 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
         if (htmlPreview != null) htmlPreview.dismiss();
         nativeBridge.discardDownloads();
         cancelRecognition();
+        if (whisperRecognizer != null) {
+            whisperRecognizer.shutdown();
+            whisperRecognizer = null;
+        }
         if (webView != null) {
             android.view.ViewGroup parent = (android.view.ViewGroup) webView.getParent();
             if (parent != null) parent.removeView(webView);
@@ -697,7 +748,7 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
         @JavascriptInterface public boolean showHtmlPreview(String source) {
             String host = currentHost;
             if (host.isEmpty() || isFinishing() || isDestroyed() ||
-                    source == null || source.length() > 4 * 1024 * 1024) return false;
+                    source == null || source.length() > 12 * 1024 * 1024) return false;
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed() || !host.equals(currentHost) || htmlPreview != null) return;
                 htmlPreview = new HtmlPreviewDialog(AceActivity.this, source);
@@ -813,10 +864,29 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
         }
 
         @JavascriptInterface
+        public boolean isWhisperAvailable() {
+            return WhisperRecognizer.isAvailable(AceActivity.this);
+        }
+
+        @JavascriptInterface
+        public String getSttEngine() {
+            return getPreferredSttEngine();
+        }
+
+        @JavascriptInterface
+        public void setSttEngine(final String engine) {
+            String next = "system".equals(engine) ? "system" : "whisper";
+            if (prefs != null) {
+                prefs.edit().putString(PREF_STT_ENGINE, next).apply();
+            }
+        }
+
+        @JavascriptInterface
         public void stopListening() {
             runOnUiThread(() -> {
                 if (speechRequest == -1) return;
-                if (speechRecognizer != null) speechRecognizer.stopListening();
+                if (usingWhisper && whisperRecognizer != null) whisperRecognizer.stop(speechRequest);
+                else if (speechRecognizer != null) speechRecognizer.stopListening();
                 else finishRecognition(speechRequest, "", 0);
             });
         }

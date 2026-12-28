@@ -768,4 +768,114 @@ mod tests {
 
         assert!(build_reauth_command(&AgentProviderKind::Shell, None).is_err());
     }
+
+    #[test]
+    fn close_with_remove_deletes_running_and_exited_sessions_permanently() {
+        let mgr = TerminalManager::new();
+        let dir = std::env::temp_dir().display().to_string();
+
+        // 1. Closing a running terminal with remove=true removes it immediately and never resurrects it on exit.
+        let closed_running = Arc::new(AtomicBool::new(false));
+        let updates_after_remove = Arc::new(AtomicBool::new(false));
+        let closed_running_cb = Arc::clone(&closed_running);
+        let updates_cb = Arc::clone(&updates_after_remove);
+        let removed_flag = Arc::new(AtomicBool::new(false));
+        let removed_flag_cb = Arc::clone(&removed_flag);
+
+        let running = mgr
+            .spawn(
+                SpawnTerminalSpec {
+                    title: "Running shell".into(),
+                    workspace_id: Some(1),
+                    workspace_path: dir.clone(),
+                    kind: TerminalKind::Shell,
+                    provider: None,
+                    launcher: None,
+                    program: "/bin/sh".into(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    cols: 80,
+                    rows: 24,
+                },
+                Arc::new(|_, _, _| {}),
+                Arc::new(move |_| {
+                    if removed_flag_cb.load(Ordering::SeqCst) {
+                        updates_cb.store(true, Ordering::SeqCst);
+                    }
+                }),
+                Arc::new(move |_, _, _| closed_running_cb.store(true, Ordering::SeqCst)),
+            )
+            .expect("spawn running pty");
+
+        assert_eq!(mgr.running_count(), 1);
+        removed_flag.store(true, Ordering::SeqCst);
+        let closed = mgr
+            .close(running.id, true)
+            .expect("close remove")
+            .expect("existed");
+        assert_eq!(closed.id, running.id);
+        assert_eq!(mgr.running_count(), 0);
+        assert!(mgr.list(None).is_empty());
+        assert!(mgr.snapshot(running.id).is_none());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !closed_running.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            closed_running.load(Ordering::SeqCst),
+            "killed PTY should reap cleanly"
+        );
+        assert!(
+            mgr.list(None).is_empty(),
+            "removed PTY must stay removed after exit"
+        );
+        assert!(
+            !updates_after_remove.load(Ordering::SeqCst),
+            "removed PTY must not emit TerminalUpdated on exit"
+        );
+
+        // 2. Closing with remove=false keeps the exited entry until close(id, true) removes it.
+        let closed_exited = Arc::new(AtomicBool::new(false));
+        let closed_exited_cb = Arc::clone(&closed_exited);
+        let short = mgr
+            .spawn(
+                SpawnTerminalSpec {
+                    title: "Short shell".into(),
+                    workspace_id: Some(1),
+                    workspace_path: dir,
+                    kind: TerminalKind::Shell,
+                    provider: None,
+                    launcher: None,
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), "exit 0".into()],
+                    env: BTreeMap::new(),
+                    cols: 80,
+                    rows: 24,
+                },
+                Arc::new(|_, _, _| {}),
+                Arc::new(|_| {}),
+                Arc::new(move |_, _, _| closed_exited_cb.store(true, Ordering::SeqCst)),
+            )
+            .expect("spawn short pty");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !closed_exited.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(closed_exited.load(Ordering::SeqCst));
+        assert_eq!(mgr.list(None).len(), 1);
+        assert!(mgr.close(short.id, false).unwrap().is_some());
+        assert_eq!(
+            mgr.list(None).len(),
+            1,
+            "explicit remove=false retains exited entry"
+        );
+        assert!(mgr.close(short.id, true).unwrap().is_some());
+        assert!(
+            mgr.list(None).is_empty(),
+            "remove=true deletes already-exited entry"
+        );
+        assert!(mgr.close(short.id, true).unwrap().is_none());
+    }
 }

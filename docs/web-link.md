@@ -182,7 +182,7 @@ fail to connect. A blocked attempt does not redeem the invitation.
 pairing and later reconnection over other networks. If random UDP ports are
 blocked, a test operator can select an existing permitted UDP path on a
 particular private interface. Use only unused ports dedicated to this test.
-The example addresses and ports are illustrative. No Fold or desktop address
+The example addresses and ports are illustrative. No phone or desktop address
 is built into either binary.
 
 Set these variables on the disposable **ace daemon** process only, alongside

@@ -156,7 +156,7 @@ exec /bin/mv "$@"
 
     examples = commands("README.md")
     assert len(examples) == 2 and examples == commands("docs/releases.md")
-    for name, command in zip(("gh", "curl"), examples):
+    for name, command in zip(("curl", "gh"), examples):
         assert name + " " in command
         executable(tools / name, """
 if [[ $DOWNLOAD == empty ]]; then exit 0; fi

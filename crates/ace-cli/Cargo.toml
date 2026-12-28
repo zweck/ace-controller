@@ -1,8 +1,10 @@
 [package]
 name = "ace-cli"
+description = "Command-line interface and daemon entrypoint for ACE Controller"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "ace"
