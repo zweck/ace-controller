@@ -248,14 +248,15 @@ impl HandoffBackend for MacOsBackend {
         } else {
             (1280, 1280, 68, 256 * 1024)
         };
-        let reply = proc.send_and_read(&json!({
+        let request = json!({
             "cmd": "capture",
             "display": proc.active_display,
             "max_width": max_w,
             "max_height": max_h,
             "quality": quality,
             "max_bytes": max_bytes,
-        }))?;
+        });
+        let reply = proc.send_and_read(&request)?;
         let b64 = reply["jpeg_base64"]
             .as_str()
             .ok_or_else(|| anyhow!("Missing JPEG payload from macOS helper"))?;
@@ -312,11 +313,12 @@ impl HandoffBackend for MacOsBackend {
                 "shift": shift,
             }),
         };
-        let _ = proc.send_and_read(&json!({
+        let request = json!({
             "cmd": "input",
             "display": proc.active_display,
             "event": ev_json,
-        }))?;
+        });
+        proc.send_and_read(&request)?;
         Ok(())
     }
 

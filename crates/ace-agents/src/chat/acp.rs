@@ -1554,19 +1554,20 @@ mod tests {
     async fn acp_error_and_executor_failure_preserve_sanitized_detail() {
         async fn run_err_case(mode: &str) -> anyhow::Error {
             let mut cmd = Command::new("sh");
+            // Some shells expand \n in echo arguments, splitting a JSON record across lines.
             cmd.current_dir(std::env::temp_dir()).args([
                 "-c",
                 r#"
                 read -r init
-                echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+                printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
                 read -r new
-                echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}'
+                printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}'
                 read -r prompt
                 if [ "$1" = "rpc_error" ]; then
-                    echo '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"API timed out after 300 seconds\nwith no answer"}}'
+                    printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"API timed out after 300 seconds\nwith no answer"}}'
                 else
-                    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Working...\n⚠ agent executor error: 300s API stream timeout\n\n"}}}}'
-                    echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+                    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Working...\n⚠ agent executor error: 300s API stream timeout\n\n"}}}}'
+                    printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
                 fi
                 "#,
                 "fixture",
