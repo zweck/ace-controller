@@ -29,7 +29,7 @@ impl Buffer {
         });
         // Best effort. Never render the result as markup or feed it back to an agent.
         static SECRETS: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)|(?:authorization|cookie|password|passwd|token|api[_-]?key|secret|access[_-]?key)["']?\s*[:=][^\n]*|\bbearer\s+\S+|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[a-zA-Z0-9_-]{12,}"#).unwrap()
+            Regex::new(r#"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)|(?:authorization|cookie|password|passwd|token|ace_team_session|api[_-]?key|secret|access[_-]?key)["']?\s*[:=][^\n]*|\bbearer\s+\S+|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[a-zA-Z0-9_-]{12,}"#).unwrap()
         });
         let clean = ESCAPES.replace_all(&self.value, "");
         let mut text = SECRETS.replace_all(&clean, "[redacted]").into_owned();
@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn bounds_unicode_and_filters_common_credentials_and_terminal_controls() {
-        let raw = "\x1b[32mTest\x1b[0m\r\nAuthorization: Bearer hidden\nAPI_KEY=hidden\n{\"password\":\"hidden\"}\n-----BEGIN PRIVATE KEY-----\nhidden\n-----END PRIVATE KEY-----\n";
+        let raw = "\x1b[32mTest\x1b[0m\r\nAuthorization: Bearer hidden\nAPI_KEY=hidden\nACE_TEAM_SESSION=hidden\n{\"password\":\"hidden\"}\n-----BEGIN PRIVATE KEY-----\nhidden\n-----END PRIVATE KEY-----\n";
         let value = lines([raw, &"🛠".repeat(LIMIT)]).unwrap();
         assert!(value.starts_with("Test\n"));
         assert!(!value.contains("hidden"));

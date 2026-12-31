@@ -51,6 +51,7 @@ pub fn preferred_tts<'a>(servers: &'a [DiscoveredTts], voice: &str) -> Option<&'
 /// Cross-platform voice-to-voice runtime managing VAD, STT/TTS backends,
 /// barge-in interrupts, idle weight eviction, persistence, and local TTS discovery.
 pub struct VoiceEngine {
+    pub stt: crate::stt::HostStt,
     config: Mutex<VoiceConfig>,
     vad: Mutex<VoiceActivityDetector>,
     lifecycle: Arc<ModelLifecycle>,
@@ -164,6 +165,7 @@ impl VoiceEngine {
         let evict_secs = config.idle_evict_secs;
 
         Self {
+            stt: crate::stt::HostStt::new(evict_secs),
             config: Mutex::new(config),
             vad: Mutex::new(VoiceActivityDetector::new(16_000, vad_sens)),
             lifecycle: Arc::new(ModelLifecycle::new(evict_secs)),
@@ -234,11 +236,11 @@ impl VoiceEngine {
     }
 
     pub fn models_loaded(&self) -> bool {
-        self.lifecycle.is_loaded()
+        self.lifecycle.is_loaded() || self.stt.loaded()
     }
 
     pub fn evict_if_idle(&self) -> bool {
-        let evicted = self.lifecycle.evict_if_idle();
+        let evicted = self.lifecycle.evict_if_idle() | self.stt.evict_if_idle();
         if evicted {
             info!("Evicted idle voice weights to reclaim RAM/VRAM");
         }

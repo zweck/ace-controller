@@ -41,6 +41,7 @@ rm -f "${OUT_DIR}/unsigned.apk" "${OUT_DIR}/aligned.apk"
 mkdir -p "${GEN_DIR}" "${OBJ_DIR}" "${DEX_DIR}" "${RES_DIR}"
 
 cp -R "${ROOT_DIR}/assets" "${OUT_DIR}/assets"
+cp "${ROOT_DIR}/../LICENSE" "${OUT_DIR}/assets/"
 # A direct phone starts offline, without fetching code from an HTTP host.
 mkdir -p "${OUT_DIR}/assets/ui"
 cp "${ROOT_DIR}/../web/"{*.js,*.css,*.html,*.svg,icon.png,manifest.json} "${OUT_DIR}/assets/ui/"

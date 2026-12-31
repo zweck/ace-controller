@@ -61,6 +61,24 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
   assert.equal(turn, undefined, "a permission must not replay the prompt");
   turn = id;
   const prompt = params.prompt[0].text;
+  if (prompt.includes("Measure the dashboard")) {
+    assert.equal(mode.currentValue, "default");
+    const check = prompt.includes("ACE completion check:");
+    if (prompt.includes("Summarize the measurement")) {
+      if (check) return done("Verified summary");
+      assert(prompt.includes("Measured 42 on " + process.env.ACE_TASK_ID));
+      assert(prompt.includes("Measurement verified"));
+      return done("Summary of 42");
+    }
+    if (!check) return done("Measured 42 on " + process.env.ACE_TASK_ID);
+    fs.writeFileSync("review.ready", "");
+    const gate = setInterval(() => {
+      if (!fs.existsSync("review.release")) return;
+      clearInterval(gate);
+      done("Measurement verified");
+    }, 30);
+    return;
+  }
   update("agent_thought_chunk", {content:{type:"text", text:"private-thought"}});
   update("agent_message_chunk",{content:{type:"text",text:"foreign message"}},"another-session");
   if (prompt.includes("[ACE scheduled run]") && prompt.endsWith("Scheduled check")) {

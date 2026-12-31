@@ -129,7 +129,7 @@ async function run() {
   const otherLink = `#spaces [data-space-id="${other.id}"] .space-link`;
   const otherChats = [];
   for (let i = 0; i < 10; i++) {
-    const chat = await api("chats", { ...target, workspace_id: other.id, title: "Other " + i });
+    const chat = await api("chats", { ...target, workspace_id: other.id, title: "Other " + i, completion_check: false });
     await api("chats/" + chat.id + "/read", { unread: true }, "PATCH");
     otherChats.push(chat.id);
   }
@@ -168,6 +168,17 @@ async function run() {
   console.log("PASS desktop and phone status icons on live events and initial load");
   const otherChat = "chats/" + otherChats[0];
   await api(otherChat + "/read", { unread: false }, "PATCH");
+  await workspaceBadge(desktop, 9, otherLink);
+  await workspaceBadge(phone, 9, otherLink);
+  // A new reply must reach the folder even when neither client has loaded its chats.
+  const reply = await send(otherChats[0], "Reply in a collapsed workspace");
+  for (const page of [desktop, phone]) {
+    await workspaceBadge(page, 10, otherLink);
+    assert.equal(await page.getAttribute(otherLink, "aria-expanded"), "false");
+    assert.equal(await page.locator("#contexts-" + other.id + " .history-row").count(), 0);
+    await workspaceBadge(page, 2, "#workspace");
+  }
+  await api(otherChat + "/read", [reply.message_id]);
   await workspaceBadge(desktop, 9, otherLink);
   await workspaceBadge(phone, 9, otherLink);
   await api("chats/" + otherChats[1] + "/archive", { archived: true }, "PATCH");

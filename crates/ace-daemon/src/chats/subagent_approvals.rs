@@ -15,6 +15,7 @@ const RESOLVED_TTL_SECS: i64 = 120;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolution {
     Pending,
+    Adjusted,
     Returned,
     Approved { note: Option<String> },
     Denied { note: Option<String> },
@@ -239,6 +240,20 @@ impl SubagentApprovals {
     }
 
     pub(crate) fn cancel_by_id(&self, chat_id: Uuid, id: Uuid, reason: &str) -> bool {
+        self.close(
+            chat_id,
+            id,
+            Resolution::Cancelled {
+                reason: reason.to_string(),
+            },
+        )
+    }
+
+    pub(super) fn adjusted(&self, chat_id: Uuid, id: Uuid) -> bool {
+        self.close(chat_id, id, Resolution::Adjusted)
+    }
+
+    fn close(&self, chat_id: Uuid, id: Uuid, resolution: Resolution) -> bool {
         let now = Utc::now();
         let mut entries = self.entries.lock();
         Self::prune_locked(&mut entries, now);
@@ -247,9 +262,7 @@ impl SubagentApprovals {
         }) else {
             return false;
         };
-        entry.state.send_replace(Resolution::Cancelled {
-            reason: reason.to_string(),
-        });
+        entry.state.send_replace(resolution);
         entry.resolved_at = Some(now);
         true
     }

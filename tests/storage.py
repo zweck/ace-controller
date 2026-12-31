@@ -102,7 +102,7 @@ fi
 i=0
 while [ "$i" -lt 150 ]; do
     i=$((i + 1))
-    [ -f "$HOME/hold" ] || break
+    [ -f "$HOME/hold" ] || [ -f "$HOME/hold-$ACE_TASK_ID" ] || break
     /bin/sleep 0.1
 done
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture reply"}}'
@@ -113,6 +113,63 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
         assert mode(fresh) == mode(fresh.parent) == 0o700
         assert all(mode(path) == 0o600 for path in database_files(fresh))
     print("PASS new private data under umask 000")
+
+    # Reject the attention write after the status update, rolling back the
+    # whole finish transaction. Keep a second worker alive through recovery.
+    recovery = home / "finish-retry"
+    with daemon(binary, recovery) as api, closing(sqlite3.connect(recovery / "ace.db")) as db:
+        target = dict(provider="codex", mode="read-only")
+        cid = api("chats", dict(**target, completion_check=False))["id"]
+        chat = "chats/" + cid
+        hold = home / "hold"
+        hold.touch()
+        first, peer = [
+            api(chat + "/messages", dict(**target, text=text, new_task=True, request_id=str(uuid4())))
+            for text in ("First worker", "Other worker")
+        ]
+        mid = first["message_id"]
+        peer_hold = home / ("hold-" + peer["task_id"])
+        peer_hold.touch()
+        db.execute(f"""CREATE TRIGGER fail_finish BEFORE INSERT ON chat_attention
+                       WHEN NEW.message_id = {mid}
+                       BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END""")
+        hold.unlink()
+        for _ in range(100):
+            if [run["message_id"] for run in api("activity")] == [peer["message_id"]]:
+                break
+            time.sleep(.05)
+        else:
+            raise AssertionError(api("activity"))
+        assert db.execute("SELECT status FROM messages WHERE id=?", (mid,)).fetchone() == ("running",)
+        for detail in (api(chat), next(c for c in api("chats") if c["id"] == cid)):
+            assert detail["active_messages"] == [peer["message_id"]], detail
+            assert detail["active_message"] == peer["message_id"] and detail["active_subagents"] == 1
+            assert detail["active_from"] == peer["message_id"] - 1
+        tasks = {task["id"]: task["status"] for task in api(chat + "/tasks")["items"]}
+        assert tasks == {mid: "completed", peer["message_id"]: "running"}, tasks
+        reply = api(chat + "/messages?task_id=" + first["task_id"])[-1]
+        assert reply["status"] == "completed" and reply["text"] == "Fixture reply", reply
+
+        db.execute("DROP TRIGGER fail_finish")
+        for _ in range(120):
+            saved = db.execute("""SELECT status,kind FROM messages m JOIN chat_attention a
+                                  ON a.message_id=m.id WHERE m.id=?""", (mid,)).fetchone()
+            if saved == ("completed", "unread"):
+                break
+            time.sleep(.05)
+        else:
+            raise AssertionError(saved)
+        assert api(chat)["active_messages"] == [peer["message_id"]]
+        peer_hold.unlink()
+        for _ in range(100):
+            if not api("activity"):
+                break
+            time.sleep(.05)
+        assert not api(chat)["active_messages"]
+        assert api(chat)["active_subagents"] == 0
+    with daemon(binary, recovery) as api:
+        assert [t["status"] for t in api(chat + "/tasks")["items"]] == ["completed", "completed"]
+    print("PASS failed final write clears only the finished worker and retries without a restart")
 
     # Hold an actual reply across duplicate launch attempts. Even the
     # first launch after upgrading an older host must check the port first.

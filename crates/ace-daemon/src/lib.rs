@@ -10,6 +10,7 @@ mod peer;
 #[cfg(all(feature = "practice", target_os = "linux"))]
 pub mod practice;
 mod pwa;
+mod resources;
 pub mod server;
 pub mod state;
 pub mod static_ui;

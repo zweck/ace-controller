@@ -60,9 +60,38 @@ pub struct HardwareProfile {
     pub idle_evict_secs: u64,
 }
 
+/// One live provider or verification command. Never include command lines or titles.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Workload {
+    Chat {
+        chat_id: Uuid,
+        message_id: i64,
+        task_id: Option<Uuid>,
+    },
+    Loop {
+        loop_id: Uuid,
+    },
+    Agent {
+        agent_id: Uuid,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkloadMemory {
+    #[serde(flatten)]
+    pub workload: Workload,
+    pub waiting: bool,
+    pub current_bytes: Option<u64>,
+    pub swap_bytes: Option<u64>,
+    pub limit_bytes: Option<u64>,
+}
+
 /// Real-time daemon memory and resource telemetry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceTelemetry {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workloads: Vec<WorkloadMemory>,
     pub rss_bytes: u64,
     pub rss_mb: f64,
     pub ring_bytes_used: usize,
@@ -840,6 +869,10 @@ impl Chat {
 #[serde(rename_all = "snake_case")]
 pub enum ReplyStatus {
     Adjusted,
+    /// A follow-up waiting for the currently running task to finish.
+    Queued,
+    /// A queued follow-up that never ran. Do not include it in agent history.
+    Skipped,
     Running,
     Completed,
     Stopped,

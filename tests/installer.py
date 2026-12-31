@@ -1,5 +1,6 @@
 """Exercise Linux service upgrades without systemd, network access or a real install."""
 from pathlib import Path
+from speech_fixture import speech_fixture
 import shutil
 import stat
 import subprocess
@@ -35,6 +36,8 @@ with TemporaryDirectory() as folder:
     home = Path(folder).resolve()
     tools = home / "test bundle"
     tools.mkdir()
+    speech_fixture(tools)
+    speech = home / ".local/lib/ace-controller/ace-speech"
     for name in ("install.sh", "ace-controller.service"):
         shutil.copy(Path("deploy") / name, tools)
     stub("systemctl", """
@@ -121,14 +124,21 @@ exec /bin/mv "$@"
     for failure in ("enable", "restart"):
         (home / ("fail-" + failure)).touch()
         install(reject=True)
-        assert not any(p.exists() for p in (app, unit, config, backup, active, enabled))
+        assert not any(p.exists() for p in (app, unit, config, backup, active, enabled, speech))
     print("PASS failed first install leaves no service, executable or settings")
     install("--port", "65536", reject=True)
     install("--workspace", home / "missing", reject=True)
     install("--address", "127.0.0.1", reject=True)
     assert install() == f'ACE_WORKSPACE="{home}"\nACE_PORT="7070"\nPATH="{search}"\n'
     assert not backup.exists()
-    print("PASS first install and invalid options")
+    weights = speech / "model/encoder.int8.weights"
+    assert weights.read_text() == "fixture"
+    supplied = tools / "ace-speech/model/encoder.int8.weights"
+    supplied.write_text("")
+    install(reject=True)
+    assert weights.read_text() == "fixture"
+    supplied.write_text("new weights")
+    print("PASS first install, incomplete speech model and invalid options")
 
     # A later installer runs from a different directory with a different PATH.
     search += ":/new"
@@ -170,7 +180,9 @@ EXTRA="$(touch executed)"
     # The replacement must be distinguishable from the existing installation.
     unit.write_text("# prior unit\n" + unit.read_text())
     app.write_text(app.read_text() + "\n# prior binary\n")
-    original = {p: (p.read_bytes(), p.stat().st_mode) for p in (config, backup, unit, app)}
+    assert weights.read_text() == "new weights"
+    supplied.write_text("replacement weights")
+    original = {p: (p.read_bytes(), p.stat().st_mode) for p in (config, backup, unit, app, weights)}
     stub("ace", """
 case "$1" in
     check-storage) test ! -L "$HOME/.ace" && test ! -f "$HOME/viewer" ;;

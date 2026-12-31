@@ -228,6 +228,28 @@ const heard = n => page.waitForFunction(n => window.spoken.length >= n, n);
 const capture = async name => {
   if (process.env.ACE_SHOTS && !bench && !peer) await page.screenshot({path:process.env.ACE_SHOTS+"/"+name+".png"});
 };
+async function muteTargets() {
+  const viewport = page.viewportSize();
+  const targets = {};
+  for (const width of [320,360,768,1280,viewport.width]) {
+    await page.setViewportSize({...viewport,width});
+    assert.ok(await page.locator("#voiceModeBar").evaluate(bar => {
+      const visible = [...bar.querySelectorAll("button")].filter(b => b.offsetWidth);
+      const r = bar.getBoundingClientRect();
+      return visible.every(b => {
+        const box = b.getBoundingClientRect();
+        return box.left >= r.left && box.right <= r.right && box.bottom <= r.bottom;
+      });
+    }), "voice controls overflow at "+width);
+    targets[width] = {
+      bar: await page.locator("#voiceModeMute").boundingBox(),
+      composer: await page.locator("#voiceToggleBtn").boundingBox(),
+    };
+    const {width: w, height: h} = targets[width].bar;
+    assert.ok(w >= 44 && h >= 44, "small Mute touch target at "+width);
+  }
+  return targets;
+}
 async function openChat(id) {
   await page.evaluate(cid => window.__aceOpenChat(cid), id);
   await page.waitForFunction(cid => localStorage.getItem("ace.active") === cid, id);
@@ -299,6 +321,7 @@ async function run() {
         window.draftMode = draft;
         window.started = performance.now();
       },
+      stopListening(){window.stopped = window.mic;},
       cancelListening(){window.cancelled = window.mic;},
       speak(text){window.spoken.push({text, ms:Math.round(performance.now()-window.submitted)});},
       stopSpeaking(){}, haptic(){}, notifyCompletion(){},
@@ -323,8 +346,10 @@ async function run() {
   await finishAudio();
   await phase("listening");
   await capture("listening");
+  const listeningTargets = await muteTargets();
   // Mute an in-progress phrase, then inject a stale result before and after unmute.
   const stale = await page.evaluate(() => { window.__aceNativePartial("ignore",window.mic); return window.mic; });
+  assert.equal(await page.innerText("#voiceModeTranscript"), "Speak now — sends automatically");
   await page.click("#voiceModeMute");
   assert.equal(await page.evaluate(() => window.cancelled),stale);
   await phase("standby");
@@ -334,6 +359,7 @@ async function run() {
   assert.equal(await page.getAttribute("#voiceModeMute","aria-pressed"),"true");
   assert.equal(await page.evaluate(() => window.mic),stale);
   await capture("muted");
+  assert.deepEqual(await muteTargets(), listeningTargets, "Unmute moved the microphone targets");
   await page.click("#voiceModeMute");
   await phase("listening");
   await page.evaluate(id => window.__aceNativeResult("stale",id,0),stale);
@@ -342,20 +368,17 @@ async function run() {
   const plan = await page.evaluate(() => window.spoken[2]);
   console.log("Spoken plan",plan);
   assert.equal(plan.text,"I’ll time the slow tests and trace the bottleneck.");
-  if (!peer) await page.click("#voiceModeMute");
   await phase("speaking");
-  await capture("plan");
-  for (const width of [320,360,768,1280,384]) {
-    await page.setViewportSize({width,height:812});
-    assert.ok(await page.locator("#voiceModeBar").evaluate(bar => {
-      const visible = [...bar.querySelectorAll("button")].filter(b => b.offsetWidth);
-      const r = bar.getBoundingClientRect();
-      return visible.every(b => {
-        const box = b.getBoundingClientRect();
-        return box.left >= r.left && box.right <= r.right && box.bottom <= r.bottom;
-      });
-    }), "voice controls overflow at "+width);
+  assert.deepEqual(await muteTargets(), listeningTargets, "playback controls moved a microphone target");
+  if (!peer) {
+    // Aim where Mute was while listening, before Pause and Interrupt appeared.
+    const {x,y,width,height} = listeningTargets[page.viewportSize().width].bar;
+    await page.touchscreen.tap(x + width/2, y + height/2);
+    assert.equal(await page.getAttribute("#voiceModeMute","aria-pressed"),"true");
+    assert.equal(await page.getAttribute("#voiceModeBar","data-phase"),"speaking");
+    assert.deepEqual(await muteTargets(), listeningTargets, "Stop moved a microphone target");
   }
+  await capture("plan");
   const count = await page.evaluate(() => window.starts);
   await finishAudio();
   if (!peer) {
@@ -382,6 +405,21 @@ async function run() {
   assert.ok(turns().every(t => t.prompt.includes("[ACE dictation]") && t.prompt.includes("[ACE approvals]")));
   assert.ok(turns()[2].task && turns()[2].prompt.endsWith("Investigate the slow tests"));
   assert.ok(!turns()[2].prompt.includes(plan.text));
+  // A standalone farewell closes only Voice Mode, even with a worker still running.
+  for (const phrase of ["Goodbye.", "Bye!", "OK, thanks, bye-bye!", "See you later, ACE.", "Please end voice mode."]) {
+    const id = await page.evaluate(() => window.mic);
+    await say(phrase);
+    assert.equal(await page.getAttribute("#voiceModeBar","data-phase"),"off",phrase);
+    assert.equal(await page.getAttribute("#voiceModeBtn","aria-pressed"),"false");
+    assert.equal(await page.getAttribute("#voiceToggleBtn","aria-label"),"Dictate message");
+    await page.click("#voiceModeBtn");
+    await phase("listening");
+    await page.evaluate(id => window.__aceNativeResult("Goodbye",id,0),id);
+    assert.equal(await page.getAttribute("#voiceModeBar","data-phase"),"listening");
+  }
+  assert.equal(await page.inputValue("#draft"),"My private draft");
+  assert.equal((await api("chats/"+chat.id)).active_subagents,1);
+  assert.equal(turns().length,4);
   writeFileSync(dir+"/release","");
   await page.waitForSelector("#stop",{state:"hidden"});
   const path = "chats/"+chat.id;
@@ -394,10 +432,14 @@ async function run() {
   await page.click("#voiceModeClose");
   await page.click("#voiceToggleBtn");
   assert.ok(await page.evaluate(() => window.draftMode));
-  await page.evaluate(() => window.__aceNativePartial("ordinary dictation",window.mic));
+  await page.evaluate(() => window.__aceNativePartial("ordering",window.mic));
+  assert.equal(await page.inputValue("#draft"),"My private draft");
   await page.click("#voiceToggleBtn");
+  assert.equal(await page.innerText("#dictationStatus"),"Transcribing…");
   await page.click("#send");
+  await page.evaluate(() => window.__aceNativeResult("Goodbye.",window.stopped,0));
   await page.getByText("Ordinary reply.",{exact:true}).waitFor();
+  assert.ok(turns()[4].prompt.endsWith("My private draft Goodbye."));
   assert.equal(turns()[4].voice,false);
   assert.equal(turns()[4].effort,"xhigh");
   if (!peer) {
@@ -450,6 +492,11 @@ async function run() {
     else assert.equal(newTurns.length, 1, "expected single voice turn for " + JSON.stringify(spec));
     return {info, newTurns};
   };
+
+  // A mention of a farewell in a longer request still goes to the agent verbatim.
+  const question = "How do you say goodbye in Spanish?";
+  const mention = await runProviderVoice(target, question, "Ordinary reply.", false);
+  assert.ok(mention.newTurns[0].prompt.endsWith(question));
 
   // 1. Claude Code: voice pass uses --effort low, delegated worker keeps --effort xhigh.
   const claudeRun = await runProviderVoice(
@@ -563,10 +610,25 @@ async function run() {
     window.allowMic(stream);
   });
   await page.waitForFunction(() => window.aborted && window.track.readyState === "ended");
+  // A partial farewell can become a longer sentence. Only act on the final turn.
+  await page.click("#voiceModeMute");
+  await page.evaluate(() => {
+    const stream = window.ctx.createMediaStreamDestination().stream;
+    window.track = stream.getAudioTracks()[0];
+    window.allowMic(stream);
+    window.rec.onresult({results:[Object.assign([{transcript:"Goodbye"}],{isFinal:false})]});
+  });
+  assert.equal(await page.getAttribute("#voiceModeBar","data-phase"),"listening");
+  await page.evaluate(() => {
+    window.rec.onresult({results:[Object.assign([{transcript:"Goodbye for now."}],{isFinal:true})]});
+    window.rec.onend();
+  });
+  await page.waitForFunction(() => window.track.readyState === "ended");
+  assert.equal(await page.getAttribute("#voiceModeBar","data-phase"),"off");
   await page.evaluate(() => window.ctx.close());
   assert.equal((await api(path+"/messages")).length,peer ? 8 : 10);
   assert.deepEqual(errors,[]);
-  console.log("PASS", peer?"WebRTC":"HTTP", "multi-provider voice effort, ACP fallback, spoken plan, live follow-up, mute, stale events, draft and dictation");
+  console.log("PASS", peer?"WebRTC":"HTTP", "multi-provider voice effort, ACP fallback, spoken plan, live follow-up, mute, spoken exit, stale events, draft and dictation");
 }
 
 run().catch(async e => {

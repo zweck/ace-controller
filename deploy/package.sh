@@ -17,11 +17,16 @@ if [[ $# = 1 && $1 = --practice && $platform = linux ]]; then
   mkdir "$stage/$name"
   install -m755 "$target/release-min/ace-practice" "$stage/$name/ACE Practice"
   install -m644 docs/practice.md "$stage/$name/README.md"
-  install -m644 LICENSE-MIT LICENSE-APACHE web/vendor/{markdown-it,whisper,xterm}.LICENSE "$stage/$name/"
 elif [[ $# = 0 ]]; then
   cargo build --locked --profile release-min --bin ace
   name=ace-controller-$platform-$(uname -m)
   mkdir "$stage/$name"
+  if [[ $platform = linux ]]; then
+    speech="$stage/$name/ace-speech"
+  else
+    speech="$stage/$name/ACE.app/Contents/Resources/ace-speech"
+  fi
+  deploy/bundle-speech.sh "$speech" "$stage/sample.wav"
   if [[ $platform = linux ]]; then
     install -m755 "$target/release-min/ace" "$stage/$name/"
     install -m755 deploy/install.sh deploy/setup-qwen-tts.sh "$stage/$name/"
@@ -30,7 +35,8 @@ elif [[ $# = 0 ]]; then
     deploy/macos/build.sh "$target/release-min/ace" "$stage/$name"
     install -m755 deploy/Start-ACE.command "$stage/$name/"
   fi
-  install -m644 deploy/START.md deploy/providers.example.json LICENSE-MIT LICENSE-APACHE web/vendor/{markdown-it,whisper,xterm}.LICENSE "$stage/$name/"
+  python3 tests/bundled-stt.py "$stage/$name/ace" "$stage/sample.wav"
+  install -m644 deploy/START.md deploy/providers.example.json "$stage/$name/"
   if [[ -f android/ace-controller.apk ]]; then
     install -m644 android/ace-controller.apk "$stage/$name/"
   fi
@@ -38,6 +44,7 @@ else
   echo "Usage: $0 [--practice (Linux only)]" >&2
   exit 2
 fi
+install -m644 LICENSE web/vendor/{markdown-it,whisper,xterm}.LICENSE "$stage/$name/"
 # Let Cargo initialise the target directory and its cache marker first.
 mkdir -p "$target/dist"
 if [[ $platform = linux ]]; then

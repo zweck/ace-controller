@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+from speech_fixture import speech_fixture
 import shutil
 import subprocess
 import tarfile
@@ -17,6 +18,7 @@ def executable(path, body):
 def bundle(platform):
     root = base / f"ace-controller-{platform}"
     if platform.startswith("linux"):
+        speech_fixture(root)
         executable(root / "ace", 'echo "$*" >> "$HOME/probes"')
         for item in ("install.sh", "ace-controller.service"):
             shutil.copy(Path("deploy") / item, root)

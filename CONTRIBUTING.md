@@ -32,6 +32,6 @@ Contributions, bug reports, and documentation improvements are welcome.
 
 ## Licensing
 
-ACE is dual-licensed under **MIT OR Apache-2.0** ([LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE)).
+Unless you explicitly state otherwise, you license contributions you submit for inclusion in ACE under the [MIT + No Capture License (MITNC-1.1)](LICENSE).
 
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this repository, as defined in the Apache-2.0 license, is dual-licensed under the terms above, without any additional terms or conditions.
+Keep the original license and attribution notices with any third-party material you include.

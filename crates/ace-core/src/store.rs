@@ -12,14 +12,18 @@ use uuid::Uuid;
 /// Ultra-lean SQLite WAL store tuned specifically for low daemon RSS (< 4 MB page cache).
 pub struct AceStore {
     conn: Mutex<Connection>,
+    // Lock after conn so reads see either the committed result or its in-memory copy.
+    pending_finishes: Mutex<std::collections::HashMap<i64, chats::ReplyFinish>>,
 }
 
 mod catalog;
 mod chats;
 mod loop_configs;
 mod schedules;
+mod stats;
 pub use chats::{ArchiveChatOutcome, Assignment, ChatArchiveFilter, IntentTurn, concise_reply};
 pub use schedules::{Schedule, ScheduleKind, ScheduleRun};
+pub use stats::UsageStats;
 
 impl AceStore {
     pub fn open(path: &Path) -> Result<Self> {
@@ -27,6 +31,7 @@ impl AceStore {
             .with_context(|| format!("failed to open sqlite db at {}", path.display()))?;
         let store = Self {
             conn: Mutex::new(conn),
+            pending_finishes: Mutex::default(),
         };
         store.configure_and_migrate()?;
         Ok(store)
@@ -36,6 +41,7 @@ impl AceStore {
         let conn = Connection::open_in_memory()?;
         let store = Self {
             conn: Mutex::new(conn),
+            pending_finishes: Mutex::default(),
         };
         store.configure_and_migrate()?;
         Ok(store)
@@ -118,7 +124,8 @@ impl AceStore {
             conn.execute("ALTER TABLE agents ADD COLUMN mode TEXT", [])?;
         }
         chats::migrate(&conn)?;
-        schedules::migrate(&conn)
+        schedules::migrate(&conn)?;
+        stats::migrate(&conn)
     }
 
     pub fn upsert_agent(&self, agent: &AgentSession) -> Result<()> {

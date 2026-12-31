@@ -3,7 +3,7 @@ name = "ace-agents"
 description = "Coding agent CLI discovery, execution, and ACP adapters for ACE Controller"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 
 [dependencies]

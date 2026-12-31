@@ -80,6 +80,9 @@ const input = $("draft"),
 
 const IMG_EXT = /\.(?:png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i;
 const HTML_EXT = /\.x?html?$/i;
+// Generated media also uses the message-scoped file viewer. Never preload
+// sandbox destinations via /api/media or pass them to the system browser.
+const SANDBOX_FILE = /^sandbox:\/mnt\/data\/[^/?#]/i;
 const VID_EXT = /\.(?:mp4|m4v|webm|mov|ogv)$/i;
 const AUD_EXT = /\.(?:mp3|wav|ogg|opus|m4a|m4b|flac|aac|weba)$/i;
 const MAX_MEDIA_CACHE_ITEMS = 32;
@@ -177,6 +180,7 @@ function localMediaKind(raw) {
 
 function prettyMediaPath(raw) {
   let s = String(raw || "").trim();
+  if (SANDBOX_FILE.test(s)) s = s.slice("sandbox:".length);
   s = s.replace(/^file:\/\/localhost/i, "").replace(/^file:\/\//i, "");
   try {
     s = decodeURIComponent(s);
@@ -867,7 +871,7 @@ async function uploadSelectedFiles(fileList) {
 }
 
 export async function api(path, body, method = body ? "POST" : "GET", opts = {}) {
-  if (direct && /^(chats|handoff|schedules|loop-configs|workspaces|profiles|folders|catalog|uploads|providers\/|media\?)/.test(path)) {
+  if (direct && /^(chats|handoff|host\/resources$|voice\/transcribe$|schedules|stats\b|loop-configs|workspaces|profiles|folders|catalog|uploads|providers\/|media\?)/.test(path)) {
     const result = await peerCall(path, body, method, opts);
     if (result.status >= 400) throw Object.assign(Error(result.body?.error || "Chat request failed"), { detail: result.body });
     return result.body;
@@ -3439,10 +3443,20 @@ function setVoiceMode(enabled) {
   updateTools();
 }
 
+function isVoiceModeExit(spoken) {
+  // Match the whole turn so questions like "How do I say goodbye?" still send.
+  const phrase = spoken.toLowerCase().replace(/[\s\p{P}]+/gu, " ").trim()
+    .replace(/^(?:(?:ok|okay|all right|alright|thanks|thank you|please|ace) )+/, "")
+    .replace(/(?: (?:ace|please|thanks|thank you))+$/, "");
+  return /^(?:good ?bye|bye ?bye|bye)(?: now| for now)?$/.test(phrase) ||
+    /^(?:farewell|good ?night|see (?:you|ya)(?: later)?|talk to you later|catch you later)$/.test(phrase) ||
+    /^(?:end|exit|stop|close|leave|turn off) (?:voice mode|voice chat|voice to voice(?: mode)?)$/.test(phrase);
+}
+
 export function handleThreadVoiceResult(transcript, final, opts = {}) {
   if (!voiceMode || voiceMuted || voicePhase !== "listening") return;
   if (!final) {
-    if (transcript) renderVoiceBar(transcript);
+    renderVoiceBar(transcript);
     return;
   }
   if (opts.cancelled) {
@@ -3460,6 +3474,10 @@ export function handleThreadVoiceResult(transcript, final, opts = {}) {
   if (!spoken) {
     voicePhase = "standby";
     renderVoiceBar();
+    return;
+  }
+  if (isVoiceModeExit(spoken)) {
+    setVoiceMode(false);
     return;
   }
   voicePhase = "sending";
@@ -4030,16 +4048,15 @@ async function openLinkedFile(msg, href) {
     title.textContent = info.name;
     const size = fileSize(info.size);
     status.textContent = size;
-    const html = HTML_EXT.test(info.name);
     const plan = describePreview(info.name, info.size);
     let load;
 
-    if (html) {
-      if (info.size && info.size <= 256 * 1024) {
+    if (plan.kind === "html") {
+      if (plan.auto) {
         showHtml(new TextDecoder().decode(decodeBase64Bytes(info.data)), readHtmlAsset);
-      } else if (info.size > 4 * 1024 * 1024) {
-        status.textContent = size + " · HTML previews are limited to 4 MiB.";
-      } else if (info.size) {
+      } else if (info.size > plan.maxBytes) {
+        status.textContent = size + " · HTML previews are limited to " + plan.maxBytes / (1024 * 1024) + " MiB.";
+      } else {
         // The inspection response only contains metadata for large files.
         // Wait for an explicit tap before transferring the full document.
         load = text("button", "Preview", "btn");
@@ -4261,6 +4278,10 @@ function body(el, msg) {
     return;
   }
   const reply = replyText(msg.text, msg.status === "running");
+  if (msg.status === "skipped") {
+    el.append(text("div", msg.error || "Update skipped.", "adjusted-label"));
+    return;
+  }
   if (msg.status === "adjusted") {
     el.textContent = reply;
     el.append(text("div", "Task adjusted", "adjusted-label"));
@@ -4300,11 +4321,12 @@ function body(el, msg) {
       img.replaceWith(a);
       return;
     }
-    if (!isLocalHref(rawSrc)) {
+    const generated = SANDBOX_FILE.test(rawSrc);
+    if (!generated && !isLocalHref(rawSrc)) {
       img.replaceWith(document.createTextNode(alt || rawSrc));
       return;
     }
-    if (HTML_EXT.test(stripFragmentQuery(rawSrc))) {
+    if (generated || HTML_EXT.test(stripFragmentQuery(rawSrc))) {
       img.replaceWith(fileButton(msg, rawSrc, alt || mediaFileName(rawSrc)));
       return;
     }
@@ -4353,7 +4375,7 @@ function body(el, msg) {
       a.replaceWith(chip);
       return;
     }
-    if (isLocalHref(href)) {
+    if (isLocalHref(href) || SANDBOX_FILE.test(href)) {
       a.replaceWith(fileButton(msg, href, (a.textContent || "").trim() || mediaFileName(href)));
       return;
     }
@@ -4589,7 +4611,7 @@ function failureResolutionFor(msg) {
 function hasLaterRecovery(msg) {
   if (!msg) return false;
   if (msg.task_id) {
-    return messages.some((o) => o.id > msg.id && o.chat_id === msg.chat_id && o.task_id === msg.task_id && o.role !== "user");
+    return messages.some((o) => o.id > msg.id && o.chat_id === msg.chat_id && o.task_id === msg.task_id && isTaskPass(o));
   }
   return messages.some((o) => o.id > msg.id && o.chat_id === msg.chat_id && !o.task_id && o.role === "user");
 }
@@ -4808,6 +4830,7 @@ function showRecipient(task, title, separate) {
 }
 function addressTask(task, title) {
   if (task === taskRecipient) return;
+  if (dictating) voiceBridge?.stopListening?.();
   const before = draftKey();
   const key = draftRoot() + ".task";
   const separate = !!task && !choosingForDraft;
@@ -4875,7 +4898,64 @@ function needsTaskInput(m) {
   );
 }
 
+// Keep volatile usage out of persisted transcripts and navigation caches.
+// A live parent consultation can overlap the provider for the same task.
+let workloadMemory = new Map();
+function memoryLabel(bytes) {
+  return bytes >= 1024 ** 3 ? (bytes / 1024 ** 3).toFixed(1) + " GiB" : Math.ceil(bytes / 1024 ** 2) + " MiB";
+}
+
+function memoryFor(m) {
+  return live && m.status === "running" && workloadMemory.get(m.task_id || m.id);
+}
+
+function showMemory(el, sample) {
+  if (!el) return;
+  const label = sample?.waiting ? "Waiting for memory" : sample?.label || "";
+  if (el.textContent !== label) el.textContent = label;
+  el.hidden = !label;
+  el.title = sample?.detail || "";
+}
+
+export function syncWorkloadMemory(samples = []) {
+  if (!workloadMemory.size && !samples.length) return;
+  const next = new Map();
+  for (const sample of samples) {
+    const key = sample.task_id || sample.message_id || sample.loop_id;
+    if (!key) continue;
+    const entry = next.get(key) || { bytes: 0, swap: 0, waiting: false, limits: [] };
+    entry.waiting ||= sample.waiting;
+    if (sample.current_bytes != null) {
+      entry.bytes += sample.current_bytes;
+      entry.swap += sample.swap_bytes || 0;
+      entry.limits.push(memoryLabel(sample.limit_bytes));
+    }
+    next.set(key, entry);
+  }
+  for (const entry of next.values()) {
+    if (!entry.limits.length) continue;
+    entry.label = memoryLabel(entry.bytes) + " RAM";
+    entry.detail = "Includes subprocesses · Limit per process group " + entry.limits.join(" + ") +
+      (entry.swap ? " · " + memoryLabel(entry.swap) + " swap" : "");
+  }
+  workloadMemory = next;
+  for (const el of document.querySelectorAll("[data-loop-memory]")) showMemory(el, next.get(el.dataset.loopMemory));
+  for (const m of messages) {
+    if (m.status !== "running" || m.chat_id !== current?.id || m.task_id) continue;
+    showMemory(rowById.get(m.id)?.querySelector(".workload-memory"), memoryFor(m));
+  }
+  if (taskPanel.open && !taskView && current && taskIndex?.chat === current.id) {
+    const latest = latestTasks();
+    for (const view of $("taskList").querySelectorAll(".task-link[data-task]")) {
+      const m = latest.get(view.dataset.task);
+      if (m?.status === "running") updateTaskListStatus(view, m);
+    }
+  }
+  if (taskPanel.open && taskView?.latest?.status === "running") updateTaskStatus();
+}
+
 function taskStatus(m) {
+  if (m.status === "queued") return "Update queued";
   const approval = liveApprovalForTask(m.task_id);
   if (approval) {
     if (approval.handoff_kind === "screen") return "Screen handoff";
@@ -4885,6 +4965,7 @@ function taskStatus(m) {
   if (m.status === "running") {
     if (!live) return "Reconnecting…";
     if (m.adjustment) return adjustmentLabels[m.adjustment];
+    if (memoryFor(m)?.waiting) return "Waiting for memory";
     if (m.role === "check") return m.failure_verdict === "checking" ? "Checking failure" : "Checking";
     return "Running";
   }
@@ -4934,13 +5015,16 @@ function updateTaskStatus() {
       : m.status;
   const activity = running && live && m.activity;
   const labels = taskActions[activity?.action];
+  const usage = memoryFor(m);
+  showMemory($("taskMemory"), usage?.waiting ? null : usage);
   // A new activity line takes space from the transcript on short screens.
-  updateTaskTranscript(() => {
-    $("taskActivity").hidden = !labels;
-    $("taskActivity").textContent = labels
-      ? labels[activity.finished ? 1 : 0] + " · " + contextTime.format(new Date(activity.at))
-      : "";
-  });
+  const detail = labels ? labels[activity.finished ? 1 : 0] + " · " + contextTime.format(new Date(activity.at)) : "";
+  if ($("taskActivity").hidden !== !detail || $("taskActivity").textContent !== detail) {
+    updateTaskTranscript(() => {
+      $("taskActivity").hidden = !detail;
+      $("taskActivity").textContent = detail;
+    });
+  }
   $("taskActions").querySelector(".task-stop")?.toggleAttribute("inert", !live);
 }
 
@@ -4949,7 +5033,28 @@ function tickTaskTimer() {
   $("taskElapsed").textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
 }
 
-// Read-only transcript. Don't duplicate interactive cards, media requests or chat element IDs.
+// A queued update can be withdrawn without stopping the original task. The
+// host checks the exact ID and rejects cancellation once the update starts.
+function cancelQueuedUpdate(m) {
+  const button = text("button", "Cancel update", "btn");
+  button.type = "button";
+  button.onclick = async () => {
+    if (button.disabled || current?.id !== m.chat_id || !live) return;
+    button.disabled = true;
+    try {
+      await api("chats/" + m.chat_id + "/stop", { message_id: m.id, queued_only: true });
+      if (taskView?.id === m.task_id) taskFeedback("Update cancelled");
+    } catch (e) {
+      if (taskView?.id === m.task_id) taskFeedback(e.message);
+    } finally {
+      button.disabled = false;
+      if (current?.id === m.chat_id) refresh().catch((e) => notice(e.message));
+    }
+  };
+  return button;
+}
+
+// Don't duplicate interactive cards, media requests or chat element IDs.
 function taskMessage(m, previous) {
   const row = text("div", "", "task-message");
   row.dataset.message = m.id;
@@ -4961,7 +5066,10 @@ function taskMessage(m, previous) {
   label.append(text("strong", name), text("time", contextTime.format(new Date(m.created_at))));
   if (m.status === "adjusted") label.append(text("span", "Adjusted"));
   const copy = text("div", m.text, "task-copy");
-  if (m.role !== "user" && hasProgress(m)) {
+  if (m.status === "queued") {
+    copy.textContent = "Update queued for when this task finishes.";
+    label.append(cancelQueuedUpdate(m));
+  } else if (m.role !== "user" && hasProgress(m)) {
     copy.className = "progress-pass";
     // Preserve open groups and scroll positions across a task refresh.
     const stream = previous?.querySelector(".progress-stream") || text("div", "", "progress-stream");
@@ -5119,11 +5227,15 @@ $("taskComposer").onsubmit = async (event) => {
   if (!view || $("taskSend").disabled || view.chat !== current?.id) return;
   const draft = taskDraft.value;
   taskFeedback("Sending…");
-  const ok = await submitMessage(draft, { taskId: view.id });
+  let receipt = "Sent";
+  const ok = await submitMessage(draft, {
+    taskId: view.id,
+    onAccepted: request => { if (request.queue_after_message_id) receipt = "Update queued"; },
+  });
   if (ok && localStorage.getItem(view.draftKey) === draft) localStorage.removeItem(view.draftKey);
   if (taskView?.draftKey !== view.draftKey || taskDraft.value !== draft) return;
   if (ok) taskDraft.value = "";
-  taskFeedback(ok ? "Sent" : $("notice").textContent || "Couldn’t send. Your draft is saved.");
+  taskFeedback(ok ? receipt : $("notice").textContent || "Couldn’t send. Your draft is saved.");
   updateTaskSend();
 };
 
@@ -5161,7 +5273,7 @@ function renderTaskDetail(prepending = false) {
   }
   const thread = [...taskView.thread.values()].filter((m) => !(m.status === "adjusted" && !m.text))
     .sort((a, b) => a.id - b.id);
-  const latest = thread.findLast((m) => m.role !== "user");
+  const latest = thread.findLast(isTaskPass);
   const box = $("taskTranscript");
   const oldHeight = box.scrollHeight;
   const more = text("button", taskView.error || "Earlier activity", "more");
@@ -5226,6 +5338,7 @@ function selectTask(m) {
   $("taskGoal").textContent = m?.goal || "";
   $("taskStatus").textContent = $("taskAgent").textContent = $("taskElapsed").textContent = "";
   $("taskActivity").hidden = true;
+  showMemory($("taskMemory"), null);
   $("taskTranscript").replaceChildren();
   $("taskApproval")?.replaceChildren();
   if ($("taskApproval")) $("taskApproval").hidden = true;
@@ -5355,7 +5468,7 @@ function updateGroup(group, label, entry, m, running) {
 }
 
 function hasProgress(m) {
-  return m.status === "running" || m.progress?.steps.length || m.reasoning_summary || m.text;
+  return m.status === "running" || m.status === "queued" || m.progress?.steps.length || m.reasoning_summary || m.text;
 }
 
 // Positions are in UTF-16 units, just like chat_delta offsets. A completed
@@ -5460,7 +5573,8 @@ function renderProgress(panel, passes) {
 }
 
 function updateDelegationLabel(link, reply) {
-  const status = reply.status !== "running" ? (reply.needs_input ? taskStatus(reply) : "Subagent progress")
+  const status = reply.status === "queued" ? taskStatus(reply)
+    : reply.status !== "running" ? (reply.needs_input ? taskStatus(reply) : "Subagent progress")
     : !live || reply.adjustment || liveApprovalForTask(reply.task_id) ? taskStatus(reply)
     : reply.role === "check"
       ? (reply.failure_verdict === "checking" ? "Checking reported failure" : "Subagent checking work")
@@ -5505,7 +5619,7 @@ function syncDelegationLink(row, passes) {
 function updateProgress(msg) {
   if (!msg.task_id) return;
   if (taskView?.latest === msg) {
-    const stream = $("taskTranscript").lastElementChild?.querySelector(".progress-stream");
+    const stream = $("taskTranscript").querySelector(`[data-message="${msg.id}"] .progress-stream`);
     if (stream) updateTaskTranscript(() => renderTimeline(stream, msg));
   }
   const request = taskRequest(msg);
@@ -5522,13 +5636,15 @@ function updateProgress(msg) {
 function updateTaskListStatus(view, m) {
   const when = new Date(m.created_at);
   const time = when.toDateString() === new Date().toDateString() ? contextTime.format(when) : contextDate.format(when);
-  const meta = taskStatus(m) + " · " + agentName(m) + " · " + time;
+  const usage = memoryFor(m);
+  const meta = [taskStatus(m), usage?.label, agentName(m), !usage?.label && time].filter(Boolean).join(" · ");
   const activity = live && m.activity;
   const label = taskActions[activity?.action]?.[activity.finished ? 1 : 0];
   const steps = m.progress && m.progress.steps.length + m.progress.omitted;
   const liveApp = liveApprovalForTask(m.task_id);
   const progress = liveApp?.title || pendingInputFor(m.id)?.title || [label, steps && (steps + (steps === 1 ? " step" : " steps"))].filter(Boolean).join(" · ");
   const [status, , detail] = view.children;
+  status.title = usage?.detail || "";
   if (status.textContent !== meta) status.textContent = meta;
   if (detail.textContent !== progress) detail.textContent = progress;
   detail.hidden = !progress;
@@ -5561,6 +5677,19 @@ function paintReplies() {
     row.dataset.sig = msgSig(msg);
   }
   if (follow) bottom();
+}
+
+function isTaskPass(m) {
+  return m.role !== "user" && m.status !== "queued" && m.status !== "skipped";
+}
+
+function latestTasks() {
+  const latest = new Map(taskIndex.rows);
+  for (const m of messages) {
+    if (!m.task_id || m.chat_id !== current?.id || !isTaskPass(m)) continue;
+    if (!(latest.get(m.task_id)?.id > m.id)) latest.set(m.task_id, m);
+  }
+  return latest;
 }
 
 function renderTasks() {
@@ -5598,11 +5727,7 @@ function renderTasks() {
   $("taskContext").textContent = [activeSpace()?.name, current?.title || "New context"].filter(Boolean).join(" · ");
   if (taskView) return renderTaskDetail();
 
-  const latest = new Map(taskIndex.rows);
-  for (const m of messages) {
-    if (!m.task_id || m.chat_id !== current?.id || m.role === "user") continue;
-    if (!(latest.get(m.task_id)?.id > m.id)) latest.set(m.task_id, m);
-  }
+  const latest = latestTasks();
   const rows = [];
   const groups = new Map([
     ["Needs your input", []], ["Working", []], ["Stopped or failed", []], ["Completed", []],
@@ -5676,6 +5801,11 @@ taskPanel.onclose = () => {
   selectTask(null);
 };
 window.__aceTaskBack = () => {
+  const stats = $("statsDialog");
+  if (stats.open && !document.querySelector("dialog:modal:not(#statsDialog, #taskDialog)")) {
+    stats.close();
+    return true;
+  }
   const file = $("linkedFile");
   if (file?.open && !document.querySelector("dialog:modal:not(#linkedFile, #taskDialog)")) {
     file.close();
@@ -5752,16 +5882,23 @@ async function sendToAgent(path, request, key, fromVoice) {
     }
     if (!e.detail?.replace_message_id) throw e;
     const dialog = $("adjustDialog");
-    if (dialog.open) throw Error("Finish the current restart decision before adjusting another task.");
-    // This attempt was rejected. Show the original draft while the user
-    // decides whether to restart, and only show Sending again if they agree.
+    if (dialog.open) throw Error("Finish the current decision before adjusting another task.");
+    // Restore the original draft while the user chooses how to send it.
     const pending = outgoing.get(request.request_id);
     setSending(pending, false);
     $("adjustSubject").textContent = e.detail.subject;
+    const canQueue = e.detail.can_queue === true;
+    $("queueUpdate").hidden = !canQueue;
+    $("adjustHint").textContent = canQueue
+      ? "Queue the update to let this run finish first. Restart stops it now and applies your change to the same task. New task runs separately."
+      : "This agent can’t read changes mid-run. Restarting stops this run and passes its progress and your change to a new run. Other tasks keep working.";
     dialog.returnValue = "cancel";
     dialog.showModal();
     await new Promise((resolve) => dialog.addEventListener("close", resolve, { once: true }));
-    if (dialog.returnValue === "restart") {
+    if (canQueue && dialog.returnValue === "queue") {
+      request.task_id = e.detail.task_id;
+      request.queue_after_message_id = e.detail.replace_message_id;
+    } else if (dialog.returnValue === "restart") {
       request.task_id = e.detail.task_id;
       request.replace_message_id = e.detail.replace_message_id;
     } else if (dialog.returnValue === "new") {
@@ -5801,6 +5938,11 @@ function buildMessageRow(m) {
     ),
     text("time", timeLabel),
   );
+  if (m.role !== "user" && m.status === "running" && !m.task_id) {
+    const usage = text("span", "", "workload-memory");
+    showMemory(usage, memoryFor(m));
+    meta.append(usage);
+  }
   if (m.role === "user" && m.text && m.status !== "running") {
     meta.append(copyButton(m.text));
   }
@@ -5883,7 +6025,7 @@ function renderMessages(reset = false, { prepending = false } = {}) {
   for (const m of messages) {
     // Subagents stream into their own view. Only publish their finished replies
     // here, keeping every user message (including adjustments) in context.
-    if (m.task_id && m.role !== "user" && (m.status === "running" || m.status === "adjusted")) continue;
+    if (m.task_id && m.role !== "user" && (m.status === "running" || m.status === "queued" || m.status === "adjusted")) continue;
     if (m.status === "adjusted" && !m.text) continue;
     activeIds.add(m.id);
     if (lastUser && m.role === "user" && !same(lastUser, m)) {
@@ -5910,6 +6052,7 @@ function renderMessages(reset = false, { prepending = false } = {}) {
       const content = row.querySelector(".message-body");
       body(content, m);
       if (wasPending && m.status !== "running") {
+        row.querySelector(".workload-memory")?.remove();
         content.classList.add("body-settled");
         content.addEventListener("animationend", () => content.classList.remove("body-settled"), {
           once: true,
@@ -5997,7 +6140,9 @@ function updateSend(space = current ? spaceFor(current) : activeSpace()) {
     busy ||
     !live ||
     isUploading ||
-    (!input.value.trim() && !hasReadyAtt) ||
+    // Send can finish capture before the first word appears. The submit
+    // handler checks again once the recognizer has produced the draft.
+    (!dictating && !input.value.trim() && !hasReadyAtt) ||
     !available(target) ||
     finishingSend ||
     !space ||
@@ -6065,7 +6210,7 @@ function updateTools() {
     );
   }
   if (isArchived) input.placeholder = "Restore this context to send messages";
-  else if (dictating) input.placeholder = "Listening…";
+  else if (dictating) input.placeholder = " "; // Reserve the empty line for the status indicator.
   else if (sharedWeb && !live) input.placeholder = "Write a draft…";
   else input.placeholder = target ? "Message " + agentName(target) + "…" : "Install a coding agent to chat";
 }
@@ -6743,7 +6888,6 @@ let draftDictated = false;
 // Keep the original saved draft recoverable if the WebView closes mid-send.
 // Typing a new draft takes ownership of its storage immediately.
 let sendingDraftKey = null;
-let interimStart = null;
 let replacingDraft = false;
 // Keep existing plain-text draft keys readable across client versions.
 function saveDraft(key, value, dictated) {
@@ -6797,7 +6941,6 @@ function loadDraft() {
   input.value = key === sendingDraftKey ? "" : localStorage.getItem(key) || "";
   draftDictated = !!input.value && localStorage.getItem(key + ".dictated") === "1";
   replacingDraft = false;
-  interimStart = null;
   sizeInput();
 }
 function draftChanged(dictated) {
@@ -6822,22 +6965,25 @@ input.addEventListener("keydown", (e) => {
     if (!$("send").disabled) $("composer").requestSubmit();
   }
 });
-export function dictate(value, { commit = false, finished = false, focus = false } = {}) {
-  if (!dictating) notice("");
-  const wasDictating = dictating;
-  dictating = !finished;
+export function setDictationStatus(label) {
+  const status = $("dictationStatus");
+  status.hidden = !label;
+  status.textContent = label;
+  if (dictating === !!label) return;
+  dictating = !!label;
+  if (dictating) notice("");
+  updateTools();
+}
+
+export function finishDictation(value, { focus = false } = {}) {
+  setDictationStatus("");
   if (value) {
-    // Only the current phrase can be revised. Keep typed text, spacing and
-    // previously confirmed phrases intact across recognizer restarts.
-    const start = interimStart ?? input.value.length;
-    const space = interimStart === null && /\S$/.test(input.value) ? " " : "";
-    input.setRangeText(space + value, start, input.value.length, "end");
-    interimStart = start + space.length;
+    const end = input.value.length;
+    const space = /\S$/.test(input.value) ? " " : "";
+    input.setRangeText(space + value, end, end, "end");
     draftChanged(true);
     input.scrollTop = input.scrollHeight;
   }
-  if (wasDictating !== dictating) updateTools();
-  if (commit || finished) interimStart = null;
   if (focus && input.value && !document.hidden) input.focus();
 }
 
@@ -6877,7 +7023,7 @@ function incrementalAnchor(items, chat) {
   for (let i = 0; i < items.length; i++) {
     const m = items[i];
     if (
-      m.status === "running" ||
+      m.status === "running" || m.status === "queued" ||
       (m.unread && chat.unread) ||
       (m.needs_input && !m.timed_approval && m.text?.includes("requires_approval")) ||
       m.id >= through
@@ -7522,7 +7668,7 @@ async function submitMessage(rawText, { fromVoice = false, fromComposer = false,
       confirmOutgoing(pending.row);
     }
     if (JSON.parse(localStorage.getItem(key))?.request_id === request.request_id) localStorage.removeItem(key);
-    onAccepted?.();
+    onAccepted?.(request);
     // Decisions don't lock the composer. The user may already be elsewhere.
     if (decision && current?.id !== decision.chatId) {
       outgoing.delete(request.request_id);
@@ -7853,6 +7999,7 @@ export function disconnected() {
   spaceLoadQueue.length = 0;
   reviews.clear();
   live = false;
+  syncWorkloadMemory();
   updateTaskStatus();
   for (const m of messages) {
     if (m.task_id && m.status === "running") updateProgress(m);

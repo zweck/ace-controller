@@ -2,7 +2,7 @@
 //! routing, validate the model's choice against the request and live tasks.
 use super::{MAX_ACTIVE, RunId, Workers, cli, targets};
 use ace_protocol::ChatTarget;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 const MAX_PARTS: usize = 4;
@@ -35,6 +35,8 @@ pub(super) struct Options {
     pub voice_chat: bool,
     pub announce_handoff: bool,
     pub active: Vec<(Uuid, i64, String)>,
+    // A worker can open a different question without changing its message ID.
+    pub questions: HashMap<Uuid, Uuid>,
     pub capacity: usize,
     pub worker_target: Option<ChatTarget>,
     pub context: String,
@@ -83,16 +85,22 @@ pub(super) fn options_for(
             && !run.checking
             && &run.orchestrator_target == orchestrator_target
             && (!run.updates.is_closed() || run.consulting)
-            && run.waiting_approval.is_none()
+            && (run.waiting_approval.is_none() || run.live_question().is_some())
             && run.in_flight.is_none()
             && run.pending.is_none()
         {
-            options
-                .active
-                .push((task, run.message, super::task_subject(&run.subject, 240)));
+            let mut subject = super::task_subject(&run.subject, 240);
+            if let (Some(id), Some(question)) = (run.waiting_approval, run.live_question()) {
+                options.questions.insert(task, id);
+                subject.push_str("\nWaiting for clarification: ");
+                subject.push_str(question);
+            }
+            options.active.push((task, run.message, subject));
         }
         let phase = if run.pending.is_some() || run.in_flight.is_some() {
             "adjustment pending"
+        } else if run.live_question().is_some() {
+            "waiting for clarification"
         } else if run.waiting_approval.is_some() {
             "waiting for approval"
         } else if run.consulting {
@@ -735,6 +743,8 @@ mod tests {
             checking: false,
             consulting: false,
             waiting_approval: None,
+            routing_question: None,
+            team: Default::default(),
             #[cfg(unix)]
             browser: None,
             target: target.clone(),
@@ -753,6 +763,7 @@ mod tests {
             updates: updates.clone(),
             pending: None,
             in_flight: None,
+            follow_up: None,
         };
         let mut runs = Workers::new();
         let live = Uuid::new_v4();
@@ -795,9 +806,32 @@ mod tests {
             &target,
             "The latest specification takes priority.",
         );
-        assert_eq!(routes.worker_target, Some(target));
+        assert_eq!(routes.worker_target, Some(target.clone()));
         assert_eq!(routes.active.len(), 1);
         assert_eq!(routes.active[0].0, live);
+
+        let question = Uuid::new_v4();
+        let mut waiting = worker(6, "Build the racing game");
+        waiting.waiting_approval = Some(question);
+        waiting.routing_question = Some((question, "Which language?".into()));
+        let owner = Uuid::new_v4();
+        let mut runs = Workers::new();
+        runs.insert((chat, RunId::Task(owner)), waiting);
+        let reply = "Blood and Bloodshot please";
+        let routes = options(&runs, chat, &target, reply);
+        assert!(routes.active[0].2.contains("Which language?"));
+        assert_eq!(routes.questions.get(&owner), Some(&question));
+        assert!(
+            options(&runs, chat, &target, "Any progress?")
+                .active
+                .is_empty()
+        );
+        // A later approval on the same pass must stay out of routing.
+        runs.get_mut(&(chat, RunId::Task(owner)))
+            .unwrap()
+            .waiting_approval = Some(Uuid::new_v4());
+        let routes = options(&runs, chat, &target, reply);
+        assert!(routes.active.is_empty() && routes.questions.is_empty());
     }
 
     #[test]
@@ -966,6 +1000,8 @@ mod tests {
                 checking: false,
                 consulting: false,
                 waiting_approval: None,
+                routing_question: None,
+                team: Default::default(),
                 #[cfg(unix)]
                 browser: None,
                 target: worker_target,
@@ -984,6 +1020,7 @@ mod tests {
                 updates: updates.clone(),
                 pending: None,
                 in_flight: None,
+                follow_up: None,
             };
 
         let mut runs = Workers::new();

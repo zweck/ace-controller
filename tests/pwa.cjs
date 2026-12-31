@@ -117,7 +117,7 @@ async function run() {
     assert.equal(await secure("/"), 200);
   } finally { stalled.destroy(); }
   await assert.rejects(secure("/", { ca: [] }));
-  for (const path of ["/api/session", "/api/chats", "/api/metrics"]) {
+  for (const path of ["/api/session", "/api/chats", "/api/metrics", "/api/host/resources"]) {
     assert.equal(await secure(path, { headers: { "X-Forwarded-For": "127.0.0.1" } }), 401);
   }
   for (const path of ["/api/pair", "/api/devices", "/api/internet", "/api/pwa", "/api/pwa/pair"]) {
@@ -178,6 +178,7 @@ async function run() {
   assert.equal(await secure("/api/session", { headers: { Cookie: "ace_device=" + cookie.value } }), 401);
   const headers = { Cookie: cookie.name + "=" + cookie.value };
   assert.equal(await secure("/api/session", { headers }), 204);
+  if (!before) assert.equal(await secure("/api/host/resources", { headers }), 200);
   assert.equal(await secure("/api/devices", { headers }), 403);
   assert.equal(await secure("/api/chats", { headers: { ...headers, Origin: "http://localhost:" + port } }), 403);
   assert.ok(await safari.evaluate(() => document.cookie === "" && window.isSecureContext));

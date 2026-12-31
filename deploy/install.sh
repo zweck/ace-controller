@@ -88,8 +88,13 @@ fi
 # ~/.local live on different filesystems. Keep the originals until health passes.
 service=ace-controller.service
 app="$HOME/.local/bin/ace"
+speech="$HOME/.local/lib/ace-controller/ace-speech"
 unit="$HOME/.config/systemd/user/$service"
-mkdir -p "${app%/*}" "${unit%/*}"
+mkdir -p "${app%/*}" "${unit%/*}" "${speech%/*}"
+if [[ -L $speech || ( -e $speech && ! -f $speech/sherpa-onnx-node/package.json ) ]]; then
+  echo "Refusing to replace $speech" >&2
+  exit 1
+fi
 for dest in "$app" "$unit"; do
   if [[ -L $dest || ( -e $dest && ! -f $dest ) ]]; then
     echo "Refusing to replace $dest" >&2
@@ -172,6 +177,7 @@ was_active=false
 stage=''
 bin_stage=''
 unit_stage=''
+speech_stage=''
 cleanup() {
   local status=$1 failed=false
   trap - EXIT
@@ -182,18 +188,20 @@ cleanup() {
     if [[ $enabling == true ]]; then systemctl --user disable "$service" || failed=true; fi
     restore "$bin_stage" "$app" || failed=true
     restore "$unit_stage" "$unit" || failed=true
+    if [[ ! -e $speech_stage/next ]]; then mv -T "$speech" "$speech_stage/next" || failed=true; fi
+    if [[ -d $speech_stage/old ]]; then mv -T "$speech_stage/old" "$speech" || failed=true; fi
     if [[ $configure == true ]]; then restore "$stage" "$config" || failed=true; fi
     systemctl --user daemon-reload || failed=true
     if [[ $restarting == true && $was_active == true && $failed == false ]]; then
       systemctl --user restart "$service" && wait_healthy "$saved_port" || failed=true
     fi
     if [[ $failed == true ]]; then
-      echo "Recovery incomplete. Check systemctl --user status $service and retain $bin_stage, $unit_stage and $stage." >&2
+      echo "Recovery incomplete. Check systemctl --user status $service and retain $bin_stage, $unit_stage, $speech_stage and $stage." >&2
       exit 1
     fi
     echo "Previous installation restored." >&2
   fi
-  for folder in "$bin_stage" "$unit_stage" "$stage"; do
+  for folder in "$bin_stage" "$unit_stage" "$speech_stage" "$stage"; do
     if [[ -n $folder ]]; then rm -rf -- "$folder"; fi
   done
   exit "$status"
@@ -203,6 +211,16 @@ trap 'exit 1' HUP INT TERM
 stage=$(mktemp -d "$config.XXXXXXXX")
 bin_stage=$(mktemp -d "${app%/*}/.ace-install.XXXXXXXX")
 unit_stage=$(mktemp -d "${unit%/*}/.ace-install.XXXXXXXX")
+speech_stage=$(mktemp -d "${speech%/*}/.ace-install.XXXXXXXX")
+if [[ -x $here/ace ]]; then
+  cp -a "$here/ace-speech" "$speech_stage/next"
+else
+  "$here/bundle-speech.sh" "$speech_stage/next"
+fi
+[[ -x $speech_stage/next/node && -s $speech_stage/next/sherpa-onnx-node/package.json ]]
+for file in encoder.int8.onnx encoder.int8.weights decoder.int8.onnx joiner.int8.onnx tokens.txt; do
+  [[ -s $speech_stage/next/model/$file ]] || { echo "Missing speech model file $file" >&2; exit 1; }
+done
 install -m755 "$binary" "$bin_stage/next"
 install -m644 "$here/$service" "$unit_stage/next"
 candidate=$config
@@ -256,6 +274,8 @@ check_storage() {
 check_storage "$candidate" "$bin_stage/next"
 
 rollback=true
+if [[ -d $speech ]]; then mv -T "$speech" "$speech_stage/old"; fi
+mv -T "$speech_stage/next" "$speech"
 mv -fT "$bin_stage/next" "$app"
 mv -fT "$unit_stage/next" "$unit"
 if [[ $configure == true ]]; then mv -fT "$stage/next" "$config"; fi

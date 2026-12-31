@@ -29,6 +29,8 @@ refresh.js
 schedules.js
 screen-handoff.css
 screen-handoff.js
+stats.css
+stats.js
 styles.css
 sw.js
 terminal.js

@@ -142,6 +142,23 @@ public final class WhisperRecognizerTest {
         float[] keptHealthy = WhisperRecognizer.normalizeForWhisper(healthy);
         check(keptHealthy == healthy, "Healthy-level audio should pass through untouched");
 
-        System.out.println("PASS WhisperRecognizer dB RMS meter, adaptive low-floor VAD, and gain normalization tests");
+        ByteBuffer pcm = ByteBuffer.wrap(WhisperRecognizer.pcm16(new float[]{-1.1f, -0.5f, 0f, 0.5f, 1.1f}))
+                .order(ByteOrder.LITTLE_ENDIAN);
+        for (int expected : new int[]{-32768, -16384, 0, 16384, 32767}) {
+            check(pcm.getShort() == expected, "Host audio should use saturated little-endian PCM16");
+        }
+        WhisperRecognizer.HostRequest reply = new WhisperRecognizer.HostRequest(1);
+        reply.complete("First transcript.");
+        reply.complete("Late transcript.");
+        check("First transcript.".equals(reply.await(20)), "Duplicate host replies must be ignored");
+        WhisperRecognizer.HostRequest silent = new WhisperRecognizer.HostRequest(2);
+        silent.complete("");
+        check("".equals(silent.await(20)), "A silent host transcript is final");
+        WhisperRecognizer.HostRequest unavailable = new WhisperRecognizer.HostRequest(3);
+        unavailable.complete(null);
+        check(unavailable.await(20) == null, "Host failure must request native fallback");
+        check(new WhisperRecognizer.HostRequest(4).await(1) == null, "Timeout must request native fallback");
+
+        System.out.println("PASS WhisperRecognizer metering, VAD, gain, host audio and reply handling");
     }
 }

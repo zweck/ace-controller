@@ -2,11 +2,12 @@ use ace_agents::chat::{
     Launcher, Review,
     permissions::{Permissions, Source},
 };
+use ace_agents::memory::{self, Permit};
 use ace_agents::worktree::diff_stat;
 use ace_core::store::AceStore;
 use ace_protocol::{
     AgentProviderKind, ChatTarget, LoopStage, LoopStatus, MemoryEntry, MethodologyPreset,
-    PerpetualLoop, PerpetualLoopConfig,
+    PerpetualLoop, PerpetualLoopConfig, Workload,
 };
 use chrono::Utc;
 use parking_lot::Mutex;
@@ -357,6 +358,17 @@ impl LoopEngine {
                 break;
             };
 
+            // Admission does not consume an iteration or its execution budget.
+            // Recheck provider permissions after the wait.
+            let permit = if snapshot.config.target.provider == AgentProviderKind::Conductor {
+                None
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = ctrl_rx.changed() => continue,
+                    permit = Permit::acquire(Workload::Loop { loop_id }) => Some(permit),
+                }
+            };
             let (chat_id, target, launcher) = match self.selection(&snapshot) {
                 Ok(selection) => selection,
                 Err(error) => {
@@ -405,75 +417,85 @@ impl LoopEngine {
 
             let limit =
                 execution_minutes(&target.provider, snapshot.config.iteration_timeout_minutes);
-            let exec_result = if !matches!(
-                target.provider,
-                AgentProviderKind::Shell | AgentProviderKind::Conductor
-            ) {
-                let review = Review {
-                    permissions: self.permissions.clone(),
-                    source: Source::Loop {
-                        chat_id,
-                        loop_id,
-                        title: snapshot.config.name.clone(),
-                        iteration: next_iter,
-                    },
-                };
-                // Stop or Pause revokes an open review. A human denial or expiry
-                // should not run verification or start a new attempt on its own.
-                match ace_agents::chat::run_iteration(
-                    Path::new(&snapshot.config.workspace_path),
-                    &composed_prompt,
-                    &target,
-                    launcher.as_ref(),
-                    review,
-                    Default::default(),
-                    iteration_stop(&mut ctrl_rx, limit),
-                )
-                .await
-                {
-                    Ok(Some(answer)) => StepOutcome {
-                        ok: true,
-                        summary: if answer.trim().is_empty() {
-                            format!("{} exited without a response", target.provider)
-                        } else {
-                            tail_line(answer.as_bytes())
-                        },
-                    },
-                    Ok(None) => continue,
-                    Err(error) if error.is::<ace_agents::chat::ReviewClosed>() => {
-                        let summary = format!("{error} Loop paused.");
-                        let _ = self.store.record_iteration(
-                            loop_id,
-                            next_iter,
-                            LoopStage::Execute,
-                            false,
-                            &summary,
-                            iter_start.elapsed().as_millis() as u64,
-                        );
-                        self.update_loop(loop_id, |lp| lp.last_summary = Some(summary), &on_update);
-                        if *ctrl_rx.borrow() == ControlSignal::Run {
-                            self.pause(loop_id, &on_update);
-                        }
-                        continue;
-                    }
-                    Err(error) => StepOutcome {
-                        ok: false,
-                        summary: format!("{} iteration failed: {error}", target.provider),
-                    },
+            let pause = |stage, reason: String, control: &watch::Receiver<ControlSignal>| {
+                let summary = format!("{reason} Loop paused.");
+                let _ = self.store.record_iteration(
+                    loop_id,
+                    next_iter,
+                    stage,
+                    false,
+                    &summary,
+                    iter_start.elapsed().as_millis() as u64,
+                );
+                self.update_loop(loop_id, |lp| lp.last_summary = Some(summary), &on_update);
+                if *control.borrow() == ControlSignal::Run {
+                    self.pause(loop_id, &on_update);
                 }
-            } else {
-                tokio::select! {
+            };
+            let exec_result = match permit {
+                None => StepOutcome {
+                    ok: true,
+                    summary: "Conductor synthesized fresh-context plan for verification gate"
+                        .into(),
+                },
+                Some(permit) if target.provider != AgentProviderKind::Shell => {
+                    let review = Review {
+                        permissions: self.permissions.clone(),
+                        source: Source::Loop {
+                            chat_id,
+                            loop_id,
+                            title: snapshot.config.name.clone(),
+                            iteration: next_iter,
+                        },
+                    };
+                    // Stop or Pause revokes an open review. A human denial or expiry
+                    // should not run verification or start a new attempt on its own.
+                    match ace_agents::chat::run_iteration(
+                        permit,
+                        Path::new(&snapshot.config.workspace_path),
+                        &composed_prompt,
+                        &target,
+                        launcher.as_ref(),
+                        review,
+                        Default::default(),
+                        iteration_stop(&mut ctrl_rx, limit),
+                    )
+                    .await
+                    {
+                        Ok(Some(answer)) => StepOutcome {
+                            ok: true,
+                            summary: if answer.trim().is_empty() {
+                                format!("{} exited without a response", target.provider)
+                            } else {
+                                tail_line(answer.as_bytes())
+                            },
+                        },
+                        Ok(None) => continue,
+                        Err(error)
+                            if error.is::<ace_agents::chat::ReviewClosed>()
+                                || error.is::<memory::Exhausted>() =>
+                        {
+                            pause(LoopStage::Execute, error.to_string(), &ctrl_rx);
+                            continue;
+                        }
+                        Err(error) => StepOutcome {
+                            ok: false,
+                            summary: format!("{} iteration failed: {error}", target.provider),
+                        },
+                    }
+                }
+                Some(permit) => tokio::select! {
                     biased;
                     stop = iteration_stop(&mut ctrl_rx, limit) => match stop {
                         Ok(()) => continue,
                         Err(error) => StepOutcome { ok: false, summary: error.to_string() },
                     },
                     result = execute_local_iteration(
-                        &target.provider,
+                        permit,
                         &snapshot.config.workspace_path,
                         &composed_prompt,
                     ) => result,
-                }
+                },
             };
             if *ctrl_rx.borrow() != ControlSignal::Run {
                 continue;
@@ -488,6 +510,11 @@ impl LoopEngine {
                 ),
             );
 
+            if !exec_result.ok && memory::memory_error(&exec_result.summary) {
+                pause(LoopStage::Execute, exec_result.summary, &ctrl_rx);
+                continue;
+            }
+
             // Stage 3: DETERMINISTIC VERIFY GATE
             self.update_loop(loop_id, |lp| lp.stage = LoopStage::Verify, &on_update);
 
@@ -495,7 +522,7 @@ impl LoopEngine {
                 tokio::select! {
                     biased;
                     _ = ctrl_rx.changed() => continue,
-                    result = run_verify_command(cmd, &snapshot.config.workspace_path) => result,
+                    result = run_verify_command(loop_id, cmd, &snapshot.config.workspace_path) => result,
                 }
             } else {
                 StepOutcome {
@@ -515,6 +542,11 @@ impl LoopEngine {
                     snapshot.config.name, next_iter, verify_result.summary
                 ),
             );
+
+            if !verify_result.ok && memory::memory_error(&verify_result.summary) {
+                pause(LoopStage::Verify, verify_result.summary, &ctrl_rx);
+                continue;
+            }
 
             // Stage 4: ADVERSARIAL REVIEW
             let cycle_passed = exec_result.ok && verify_result.ok;
@@ -758,31 +790,54 @@ fn compose_fresh_prompt(lp: &PerpetualLoop, iter: u32, memories: &[MemoryEntry])
     out
 }
 
-async fn execute_local_iteration(
-    provider: &AgentProviderKind,
-    workspace: &str,
-    prompt: &str,
-) -> StepOutcome {
-    if *provider == AgentProviderKind::Conductor {
-        // Lightweight orchestration cycle when no external CLI is selected
-        return StepOutcome {
-            ok: true,
-            summary: "Conductor synthesized fresh-context plan for verification gate".into(),
-        };
+// Drain both pipes concurrently. A large build log must not exhaust the
+// daemon's memory outside the worker's cgroup.
+async fn output_tail(mut reader: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    const LIMIT: usize = 64 * 1024;
+    let mut tail = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(tail);
+        }
+        tail.extend_from_slice(&chunk[..n]);
+        if tail.len() > LIMIT {
+            tail.drain(..tail.len() - LIMIT);
+        }
     }
+}
 
-    debug_assert_eq!(*provider, AgentProviderKind::Shell);
-    let binary = "sh";
-    let args = ["-lc", prompt];
-    let out = Command::new(binary)
-        .args(args)
+async fn shell_output(
+    permit: Permit,
+    script: &str,
+    workspace: &str,
+) -> anyhow::Result<std::process::Output> {
+    let mut command = Command::new("sh");
+    command
+        .args(["-lc", script])
         .current_dir(workspace)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output()
-        .await;
+        .kill_on_drop(true);
+    permit.configure(&mut command)?;
+    let mut child = command.spawn()?;
+    let out = output_tail(child.stdout.take().unwrap());
+    let err = output_tail(child.stderr.take().unwrap());
+    let (status, stdout, stderr) = tokio::try_join!(child.wait(), out, err)?;
+    permit.finish(status.success()).await?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
+async fn execute_local_iteration(permit: Permit, workspace: &str, prompt: &str) -> StepOutcome {
+    let binary = "sh";
+    let out = shell_output(permit, prompt, workspace).await;
     match out {
         Ok(o) if o.status.success() => {
             let tail = tail_line(&o.stdout);
@@ -813,21 +868,16 @@ async fn execute_local_iteration(
         }
         Err(e) => StepOutcome {
             ok: false,
-            summary: format!("Failed to spawn {}: {}", binary, e),
+            summary: format!("Shell execution failed: {e}"),
         },
     }
 }
 
-async fn run_verify_command(cmd_str: &str, workspace: &str) -> StepOutcome {
+async fn run_verify_command(loop_id: Uuid, cmd_str: &str, workspace: &str) -> StepOutcome {
+    let permit = Permit::acquire(Workload::Loop { loop_id }).await;
     let out = tokio::time::timeout(
         Duration::from_secs(180),
-        Command::new("sh")
-            .args(["-lc", cmd_str])
-            .current_dir(workspace)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output(),
+        shell_output(permit, cmd_str, workspace),
     )
     .await;
 
@@ -928,6 +978,15 @@ fn append_workspace_memory_md(workspace: &str, entry: &MemoryEntry) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn large_output_retains_only_the_tail() {
+        let mut bytes = vec![b'x'; 1024 * 1024];
+        bytes.extend_from_slice(b"\nfailure details\n");
+        let tail = output_tail(&bytes[..]).await.unwrap();
+        assert_eq!(tail.len(), 65536);
+        assert_eq!(tail_line(&tail), "failure details");
+    }
 
     #[cfg(unix)]
     async fn run_once(check: &str, stop_at_verify: bool) -> Arc<LoopEngine> {

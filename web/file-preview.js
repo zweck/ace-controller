@@ -147,7 +147,7 @@ export function describePreview(name, size) {
   if (!kind && (CODE_EXTS.has(ext) || (!ext && NAMED_CODE_FILES.has(base)))) kind = "code";
   if (!kind || !size) return { kind: null, auto: false, maxBytes: 0, mode: "none" };
   if (kind === "html") {
-    return { kind, auto: size <= AUTO_LIMIT, maxBytes: 4 * MiB, mode: "html", label: "Preview" };
+    return { kind, auto: size <= AUTO_LIMIT, maxBytes: 8 * MiB, mode: "html", label: "Preview" };
   }
   if (kind === "pdf") {
     return { kind, auto: size <= 64 * MiB, maxBytes: 64 * MiB, mode: "pdf", label: "Preview PDF" };

@@ -1,6 +1,6 @@
 //! One private stdio app server per Codex task. Only the parent thread's
 //! assistant messages, public summaries and task activity are exposed.
-use super::{Output, Session, activity, read_record};
+use super::{LiveUpdate, Output, Session, activity, read_record};
 use ace_protocol::{ChatTarget, ReplyStatus};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -44,7 +44,11 @@ pub(super) async fn run(
     let mut thread = String::new();
     let mut turn = String::new();
     let mut rpc = 3;
-    let mut pending = false;
+    enum Steering {
+        Adjustment,
+        Peer,
+    }
+    let mut pending = None;
     let mut has_text = false;
     let mut streaming: Option<(String, String)> = None;
     // A steer keeps the same thread and turn IDs. Retire earlier items on
@@ -64,15 +68,18 @@ pub(super) async fn run(
             super::COMMAND_SILENCE_LIMIT
         };
         tokio::select! {
-            Some(()) = session.updates.recv(), if !turn.is_empty() && !pending => {
-                let Some(text) = (session.take_update)()? else {
-                    return Ok(ReplyStatus::Stopped);
+            Some(()) = session.updates.recv(), if !turn.is_empty() && pending.is_none() => {
+                let (kind, text) = match (session.take_update)()? {
+                    LiveUpdate::Restart => return Ok(ReplyStatus::Stopped),
+                    LiveUpdate::Skip => continue,
+                    LiveUpdate::Adjustment(text) => (Steering::Adjustment, text),
+                    LiveUpdate::Peer(text) => (Steering::Peer, text),
                 };
                 rpc += 1;
                 write(&mut stdin,json!({"id":rpc,"method":"turn/steer","params":{
                     "threadId":thread,"expectedTurnId":turn,"input":[{"type":"text","text":text}]
                 }})).await?;
-                pending = true;
+                pending = Some(kind);
                 continue;
             }
             _ = super::sleep_unless_paused(silence_limit, &mut session.idle_paused) => {
@@ -96,6 +103,12 @@ pub(super) async fn run(
                 continue;
             }
             if let Some(error) = event.get("error") {
+                // Peer delivery is advisory. A rejected steer must not fail
+                // or retry the user's task. The note remains in team status.
+                if id.as_u64() == Some(rpc) && matches!(pending, Some(Steering::Peer)) {
+                    pending = None;
+                    continue;
+                }
                 bail!(
                     "Codex: {}",
                     error["message"]
@@ -148,9 +161,12 @@ pub(super) async fn run(
                         .context("Missing Codex turn")?
                         .into()
                 }
-                Some(n) if n == rpc && pending => {
+                Some(n) if n == rpc && pending.is_some() => {
                     ensure!(result["turnId"] == turn, "Codex steered the wrong turn");
-                    pending = false;
+                    if matches!(pending.take(), Some(Steering::Peer)) {
+                        // Same user message, output stream and activity history.
+                        continue;
+                    }
                     has_text = false;
                     streaming = None;
                     for (_, closed) in &mut recent {
@@ -194,6 +210,13 @@ pub(super) async fn run(
             }
         }
         match method {
+            Some("thread/tokenUsage/updated") if !turn.is_empty() && params["turnId"] == turn => {
+                // Each task starts a fresh thread. "total" includes earlier
+                // steps and steering updates, so never sum these snapshots.
+                if let Some(total) = params["tokenUsage"]["total"]["totalTokens"].as_u64() {
+                    emit(Output::Tokens(total))?;
+                }
+            }
             Some(
                 method @ ("item/reasoning/summaryTextDelta" | "item/commandExecution/outputDelta"),
             ) if session.task.is_some() => {
@@ -357,6 +380,7 @@ mod tests {
         let session = Session {
             context: Uuid::new_v4(),
             task: Some(Uuid::new_v4()),
+            team_session: None,
             source: Source::Agent {
                 agent_id: Uuid::new_v4(),
                 title: "fixture".into(),
@@ -367,7 +391,7 @@ mod tests {
             idle_paused: None,
             fallback_target: None,
             restart: None,
-            take_update: Box::new(|| Ok(Some("Use teal".into()))),
+            take_update: Box::new(|| Ok(LiveUpdate::Adjustment("Use teal".into()))),
         };
         let target = serde_json::from_value(json!({"provider":"codex","mode":"dontAsk"}))?;
         let mut text = String::new();

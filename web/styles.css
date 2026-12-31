@@ -2507,6 +2507,15 @@ article.check.msg-enter {
   overflow-wrap: anywhere;
 }
 
+#adjustDialog .btn-row:has(#queueUpdate:not([hidden])) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+#adjustDialog .btn {
+  padding-inline: 8px;
+}
+
 #newTask {
   margin-top: 10px;
   flex-shrink: 0;
@@ -2852,7 +2861,13 @@ article.check.msg-enter {
   outline-offset: -2px;
 }
 
+.draft-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
 #draft {
+  grid-area: 1 / 1;
   display: block;
   width: 100%;
   background: none;
@@ -2869,6 +2884,31 @@ article.check.msg-enter {
 
 #draft::placeholder {
   color: var(--ink-muted);
+}
+
+#dictationStatus {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 6px 6px;
+  font-size: calc(14px * var(--ui-scale));
+  color: var(--ink-secondary);
+  pointer-events: none;
+}
+
+/* Use the placeholder line when empty, otherwise sit below the typed draft. */
+#draft:placeholder-shown + #dictationStatus {
+  grid-area: 1 / 1;
+}
+
+#dictationStatus::before {
+  content: "";
+  width: 0.75em;
+  height: 0.75em;
+  border: 2px solid var(--amber);
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin-icon 1s linear infinite;
 }
 
 .tools,
@@ -3185,6 +3225,14 @@ article.check.msg-enter {
   height: 15px;
 }
 
+/* Keep the composer's second mic target still when a reply starts or ends. */
+@container composer (width > 560px) {
+  #voiceModeBar:not([hidden]) ~ #composer #stop[hidden] {
+    display: inline-grid !important;
+    visibility: hidden;
+  }
+}
+
 #voiceModeBtn {
   position: relative;
 }
@@ -3293,6 +3341,14 @@ article.check.msg-enter {
   overflow-wrap: anywhere;
 }
 
+/* Playback controls come and go to the left of the fixed Mute target. */
+.voice-mode-controls {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  min-width: 0;
+}
+
 .voice-mode-act {
   flex: none;
   height: 34px;
@@ -3307,6 +3363,12 @@ article.check.msg-enter {
   cursor: pointer;
 }
 
+@media (pointer: coarse) {
+  .voice-mode-act {
+    height: 44px;
+  }
+}
+
 .voice-mode-act:hover {
   background: var(--tint-accent-hover);
 }
@@ -3314,6 +3376,8 @@ article.check.msg-enter {
 #voiceModeMute {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  width: 92px;
   gap: 5px;
 }
 
@@ -3335,15 +3399,9 @@ article.check.msg-enter {
 }
 
 @container voice (max-width: 630px) {
-  .voice-mode-copy {
-    flex-basis: calc(100% - 66px);
-  }
-  .voice-mode-close {
-    order: 0;
-    margin-left: auto;
-  }
-  .voice-tune-wrap, #voiceModeMute, #voiceModePause, #voiceModeAction {
+  .voice-mode-controls {
     order: 1;
+    flex-basis: 100%;
   }
   .voice-tune-wrap {
     margin-right: auto;
@@ -3358,12 +3416,12 @@ article.check.msg-enter {
   .voice-mode-act {
     padding: 0 8px;
   }
-  .voice-mode-tune {
-    max-width: 78px;
-  }
 }
 
 @container voice (max-width: 325px) {
+  #voiceModeMute {
+    width: 44px;
+  }
   #voiceMuteLabel {
     display: none;
   }
@@ -3393,13 +3451,14 @@ article.check.msg-enter {
 /* ── Voice Mode Quick Speaker & Speed Popover ───────────────────── */
 .voice-tune-wrap {
   position: relative;
-  flex: none;
+  min-width: 0;
+  max-width: 126px;
 }
 
 .voice-mode-tune {
   color: var(--ink-secondary);
   background: var(--surface-btn);
-  max-width: 126px;
+  max-width: 100%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5161,6 +5220,58 @@ article.orchestrator .msg-meta strong {
 }
 #hostEditor .btn {
   padding-inline: 11px;
+}
+
+#hostResources .disc-body {
+  padding-top: 14px;
+  font-size: calc(13px * var(--ui-scale));
+  font-variant-numeric: tabular-nums;
+}
+#hostResources #resourceStatus { margin: 0; }
+#resourceRetry { margin-top: 12px; }
+#resourceMetrics { display: grid; gap: 17px; }
+.resource-row, #resourceAce {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 10px;
+  align-items: baseline;
+}
+.resource-row b, .resource-row strong { font-weight: 600; }
+.resource-row small, .resource-row i { grid-column: 1 / -1; }
+.resource-row small { color: var(--ink-muted); font-size: .93em; }
+.resource-row small:empty { display: none; }
+.resource-row i {
+  height: 6px;
+  border-radius: 6px;
+  background: var(--border-default);
+  overflow: hidden;
+}
+.resource-row i::before {
+  content: "";
+  display: block;
+  height: 100%;
+  width: var(--used);
+  border-radius: inherit;
+  background: var(--bar);
+}
+#resourceCpu { --bar: #a699ff; }
+#resourceRam { --bar: #52d4c0; }
+#resourceSwap { --bar: #6dbaff; }
+#resourceDisk { --bar: #edce6f; }
+.resource-row.resource-high i::before { background: var(--amber); }
+.resource-high strong { color: var(--amber); }
+#resourceAce {
+  border-top: 1px solid var(--border-default);
+  padding-top: 13px;
+  margin: 0;
+  color: var(--ink-secondary);
+}
+#resourceAce dd { margin: 0; text-align: right; }
+@media (prefers-color-scheme: light) {
+  #resourceCpu { --bar: #7763e6; }
+  #resourceRam { --bar: #1b937f; }
+  #resourceSwap { --bar: #3782dd; }
+  #resourceDisk { --bar: #cc9616; }
 }
 
 /* Saved loop configurations and independent run controls */
@@ -9830,6 +9941,11 @@ html[data-custom-scale="true"] .genui-btn {
 
 #taskElapsed {
   margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+#taskMemory {
+  flex: none;
   font-variant-numeric: tabular-nums;
 }
 

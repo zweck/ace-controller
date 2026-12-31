@@ -12,7 +12,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -34,6 +34,43 @@ fn unix_now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+// Cap the temporary line as well as the log ring. A tool can stream
+// arbitrarily many bytes without a newline.
+async fn drain_log(
+    pipe: impl AsyncRead + Unpin,
+    last: Arc<AtomicU64>,
+    log: LogCallback,
+    id: Uuid,
+    level: &'static str,
+) -> u32 {
+    let mut reader = BufReader::new(pipe);
+    let mut count = 0u32;
+    let mut buf = Vec::new();
+    let mut continuation = false;
+    loop {
+        buf.clear();
+        match (&mut reader).take(4096).read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => return count,
+            Ok(_) => {
+                last.store(unix_now_secs(), Ordering::Relaxed);
+                if !continuation {
+                    count = count.saturating_add(1);
+                    let line = String::from_utf8_lossy(&buf);
+                    log(
+                        id,
+                        level.into(),
+                        line.trim_end_matches(['\r', '\n'])
+                            .chars()
+                            .take(600)
+                            .collect(),
+                    );
+                }
+                continuation = !buf.ends_with(b"\n");
+            }
+        }
+    }
 }
 
 impl AgentManager {
@@ -188,6 +225,14 @@ impl AgentManager {
                 return;
             }
 
+            let permit = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    mgr.finish_session(id, AgentStatus::Stopped, 0, &on_update);
+                    return;
+                }
+                permit = crate::memory::Permit::acquire(ace_protocol::Workload::Agent { agent_id: id }) => permit,
+            };
             on_log(
                 id,
                 "info".into(),
@@ -225,6 +270,7 @@ impl AgentManager {
                     })),
                 };
                 let result = crate::chat::run_iteration(
+                    permit,
                     std::path::Path::new(&run_dir),
                     &prompt,
                     &target,
@@ -254,7 +300,6 @@ impl AgentManager {
                         }
                     }
                 };
-                mgr.cancellers.lock().remove(&id);
                 mgr.finish_session(id, status, 15, &on_update);
                 return;
             }
@@ -265,7 +310,9 @@ impl AgentManager {
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
 
-            let Ok(mut child) = cmd.spawn() else {
+            #[cfg(unix)]
+            cmd.process_group(0);
+            let Ok(mut child) = permit.configure(&mut cmd).and_then(|()| Ok(cmd.spawn()?)) else {
                 on_log(
                     id,
                     "error".into(),
@@ -276,37 +323,20 @@ impl AgentManager {
             };
 
             let last_activity = Arc::new(AtomicU64::new(unix_now_secs()));
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-
-            let log_out = Arc::clone(&on_log);
-            let act_out = Arc::clone(&last_activity);
-            let out_task = tokio::spawn(async move {
-                let mut lines = 0u32;
-                if let Some(s) = stdout {
-                    let mut reader = BufReader::new(s).lines();
-                    while let Ok(Some(line)) = reader.next_line().await {
-                        act_out.store(unix_now_secs(), Ordering::Relaxed);
-                        lines += 1;
-                        let clipped: String = line.chars().take(600).collect();
-                        log_out(id, "info".into(), clipped);
-                    }
-                }
-                lines
-            });
-
-            let log_err = Arc::clone(&on_log);
-            let act_err = Arc::clone(&last_activity);
-            let err_task = tokio::spawn(async move {
-                if let Some(s) = stderr {
-                    let mut reader = BufReader::new(s).lines();
-                    while let Ok(Some(line)) = reader.next_line().await {
-                        act_err.store(unix_now_secs(), Ordering::Relaxed);
-                        let clipped: String = line.chars().take(600).collect();
-                        log_err(id, "warn".into(), clipped);
-                    }
-                }
-            });
+            let mut out_task = tokio::spawn(drain_log(
+                child.stdout.take().unwrap(),
+                last_activity.clone(),
+                on_log.clone(),
+                id,
+                "info",
+            ));
+            let mut err_task = tokio::spawn(drain_log(
+                child.stderr.take().unwrap(),
+                last_activity.clone(),
+                on_log.clone(),
+                id,
+                "warn",
+            ));
 
             // Active Watchdog timer: detects silent/hung subprocesses automatically
             let (stall_tx, mut stall_rx) = oneshot::channel::<u64>();
@@ -349,12 +379,12 @@ impl AgentManager {
 
             let final_status = tokio::select! {
                 _ = &mut cancel_rx => {
-                    let _ = child.kill().await;
+                    crate::chat::terminate(&mut child).await;
                     on_log(id, "warn".into(), "Agent stopped by user".into());
                     AgentStatus::Stopped
                 }
                 Ok(silent_secs) = &mut stall_rx => {
-                    let _ = child.kill().await;
+                    crate::chat::terminate(&mut child).await;
                     on_log(
                         id,
                         "error".into(),
@@ -384,10 +414,23 @@ impl AgentManager {
             };
 
             watchdog_task.abort();
-            let line_count = out_task.await.unwrap_or(0);
-            let _ = err_task.await;
+            let final_status =
+                if let Err(error) = permit.finish(final_status == AgentStatus::Completed).await {
+                    on_log(id, "error".into(), error.to_string());
+                    AgentStatus::Failed
+                } else {
+                    final_status
+                };
+            // A detached service can keep the inherited pipes open.
+            let line_count = tokio::time::timeout(Duration::from_secs(1), async {
+                let (lines, _) = tokio::join!(&mut out_task, &mut err_task);
+                lines.unwrap_or(0)
+            })
+            .await
+            .unwrap_or(0);
+            out_task.abort();
+            err_task.abort();
             let pressure = ((line_count / 6) + 12).min(95) as u8;
-            mgr.cancellers.lock().remove(&id);
             mgr.finish_session(id, final_status, pressure, &on_update);
         });
 
@@ -414,6 +457,7 @@ impl AgentManager {
         pressure: u8,
         on_update: &UpdateCallback,
     ) {
+        self.cancellers.lock().remove(&id);
         let mut sessions = self.sessions.lock();
         if let Some(s) = sessions.get_mut(&id) {
             s.status = status;
@@ -431,6 +475,24 @@ impl AgentManager {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[tokio::test]
+    async fn oversized_log_line_is_drained_and_following_lines_are_kept() {
+        let mut input = vec![b'x'; 1024 * 1024];
+        input.extend_from_slice(b"\nnext\n");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let lines = captured.clone();
+        let count = drain_log(
+            &input[..],
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(move |_, _, text| lines.lock().push(text)),
+            Uuid::nil(),
+            "info",
+        )
+        .await;
+        assert_eq!(count, 2);
+        assert_eq!(*captured.lock(), ["x".repeat(600), "next".to_owned()]);
+    }
 
     #[tokio::test]
     async fn active_watchdog_terminates_hung_agent() {

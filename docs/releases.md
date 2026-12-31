@@ -4,7 +4,7 @@
 
 ## Outputs
 
-Each binary download has a matching `.sha256` file. The host archives include the CLI, the embedded web app, setup notes, and license files (`LICENSE-MIT`, `LICENSE-APACHE`, and third-party licences).
+Each binary download has a matching `.sha256` file. The host archives include the CLI, the embedded web app, [Parakeet speech recognition](development.md#host-speech-recognition), setup notes, the [MITNC-1.1 license](../LICENSE) and third-party notices.
 
 | Actions artifact | File | Target |
 | --- | --- | --- |
@@ -78,4 +78,4 @@ The release job pins the installer to its tag so a new release cannot change the
 
 For a local release APK, set `ACE_KEYSTORE` to the **file path** outside the checkout and export the other three values securely. Run `android/build-apk.sh --release`. The release path requires an existing keystore. Running without `--release` uses the development path. Keep all keys and passwords out of Git and build artifacts.
 
-For local Linux or Mac packaging, run `deploy/package.sh` on the target OS and architecture. This uses stable Rust and on Mac also needs the Xcode command line tools. Output goes to `target/dist` by default. A local archive also includes `android/ace-controller.apk` if present. CI builds the APK separately in a clean job. Keep the [Linux practice build](practice.md) separate.
+For local Linux or Mac packaging, run `deploy/package.sh` on the target OS and architecture. The build needs stable Rust, curl, tar with bzip2 support, Python 3 and the Xcode command line tools on Mac. Packaging downloads the pinned speech components and checks a real transcription with an empty home and no system Node.js on the host’s PATH. Keep the speech directory with the CLI when distributing the archive. Output goes to `target/dist` by default. A local archive also includes `android/ace-controller.apk` if present. CI builds the APK separately in a clean job. Keep the [Linux practice build](practice.md) separate.

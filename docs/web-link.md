@@ -108,7 +108,8 @@ endpoints select the working WebRTC path.
   requests `web-ui` once on the ordered `ace-chat` channel. ACE streams
   the response in bounded frames. The first chat RPC uses that same
   channel. This is per-device delivery. There is no network broadcast.
-- The build script reads the explicit list in `launcher/assets.txt`.
+- The build script bundles the project [license](../LICENSE) as `ACE.LICENSE`
+  alongside the web assets listed in `launcher/assets.txt`.
   It embeds a sorted map of paths to base64 file contents in the host.
   The HTTPS worker independently pins the expected length and SHA-256
   digest of the complete map. A different release, damaged file or changed

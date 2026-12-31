@@ -1,7 +1,7 @@
 // Client-side bundled whisper.cpp (tiny.en-q5_1) STT engine over WASM SIMD in a
 // dedicated Web Worker. Works offline across HTTP, private HTTPS, and WebRTC P2P.
 import { request } from "./internet.js";
-import { sharedWeb } from "./web-link.js";
+import { sharedWeb, storage } from "./web-link.js";
 
 export const WHISPER_MODEL_NAME = "ggml-tiny.en-q5_1.bin";
 const WHISPER_MODEL_URL = `/whisper/${WHISPER_MODEL_NAME}`;
@@ -9,6 +9,7 @@ const WHISPER_WASM_URL = "/vendor/whisper-wasm.wasm";
 const WHISPER_CACHE_NAME = "ace-whisper-v1";
 const WHISPER_CACHE_KEY = WHISPER_MODEL_URL;
 const STT_PREF_KEY = "ace.sttEngine";
+const HOST_STT_KEY = "ace.hostParakeet";
 const IDLE_EVICT_MS = 5 * 60 * 1000;
 
 const TARGET_SAMPLE_RATE = 16000;
@@ -60,18 +61,28 @@ export function onWhisperStatusChange(cb) {
 
 export function getSttEnginePreference() {
   try {
+    // Preserve explicit choices from earlier versions, including a host
+    // override scoped to this origin or ACE Web pairing.
+    if (storage.getItem(HOST_STT_KEY) === "1") return "parakeet";
     const val = localStorage.getItem(STT_PREF_KEY);
     if (val === "system" || val === "whisper") return val;
+    const native = window.AceNative;
+    if (native?.hasSttEnginePreference?.()) return native.getSttEngine();
+    if (native?.getSttEngine?.() === "system") return "system";
+    // Direct authenticates the host over TLS. Never automatically send
+    // microphone audio over an unencrypted remote HTTP connection.
+    if (window.AceDirect || window.isSecureContext) return "parakeet";
   } catch {}
   return "whisper";
 }
 
 export function setSttEnginePreference(engine) {
-  const next = engine === "system" ? "system" : "whisper";
-  try {
-    localStorage.setItem(STT_PREF_KEY, next);
-  } catch {}
-  return next;
+  if (engine === "parakeet") {
+    storage.setItem(HOST_STT_KEY, "1");
+  } else {
+    storage.removeItem(HOST_STT_KEY);
+    localStorage.setItem(STT_PREF_KEY, engine === "system" ? "system" : "whisper");
+  }
 }
 
 export function isWhisperWebSupported() {
@@ -332,12 +343,85 @@ export async function transcribePcm16k(samples, { singleSegment = false, prompt 
   touchIdleEviction();
   const copy = new Float32Array(pcm);
   return new Promise((resolve) => {
-    pendingJobs.set(id, { resolve });
+    pendingJobs.set(id, { resolve: (result) => {
+      if (result.text) result.text = cleanWhisperTranscript(result.text, pcm.length / TARGET_SAMPLE_RATE);
+      resolve(result);
+    } });
     w.postMessage(
       { type: "transcribe", id, samples: copy, singleSegment, prompt },
       [copy.buffer],
     );
   });
+}
+
+// Tiny sometimes loops on an entire sentence until it hits the token limit.
+// Require an impossible speaking rate, at least four copies and no new words
+// in the tail. Never deduplicate adjacent dictation segments or normal repeats.
+export function cleanWhisperTranscript(text, seconds) {
+  if (!seconds || text.length < 40) return text;
+  const words = text.trim().split(/\s+/);
+  if (words.length < Math.max(24, seconds * 7)) return text;
+  const tokens = words.map((word) => word.toLowerCase().replace(/[.,!?]+$/, ""));
+  for (let size = 4; size <= Math.min(64, words.length / 4); size++) {
+    if (tokens[size] !== tokens[0]) continue;
+    if (!tokens.slice(0, 4 * size).every((word, i) => word === tokens[i % size])) continue;
+    // A loop can break off and resume partway through a copy. Only strip
+    // complete copies and verbatim suffixes, never a new ordering of words.
+    const variants = new Map();
+    let at = 0;
+    while (at < words.length) {
+      const start = tokens.slice(0, size).indexOf(tokens[at]);
+      if (start < 0 || !tokens.slice(start, size).every((word, i) => tokens[at + i] === word)) break;
+      if (start === 0) {
+        const copy = words.slice(at, at + size).join(" ");
+        variants.set(copy, (variants.get(copy) || 0) + 1);
+      }
+      at += size - start;
+    }
+    if (at === words.length) return [...variants].sort((a, b) => b[1] - a[1])[0][0];
+  }
+  return text;
+}
+
+function encodePcm(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(binary);
+}
+
+// Both native AudioRecord and browser capture use 16 kHz mono. Keep each
+// base64 call below Direct/WebRTC's 512 KiB limit, even on a full 22 s turn.
+export async function transcribeOnHost(audio, send) {
+  const limit = 12 * TARGET_SAMPLE_RATE;
+  if (typeof audio === "string" && audio.length <= limit * 2 / 3 * 4) return send(audio);
+  let bytes;
+  if (typeof audio === "string") {
+    bytes = decodeBase64Bytes(audio);
+  } else {
+    bytes = new Uint8Array(audio.length * 2);
+    const view = new DataView(bytes.buffer);
+    for (let i = 0; i < audio.length; i++) {
+      view.setInt16(2 * i, Math.max(-32768, Math.min(32767, Math.round(audio[i] * 32768))), true);
+    }
+  }
+  if (bytes.length <= 2 * limit) return send(encodePcm(bytes));
+  // Split once at the quietest 40 ms near the middle, between words if possible.
+  const view = new DataView(bytes.buffer);
+  const middle = Math.floor(bytes.length / 4);
+  let lowest = Infinity, cut = middle;
+  for (let i = middle - TARGET_SAMPLE_RATE; i + FRAME_SAMPLES <= middle + TARGET_SAMPLE_RATE; i += FRAME_SAMPLES) {
+    let energy = 0;
+    for (let j = i; j < i + FRAME_SAMPLES; j++) energy += view.getInt16(2 * j, true) ** 2;
+    if (energy < lowest) {
+      lowest = energy;
+      cut = i + FRAME_SAMPLES / 2;
+    }
+  }
+  const first = await send(encodePcm(bytes.subarray(0, 2 * cut)));
+  const last = await send(encodePcm(bytes.subarray(2 * cut)));
+  return [first, last].filter(Boolean).join(" ");
 }
 
 function concatFrames(frames) {
@@ -400,7 +484,7 @@ function downsampleTo16k(input, sourceRate, state) {
 /**
  * Starts a local Whisper STT capture session using an existing MediaStream + AudioContext.
  * Supports:
- * - mode="draft": continuous dictation with live partials & automatic phrase commit on pause
+ * - mode="draft": continuous dictation with optional partials & automatic phrase commit on pause
  * - mode="thread"|"conductor": single-utterance capture with automatic silence endpointing
  */
 export function startWhisperCapture({
@@ -412,6 +496,7 @@ export function startWhisperCapture({
   onResult,
   onStatus,
   onFallback,
+  hostDecode,
 }) {
   const draft = mode === "draft";
   let closed = false;
@@ -440,7 +525,7 @@ export function startWhisperCapture({
   let readyError = null;
   let modelReady = workerReady;
 
-  const readyPromise = ensureWhisperReady({
+  const readyPromise = hostDecode ? Promise.resolve() : ensureWhisperReady({
     onProgress: (pct) => {
       if (closed || modelReady) return;
       const label = pct >= 0.99 ? "Starting Whisper…" : `Loading Whisper (${Math.round(pct * 100)}%)…`;
@@ -464,7 +549,7 @@ export function startWhisperCapture({
       }
     });
 
-  if (!modelReady) {
+  if (!hostDecode && !modelReady) {
     onStatus?.(whisperStatus.cached ? "Starting Whisper…" : "Loading Whisper…");
   }
 
@@ -503,34 +588,45 @@ export function startWhisperCapture({
     lastPartialText = "";
   }
 
+  // Reserve each phrase's place before waiting for the worker. A stop during
+  // a pause must wait for the entire phrase (including onSegment), even when
+  // that phrase is itself waiting on a partial decode or model startup.
+  function queueDecode(decode) {
+    const job = Promise.resolve(inFlightDecode).then(decode).finally(() => {
+      if (inFlightDecode === job) inFlightDecode = null;
+    });
+    inFlightDecode = job;
+  }
+
   function schedulePartialDecode() {
-    if (closed || stopping || !modelReady || inFlightDecode) return;
+    if (hostDecode || !onPartial || closed || stopping || !modelReady || inFlightDecode) return;
     if (!speechStarted || segmentSamples < MIN_SPEECH_SAMPLES) return;
     const now = performance.now();
     if (now - lastPartialAt < PARTIAL_INTERVAL_MS) return;
     if (segmentSamples - lastPartialSamples < PARTIAL_MIN_NEW_SAMPLES) return;
 
-    const snapshot = normalizeAudioForWhisper(concatFrames(segmentFrames));
+    const frames = segmentFrames;
+    const snapshot = normalizeAudioForWhisper(concatFrames(frames));
     lastPartialSamples = segmentSamples;
     lastPartialAt = now;
-    inFlightDecode = transcribePcm16k(snapshot, { singleSegment: true })
-      .then((res) => {
-        if (closed || stopping) return;
+    queueDecode(async () => {
+      if (closed || stopping || frames !== segmentFrames) return;
+      try {
+        const res = await transcribePcm16k(snapshot, { singleSegment: true });
+        if (closed || stopping || frames !== segmentFrames) return;
         const text = String(res?.text || "").trim();
         if (text && text !== lastPartialText) {
           lastPartialText = text;
           onPartial?.(text);
         }
-      })
-      .catch(() => {})
-      .finally(() => {
-        inFlightDecode = null;
-      });
+      } catch {}
+    });
   }
 
-  async function flushSegment({ finalStop = false, errorCode = 0 } = {}) {
+  function flushSegment({ finalStop = false, errorCode = 0 } = {}) {
     if (closed) return;
     let frames = segmentFrames;
+    const fallbackText = lastPartialText;
     let hadSpeech = speechStarted && segmentSamples >= MIN_SPEECH_SAMPLES;
     if (!hadSpeech && finalStop && !errorCode && !committedAnySegment && fallbackSamples >= MIN_SPEECH_SAMPLES) {
       let fbPeak = 0;
@@ -555,11 +651,10 @@ export function startWhisperCapture({
       resetSegment();
     }
 
-    if (inFlightDecode) {
-      try {
-        await inFlightDecode;
-      } catch {}
-    }
+    queueDecode(() => decodeSegment({ frames, fallbackText, hadSpeech, finalStop, errorCode }));
+  }
+
+  async function decodeSegment({ frames, fallbackText, hadSpeech, finalStop, errorCode }) {
     if (closed) return;
 
     if (!hadSpeech) {
@@ -570,27 +665,37 @@ export function startWhisperCapture({
       return;
     }
 
-    try {
-      await readyPromise;
-    } catch {
-      if (finalStop && !closed) {
+    await readyPromise;
+    if (closed) return;
+    if (readyError) {
+      if (finalStop) {
         closed = true;
         onResult?.("", 5);
       }
       return;
     }
-    if (closed || readyError) return;
 
     const audio = normalizeAudioForWhisper(concatFrames(frames));
     let text = "";
     try {
-      inFlightDecode = transcribePcm16k(audio, { singleSegment: false });
-      const res = await inFlightDecode;
-      text = String(res?.text || "").trim();
+      const hosted = hostDecode ? await hostDecode(audio) : null;
+      if (closed) return;
+      if (hosted !== null) {
+        text = hosted;
+      } else {
+        const res = await transcribePcm16k(audio, { singleSegment: false });
+        if (res.error) throw Error(res.error);
+        text = res.text.trim();
+      }
     } catch {
-      text = lastPartialText;
-    } finally {
-      inFlightDecode = null;
+      if (closed) return;
+      if (hostDecode) {
+        cleanupAudio();
+        closed = true;
+        onResult?.("", 5);
+        return;
+      }
+      text = fallbackText;
     }
 
     if (closed) return;

@@ -1,4 +1,5 @@
 const paths = {
+  stats: "M4 3v16q0 1 1 1h16 M9 15v-5 M14 15V4 M19 15V8",
   tasks: "M4 6h.4M4 12h.4M4 18h.4M9 6h12M9 12h12M9 18h12",
   mail: "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z M3 7l9 6 9-6",
   mailOpen: "M2 9l10-7 10 7v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z M2 9l10 6 10-6",

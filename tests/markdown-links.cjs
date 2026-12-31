@@ -42,8 +42,13 @@ const sample = `<!doctype html><title>Sample</title>
     new Image().src = "https://example.invalid/probe";
   </script>
   <script type="module">document.body.dataset.module = "loaded"</script>`;
-const multi = "<!--" + " ".repeat(384 * 1024 - 5) + "🌍--><h1>Full page</h1>" +
-  "<script>document.querySelector('h1').textContent = 'Loaded 🌍'</script>";
+// Split a UTF-8 character across chunks and put the script at the preview limit.
+const prefix = "<!--" + " ".repeat(384 * 1024 - 5) + "🌍";
+const suffix = "--><h1>Full page</h1><script>document.querySelector('h1').textContent = 'Loaded 🌍'</script>";
+const multi = prefix + " ".repeat(8 * 1024 * 1024 - Buffer.byteLength(prefix + suffix)) + suffix;
+// Exercise the real scheme without depending on a writable /mnt/data on CI.
+const sandbox = "sandbox:/mnt/data/" + randomUUID();
+const generated = sandbox + "/3D%20preview.html#view";
 const reply = [
   "[Dashboard](<weekly report.HTML#home>) · ![Mockup](mockup.html) · [Multi](report.htm) · [Too big](big.html)",
   "```HTML\n" + snippet + "\n```",
@@ -52,6 +57,9 @@ const reply = [
   "[Report](<update status.md>) · [Package](target/release.tar.gz) · [APK](file://" + dir + "/ace.apk)",
   "[Large](export.zip) · [Oversize](huge.zip) · [Empty](empty.txt)",
   "[Recording](recording.mp4)",
+  "[**Generated HTML**](<" + sandbox + "/3D preview.html#view>) · ![Generated image](" + sandbox + "/photo.png)",
+  "[Generated video](" + sandbox + "/movie.mp4) · [Generated zip](" + sandbox + "/bundle.zip)",
+  "[Remote sandbox](sandbox://example.invalid/page.html) · [Other folder](sandbox:/tmp/page.html)",
   "[Missing](absent.txt) · [Hidden](.secret.md) · [Blocked](escape.txt)",
   "[Unsafe](javascript:alert) [Custom](intent://test) [Credentials](https://admin@example.invalid/) [Remote](//example.invalid)",
   "| Task | Status | Details | Time |\n| --- | --- | --- | ---: |\n" +
@@ -91,6 +99,15 @@ async function checkHtml(pg, reads) {
   await frame.getByText("Calculate").waitFor();
   await close("Close preview");
   assert.deepEqual(reads, []);
+
+  for (const label of ["Generated HTML", "Generated image", "Generated video", "Generated zip"])
+    assert.equal(await pg.getByRole("button", { name: label, exact: true }).count(), 1);
+  assert.equal(await pg.getByRole("button", { name: /Remote sandbox|Other folder/ }).count(), 0);
+  await tap("Generated HTML");
+  await dialog.getByText(/File missing or unavailable/).waitFor();
+  assert.equal(await dialog.locator(".card-sub").textContent(), sandbox.slice("sandbox:".length) + "/3D preview.html");
+  if (!process.env.ACE_TEST_PEER) assert.deepEqual(reads.map(r => r.href), [generated]);
+  await close();
 
   await tap("sample.html");
   await frame.getByText("From upload").waitFor();
@@ -161,7 +178,7 @@ async function checkHtml(pg, reads) {
   await close();
   await pg.setViewportSize({ width: 384, height: 822 });
   await tap("Too big");
-  await dialog.getByText(/limited to 4 MiB/).waitFor();
+  await dialog.getByText(/limited to 8 MiB/).waitFor();
   assert.equal(await dialog.locator("iframe").count(), 0);
   assert(await dialog.getByText("Save file").isVisible());
   await close();
@@ -195,7 +212,7 @@ async function test() {
   writeFileSync(dir + "/report.htm", multi);
   writeFileSync(dir + "/mockup.html", "<h1>From image link</h1>");
   writeFileSync(dir + "/big.html", "");
-  truncateSync(dir + "/big.html", 4 * 1024 * 1024 + 1);
+  truncateSync(dir + "/big.html", 8 * 1024 * 1024 + 1);
   writeFileSync(dir + "/update status.md", report);
   writeFileSync(dir + "/target/release.tar.gz", archive);
   writeFileSync(dir + "/ace.apk", archive);
@@ -231,7 +248,7 @@ async function test() {
   })).json();
   assert(upload.path);
   assert((await request(path + "/messages", { ...target, request_id: randomUUID(),
-    text: "Show the links\n\n[sample.html](file://" + upload.path + ")" })).ok);
+    text: "Show the links\n\n[User link](" + generated + ")\n\n[sample.html](file://" + upload.path + ")" })).ok);
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM || "/usr/bin/chromium", args: ["--no-sandbox"] });
   const pg = await browser.newPage({ viewport: { width: 384, height: 822 }, hasTouch: true, serviceWorkers: "block" });
   pg.setDefaultTimeout(8000);
@@ -308,7 +325,12 @@ async function test() {
     assert(await pg.isHidden("#linkedFile .primary"));
     await close();
   }
-  const message_id = (await (await request(path + "/messages")).json()).at(-1).id;
+  const messages = await (await request(path + "/messages")).json();
+  const message_id = messages.at(-1).id;
+  const user = messages.find(m => m.role === "user");
+  for (const href of [generated.slice("sandbox:".length), sandbox + "/other.html", "sandbox://example.invalid/page.html", "sandbox:/tmp/page.html"])
+    assert.equal((await request(path + "/linked-file", { message_id, href, inspect: true })).status, 403);
+  assert.equal((await request(path + "/linked-file", { message_id: user.id, href: generated, inspect: true })).status, 403);
   assert.equal((await request(path + "/linked-file", { message_id, href: "unlinked.txt" })).status, 403);
   assert.equal((await request(path + "/linked-file", { message_id: -1, href: "ace.apk" })).status, 403);
   const info = await (await request(path + "/linked-file", { message_id, href: "export.zip", inspect: true })).json();

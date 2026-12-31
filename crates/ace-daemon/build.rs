@@ -6,7 +6,10 @@ use std::{collections::BTreeMap, env, fs, path::PathBuf};
 
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let mut files = BTreeMap::new();
+    let mut files = BTreeMap::from([(
+        String::from("/ACE.LICENSE"),
+        STANDARD.encode(include_bytes!("../../LICENSE")),
+    )]);
     println!("cargo:rerun-if-changed=../../launcher");
     for path in include_str!("../../launcher/assets.txt").lines() {
         assert!(

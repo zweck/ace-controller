@@ -13,19 +13,23 @@ import {
   chatEvent,
   notice,
   devices,
-  dictate,
+  setDictationStatus,
+  finishDictation,
   setPrismController,
   setChatFocusListener,
   setVoiceBridge,
   setLoopBridge,
   setLoopTimeout,
   syncContextLoops,
+  syncWorkloadMemory,
   handleThreadVoiceResult,
   handleVoicePrismTap,
   handleVoiceMicTap,
 } from "./chat.js";
 import { copyLoopRun, initLoopConfigs, loadLoopConfigs, setLoopProviders } from "./loops.js";
 import { closeDrawer } from "./drawer.js";
+import { initStats } from "./stats.js";
+import { initHostResources } from "./hosts.js";
 import { configurePanels, openPanel, isPanelOpen, isComposerSheetOpen } from "./panel.js";
 import { display, onProviderReauth } from "./profiles.js";
 import {
@@ -46,6 +50,8 @@ import {
   isWhisperModelCached,
   preloadWhisper,
   startWhisperCapture,
+  cleanWhisperTranscript,
+  transcribeOnHost,
 } from "./whisper-stt.js";
 
 const IS_MOBILE_APP = /Android|iPhone|iPad/i.test(navigator.userAgent) || Boolean(window.AceNative);
@@ -78,6 +84,7 @@ function applyUiScale(pct, persist = false) {
 }
 
 applyUiScale(readUiScalePct(), false);
+initStats(api);
 
 const state = {
   ws: null,
@@ -95,7 +102,7 @@ setPrismController(prism);
 const $ = (id) => document.getElementById(id);
 
 function setPrismUIState(next) {
-  prism.setState(next);
+  prism.setState(next === "transcribing" ? "thinking" : next);
   const badge = $("prismStatusBadge");
   badge.dataset.state = next;
   badge.textContent = next === "idle" ? "Tap for voice commands" : next.replace("_", " ");
@@ -126,6 +133,7 @@ function updateLoopIndicators(count) {
 }
 
 // --- Right Slide-Out Control Panel & Workspace Terminal Hooks ---
+const updateHostMemory = initHostResources(api);
 configurePanels({
   loadHost: loadPairAndHardware,
   closeLeftDrawer: closeDrawer,
@@ -234,8 +242,10 @@ function handleServerEvent(evt) {
       break;
     }
     case "telemetry":
+      updateHostMemory(evt);
       $("rssPill").textContent = `${evt.rss_mb.toFixed(1)} MB`;
       updateLoopIndicators(evt.active_loops);
+      syncWorkloadMemory(evt.workloads);
       uiRefresh?.telemetry(evt, state.ws);
       break;
     case "prism":
@@ -261,7 +271,7 @@ function handleServerEvent(evt) {
       syncVoiceForm();
       break;
     case "voice_transcript":
-      showTranscript(evt.role, evt.text);
+      if (evt.finalized !== false) showTranscript(evt.role, evt.text);
       break;
     case "proactive_alert":
       setPrismUIState("needs_approval");
@@ -819,43 +829,47 @@ async function speakText(text, { sourceId = "tts", wavBase64 = null, allowDaemon
   return finish(!!res?.interrupted || token !== speechEpoch);
 }
 
-function commitPhrase(session, text) {
-  const phrase = text.trim() || session.partial;
+function commitPhrase(session, text = session.partial) {
+  // Silence can finish a phrase without ending dictation. Keep even those
+  // phrases out of the composer and saved draft until the whole session ends.
+  const phrase = text.trim();
+  if (phrase) session.phrases.push(phrase);
   session.partial = "";
-  dictate(phrase, { commit: true });
 }
 
 function voiceResult(session, transcript, final, errorCode = 0) {
   if (state.listening !== session) return;
   const { mode } = session;
   const text = transcript.trim();
-  if (text) session.partial = text;
+  if (!final) {
+    // Some recognizers end without a final callback. Keep a fallback only
+    // until they return a result, including an explicit empty result.
+    session.partial = text;
+    return;
+  }
   if (mode === "draft") {
-    if (!final) {
-      if (!session.stopping) dictate(session.partial);
-      return;
-    }
+    commitPhrase(session, text);
     // A recognizer may finish a phrase or time out on silence even in continuous mode.
     // Only renew dictation. Voice Mode and Prism need the first endpoint to act.
     const silence = errorCode === 6 || errorCode === 7; // SPEECH_TIMEOUT / NO_MATCH
     if (!session.stopping && !document.hidden && (!errorCode || silence)) {
-      commitPhrase(session, text);
       session.retry = setTimeout(() => startRecognition(session), text ? 100 : 250);
     } else {
       stopVoiceListening(!errorCode || silence);
-      if (errorCode && !silence && !session.stopping) {
+      if (errorCode && !silence && session.stopping && session.hostStt) {
+        notice("Could not transcribe the last phrase. Your draft has not been sent.");
+      } else if (errorCode && !silence && !session.stopping) {
         notice(errorCode === 9 ? "Allow microphone access to dictate." : "Dictation stopped. Tap the mic to retry.");
       }
     }
     return;
   }
-  if (final) stopVoiceListening();
+  stopVoiceListening();
   if (mode === "thread") {
-    handleThreadVoiceResult(transcript, final, { errorCode });
+    handleThreadVoiceResult(text, true, { errorCode });
     return;
   }
-  if (!final) showTranscript("user", transcript);
-  else if (transcript.trim()) sendVoiceCommand(transcript.trim());
+  if (text) sendVoiceCommand(text);
   else showTranscript("ace", "No speech detected. Tap the Prism to try again.");
 }
 
@@ -868,10 +882,16 @@ function toggleVoiceListening(mode) {
     session.stopping = true;
     if (!session.recognition && !session.nativeId && !session.whisper) return stopVoiceListening(true);
     stopMicMeter(session);
+    const mic = $("voiceToggleBtn");
+    mic.classList.remove("active");
+    mic.disabled = true;
+    mic.setAttribute("aria-label", "Transcribing");
+    setPrismUIState("transcribing");
+    setDictationStatus("Transcribing…");
     const nativeWhisper = Boolean(
       session.nativeId && window.AceNative?.isWhisperAvailable?.() && currentSttMode() === "whisper",
     );
-    const waitMs = session.whisper || nativeWhisper ? 10000 : 1500;
+    const waitMs = session.hostStt ? 20000 : session.whisper || nativeWhisper ? 10000 : 1500;
     session.finishTimer = setTimeout(() => stopVoiceListening(true), waitMs);
     try {
       if (session.whisper) session.whisper.stop();
@@ -885,7 +905,32 @@ function toggleVoiceListening(mode) {
 }
 
 function shouldUseWebWhisper() {
-  return !window.AceNative?.startListening && getSttEnginePreference() === "whisper" && isWhisperWebSupported();
+  return !window.AceNative?.startListening && getSttEnginePreference() !== "system" && isWhisperWebSupported();
+}
+
+// A null response asks the caller to decode the same recording with Whisper.
+// An explicit empty transcript means silence and must not trigger another engine.
+async function decodeHostSpeech(session, audio) {
+  if (session.hostFailed || state.listening !== session) return null;
+  if (!(await session.hostReady) || session.background || state.listening !== session) return null;
+  const controller = new AbortController();
+  session.hostRequest = controller;
+  const timer = setTimeout(() => controller.abort(), 7500);
+  try {
+    return await transcribeOnHost(audio, async (pcm16) => {
+      if (state.listening !== session || currentSttMode() !== "parakeet") throw Error("Stopped");
+      const result = await api("voice/transcribe", { pcm16 }, "POST", { signal: controller.signal });
+      if (typeof result?.text !== "string") throw Error("Invalid transcript");
+      return result.text.trim();
+    });
+  } catch {
+    session.hostFailed = true;
+    if (state.listening === session) notice("Host recognition unavailable. Using Whisper on this device.");
+    return null;
+  } finally {
+    clearTimeout(timer);
+    session.hostRequest = null;
+  }
 }
 
 async function startVoiceListening(mode) {
@@ -900,16 +945,21 @@ async function startVoiceListening(mode) {
 
   const session = {
     mode,
+    hostStt: currentSttMode() === "parakeet",
+    phrases: [],
     partial: "",
     micIndicators: [$("voiceToggleBtn")],
   };
   if (mode === "thread") session.micIndicators.push(document.querySelector("#voiceModeBar .voice-mode-dot"));
   state.listening = session;
+  // Probe during capture so a missing model or an older host gets no audio.
+  // Retry on each new recording, including after a reconnect or host update.
+  if (session.hostStt) session.hostReady = checkHostStt();
   $("voiceToggleBtn").classList.add("active");
   if (mode !== "thread") $("voiceToggleBtn").setAttribute("aria-label", mode === "draft" ? "Finish dictation" : "Stop listening");
   setPrismUIState("listening");
-  if (mode === "draft") dictate("");
-  else if (mode === "conductor") showTranscript("user", "Listening for an ACE command…");
+  if (mode === "draft") setDictationStatus("Listening…");
+  else if (mode === "conductor") showTranscript("ace", "Listening for an ACE command…");
 
   if (window.AceNative?.startListening) return startRecognition(session);
 
@@ -959,8 +1009,8 @@ async function startVoiceListening(mode) {
   } catch (err) {
     if (useWhisper) {
       const denied = err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError";
-      if (denied) {
-        voiceResult(session, "", true, 9);
+      if (denied || session.hostStt) {
+        voiceResult(session, "", true, denied ? 9 : 5);
         return false;
       }
       session.whisperFallback = true;
@@ -996,7 +1046,7 @@ function startBrowserSpeechRecognition(session) {
       } else if (text) parts.push(text);
     }
     const final = !draft && event.results[event.results.length - 1]?.isFinal;
-    if (parts.length || final) voiceResult(session, parts.join(" "), final);
+    voiceResult(session, parts.join(" "), final);
   };
   rec.onerror = (ev) => {
     if (session.recognition !== rec) return;
@@ -1024,7 +1074,8 @@ function startRecognition(session) {
     if (window.AceNative?.startListening) {
       session.nativeId = ++nextRecognitionId;
       session.nativeError = 0;
-      if (window.AceNative.startListeningSession) window.AceNative.startListeningSession(session.nativeId, draft);
+      if (session.hostStt) window.AceNative.startHostListeningSession(session.nativeId, draft);
+      else if (window.AceNative.startListeningSession) window.AceNative.startListeningSession(session.nativeId, draft);
       else window.AceNative.startListening(); // Older companion apps
       return true;
     }
@@ -1033,14 +1084,11 @@ function startRecognition(session) {
         mode: session.mode,
         stream: session.micStream,
         audioCtx: session.audioCtx,
+        hostDecode: session.hostStt ? (audio) => decodeHostSpeech(session, audio) : null,
         onStatus: (label) => {
-          if (state.listening !== session || session.stopping || !label) return;
+          if (state.listening !== session || session.stopping) return;
           if (session.mode === "thread") handleThreadVoiceResult(label, false);
-          else if (session.mode === "conductor") showTranscript("user", label);
-        },
-        onPartial: (text) => {
-          if (state.listening !== session || session.stopping || !text) return;
-          voiceResult(session, text, false);
+          else if (session.mode === "conductor") showTranscript("ace", label || "Listening for an ACE command…");
         },
         onSegment: (text) => {
           if (state.listening !== session || !text) return;
@@ -1098,6 +1146,7 @@ function stopVoiceListening(finalized = false) {
   const session = state.listening;
   if (!session) return;
   state.listening = null;
+  session.hostRequest?.abort();
   clearTimeout(session.retry);
   clearTimeout(session.finishTimer);
   stopMicMeter(session);
@@ -1115,20 +1164,29 @@ function stopVoiceListening(finalized = false) {
   $("voiceToggleBtn").classList.remove("active");
   if (session.mode !== "thread") $("voiceToggleBtn").setAttribute("aria-label", "Dictate message");
   if (session.mode === "draft") {
-    dictate(session.partial, { commit: true, finished: true, focus: session.stopping && !session.sendReady });
+    $("voiceToggleBtn").disabled = false;
+    commitPhrase(session);
+    finishDictation(session.phrases.join(" "), { focus: session.stopping && !session.sendReady && !session.background });
     session.sendReady?.(finalized && !document.hidden);
-  }
+  } else if (session.mode === "conductor") hideTranscript();
   if (!speakingSourceId) setPrismUIState(idlePrismState());
 }
 
 function stopBackgroundDictation() {
-  if (state.listening?.mode === "draft") stopVoiceListening();
+  const session = state.listening;
+  if (session?.mode !== "draft") return;
+  // These engines have no running preview. Stop the mic now, then save
+  // the last phrase without refocusing the draft or sending it.
+  if ((session.whisper || (session.hostStt && session.nativeId)) && !session.sendReady) {
+    session.background = true;
+    toggleVoiceListening("draft");
+  } else stopVoiceListening();
 }
 $("draft").addEventListener("input", () => {
   // A manual edit takes precedence over any outstanding speech correction.
   // Updating the textarea through setRangeText does not fire an input event.
   const session = state.listening;
-  if (session?.mode !== "draft" || !session.partial) return;
+  if (session?.mode !== "draft" || (!session.partial && !session.phrases.length)) return;
   session.partial = "";
   stopVoiceListening();
 });
@@ -1188,7 +1246,7 @@ setVoiceBridge({
   canListen: () =>
     Boolean(
       window.AceNative?.startListening ||
-        (getSttEnginePreference() === "whisper" && isWhisperWebSupported()) ||
+        shouldUseWebWhisper() ||
         window.SpeechRecognition ||
         window.webkitSpeechRecognition,
     ),
@@ -1332,6 +1390,7 @@ function runCard(lp) {
       ${!canEditLimit && lp.config.provider !== "conductor" && lp.config.iteration_timeout_minutes
         ? `· Agent limit <strong>${Number(lp.config.iteration_timeout_minutes)} min</strong>` : ""}
     </div>
+    ${lp.status === "running" ? `<div class="card-sub" data-loop-memory="${lp.id}" hidden></div>` : ""}
     ${lp.last_summary ? `<div class="card-sub" style="margin-top:6px;color:var(--ink-primary)">${escapeHtml(lp.last_summary)}</div>` : ""}
     ${canEditLimit ? `<div class="field">
       <label for="runTimeout-${lp.id}">Agent time per iteration</label>
@@ -1420,7 +1479,7 @@ function renderHardware() {
       <dt>Memory Tier</dt><dd><strong>${hw.memory_tier.toUpperCase()}</strong> (${hw.available_ram_mb} / ${hw.total_ram_mb} MB RAM)</dd>
       <dt>GPUs</dt><dd>${gpus}</dd>
       <dt>TTS Stack</dt><dd>${escapeHtml(hw.recommended_tts)}</dd>
-      <dt>STT Stack</dt><dd>${escapeHtml(activeSttDescription(hw))}</dd>
+      <dt>STT Stack</dt><dd id="sttStack">${escapeHtml(activeSttDescription(hw))}</dd>
       <dt>Idle Evict</dt><dd>${hw.idle_evict_secs}s automatic RAM/VRAM release</dd>
     </dl>
   `;
@@ -1509,25 +1568,34 @@ function formatSpeed(rate) {
 const defaultSpeaker = "bf_emma";
 const speakerName = (id) => id === defaultSpeaker ? "Emma" : id;
 
+function supportsHostStt() {
+  const native = window.AceNative;
+  if (!native?.startListening) return isWhisperWebSupported();
+  return Boolean(native.startHostListeningSession && native.completeHostTranscription && native.isWhisperAvailable?.());
+}
+
 function currentSttMode() {
+  const pref = getSttEnginePreference();
+  if (pref === "parakeet" && supportsHostStt()) return pref;
   if (window.AceNative?.getSttEngine) {
     try {
       return window.AceNative.getSttEngine() === "system" ? "system" : "whisper";
     } catch {}
   }
-  return getSttEnginePreference();
+  return pref === "parakeet" ? "whisper" : pref;
 }
 
 function activeSttDescription(hw) {
   const mode = currentSttMode();
+  if (mode === "parakeet" && hostSttAvailable !== false) return "Parakeet TDT 0.6B v2 (ACE host, English)";
   if (window.AceNative?.startListening) {
     const hasNativeWhisper = Boolean(window.AceNative.isWhisperAvailable?.());
-    if (mode === "whisper" && hasNativeWhisper) {
+    if (mode !== "system" && hasNativeWhisper) {
       return "whisper.cpp tiny.en-q5_1 (on-device Android JNI)";
     }
     return "Android system SpeechRecognizer";
   }
-  if (mode === "whisper" && isWhisperWebSupported()) {
+  if (mode !== "system" && isWhisperWebSupported()) {
     return "whisper.cpp tiny.en-q5_1 (on-device Web WASM)";
   }
   if (window.SpeechRecognition || window.webkitSpeechRecognition) {
@@ -1536,19 +1604,56 @@ function activeSttDescription(hw) {
   return hw?.recommended_stt || "Unavailable";
 }
 
+let hostSttAvailable = null;
+async function checkHostStt() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    const info = await api("voice/transcribe", undefined, "GET", { signal: controller.signal });
+    hostSttAvailable = info?.available === true;
+  } catch {
+    hostSttAvailable = false;
+  } finally {
+    clearTimeout(timer);
+  }
+  syncSttUi();
+  return hostSttAvailable;
+}
+$("voiceDisclosure")?.addEventListener("toggle", (event) => {
+  if (event.target.open && supportsHostStt()) checkHostStt();
+});
+
 function syncSttUi() {
   const sel = $("sttEngineInput");
   const statusEl = $("sttStatusText");
   const preloadBtn = $("preloadWhisperBtn");
   const mode = currentSttMode();
-  if (sel && document.activeElement !== sel) {
+  if ($("sttStack")) $("sttStack").textContent = activeSttDescription(state.hardware);
+  const hostOption = sel?.querySelector('[value="parakeet"]');
+  if (hostOption) {
+    hostOption.hidden = !supportsHostStt();
+    hostOption.disabled = hostOption.hidden;
+  }
+  if (sel && sel.value !== mode) {
     sel.value = mode;
   }
   const isNative = Boolean(window.AceNative?.startListening);
   if (preloadBtn) {
-    preloadBtn.hidden = isNative || mode !== "whisper" || !isWhisperWebSupported();
+    preloadBtn.hidden = isNative || mode === "system" || !isWhisperWebSupported();
+    if (mode === "parakeet") {
+      const { state, cached } = getWhisperStatus();
+      preloadBtn.hidden ||= cached;
+      preloadBtn.disabled = state === "loading";
+      preloadBtn.textContent = preloadBtn.disabled ? "Loading Whisper…" : "Save Whisper for offline use";
+    }
   }
   if (!statusEl) return;
+  if (mode === "parakeet") {
+    statusEl.textContent = hostSttAvailable === false
+      ? "Using Whisper on this device. ACE will try Parakeet again on your next recording."
+      : "English dictation and Voice Mode send audio to this ACE host. Audio is processed in memory. Whisper runs on this device if the host is unavailable.";
+    return;
+  }
   if (isNative) {
     const avail = Boolean(window.AceNative.isWhisperAvailable?.());
     if (mode === "whisper" && avail) {
@@ -1614,17 +1719,19 @@ onWhisperStatusChange(syncSttUi);
 isWhisperModelCached().then(syncSttUi).catch(() => {});
 
 $("sttEngineInput")?.addEventListener("change", (e) => {
-  const next = e.target.value === "system" ? "system" : "whisper";
-  if (window.AceNative?.setSttEngine) {
-    try {
-      window.AceNative.setSttEngine(next);
-    } catch {}
-  } else {
+  const next = e.target.value;
+  try {
     setSttEnginePreference(next);
+    if (next !== "parakeet") window.AceNative?.setSttEngine?.(next);
+  } catch {
+    syncSttUi();
+    notice("Could not save the speech recognition setting.");
+    return;
   }
+  if (state.listening) stopVoiceListening();
   syncSttUi();
-  if (state.hardware) renderHardware();
-  notice(next === "whisper" ? "Speech-to-text switched to bundled Whisper Tiny." : "Speech-to-text switched to device/browser speech.");
+  notice(next === "parakeet" ? "Parakeet will transcribe audio on this ACE host."
+    : next === "whisper" ? "Speech-to-text switched to bundled Whisper Tiny." : "Speech-to-text switched to device/browser speech.");
 });
 
 $("preloadWhisperBtn")?.addEventListener("click", async () => {
@@ -1874,9 +1981,16 @@ window.__aceNativePartial = (text, id) => {
   if (session && text) voiceResult(session, text, false);
 };
 
-window.__aceNativeSegment = (text, id) => {
+window.__aceNativeHostAudio = async (pcm16, id, job) => {
   const session = nativeSession(id);
-  if (session?.mode === "draft") commitPhrase(session, text);
+  if (!session?.hostStt) return;
+  const text = session.background ? null : await decodeHostSpeech(session, pcm16);
+  if (nativeSession(id) === session) window.AceNative.completeHostTranscription(id, job, text ?? "", text !== null);
+};
+
+window.__aceNativeSegment = (text, id, seconds) => {
+  const session = nativeSession(id);
+  if (session?.mode === "draft") commitPhrase(session, cleanWhisperTranscript(text, seconds));
 };
 
 window.__aceNativeError = (code) => {
@@ -1884,14 +1998,14 @@ window.__aceNativeError = (code) => {
   if (session) session.nativeError = Number(code) || 0;
 };
 
-window.__aceNativeResult = (text, id, errorCode) => {
+window.__aceNativeResult = (text, id, errorCode, seconds) => {
   const session = nativeSession(id);
   if (!session) return;
   session.nativeId = null;
   setMicLevel(session, 0);
   // Older apps also return a bare empty result when permission is denied.
   const error = errorCode ?? (session.nativeError || (text ? 0 : 5));
-  voiceResult(session, text || "", true, error);
+  voiceResult(session, cleanWhisperTranscript(text || "", seconds), true, error);
 };
 
 window.__aceNativeRms = (value, id, normalized = false) => {

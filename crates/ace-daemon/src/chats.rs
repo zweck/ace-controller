@@ -7,6 +7,7 @@ mod routing;
 pub(crate) mod schedules;
 pub(crate) mod subagent_approvals;
 mod targets;
+mod team;
 use crate::catalog;
 use crate::state::AppState;
 use ace_agents::chat as cli;
@@ -109,6 +110,10 @@ pub struct Run {
     pub(crate) checking: bool,
     pub(crate) consulting: bool,
     pub(crate) waiting_approval: Option<Uuid>,
+    // Only ordinary questions already seen by the orchestrator may be used
+    // for routing. An approval or handoff must never become an answer target.
+    routing_question: Option<(Uuid, String)>,
+    team: team::Mailbox,
     #[cfg(unix)]
     browser: Option<browser::Slot>,
     target: ChatTarget,
@@ -129,8 +134,28 @@ pub struct Run {
     // Keep one editable update per task, without delaying a ready agent.
     pending: Option<Task>,
     in_flight: Option<Task>,
+    // A separate follow-up must not signal or supersede the active provider.
+    follow_up: Option<Task>,
 }
 impl Run {
+    fn live_question(&self) -> Option<&str> {
+        self.routing_question
+            .as_ref()
+            .filter(|(id, _)| Some(*id) == self.waiting_approval)
+            .map(|(_, question)| question.as_str())
+    }
+
+    fn close_user_query(&self, s: &AppState, chat: Uuid, task: Uuid) {
+        if let Some(question) = self.waiting_approval
+            && self.live_question().is_some()
+            && s.subagent_approvals.adjusted(chat, question)
+        {
+            return;
+        }
+        s.subagent_approvals
+            .cancel_for_task(chat, task, "Task was adjusted by the user.");
+    }
+
     pub(crate) fn has_pending_adjustment(&self) -> bool {
         self.pending.is_some() || self.in_flight.is_some()
     }
@@ -148,12 +173,16 @@ impl Run {
         let _ = self.stop_signal.send(true);
         self.stop_signal = watch::channel(false).0;
         self.waiting_approval = None;
+        self.routing_question = None;
         #[cfg(unix)]
         self.browser.take();
         let _ = self.idle_paused.send(false);
     }
 
     fn adjust(&mut self, task: Task, countdown_cancelled: bool) {
+        // A queued peer wake-up can carry this correction instead. Old notes
+        // remain readable but should not steer the revised task.
+        self.team.skip_pending();
         let switching_target = task.target != self.target;
         self.request.send_replace(task.request_id);
         self.message = task.reply;
@@ -189,20 +218,19 @@ impl Run {
         }
     }
 
-    fn take_update(&mut self) -> anyhow::Result<Option<String>> {
+    fn take_update(&mut self) -> anyhow::Result<cli::LiveUpdate> {
         anyhow::ensure!(self.cancel.is_some(), "Task stopped");
         anyhow::ensure!(self.in_flight.is_none(), "Adjustment already in flight");
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.target != self.target)
-        {
-            return Ok(None);
+        let Some(task) = self.pending.take() else {
+            if self.waiting_approval.is_some() || self.consulting || self.checking {
+                self.team.skip_pending();
+            }
+            return Ok(self.team.take_pending());
+        };
+        if task.target != self.target {
+            self.pending = Some(task);
+            return Ok(cli::LiveUpdate::Restart);
         }
-        let task = self
-            .pending
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("Missing adjustment"))?;
         let mut update = String::new();
         if task.dictated {
             update.push_str(cli::DICTATION_HINT);
@@ -211,7 +239,7 @@ impl Run {
         update.push_str("User adjustment to the current task. Preserve work already done and apply this change now.\n");
         update.push_str(&task.text);
         self.in_flight = Some(task);
-        Ok(Some(update))
+        Ok(cli::LiveUpdate::Adjustment(update))
     }
 
     fn unacknowledged(&mut self) -> Option<Task> {
@@ -276,8 +304,30 @@ pub fn bad(msg: impl ToString) -> Error {
     err(StatusCode::BAD_REQUEST, msg)
 }
 
+#[derive(Deserialize)]
+struct StatsQuery {
+    days: Option<u32>,
+}
+
+async fn get_stats(
+    State(state): App,
+    Query(query): Query<StatsQuery>,
+) -> Result<impl IntoResponse, Error> {
+    let days = query.days.unwrap_or(30);
+    if !matches!(days, 0 | 7 | 30 | 90) {
+        return Err(bad("Choose 7, 30 or 90 days, or 0 for all time"));
+    }
+    let store = state.store.clone();
+    let stats = tokio::task::spawn_blocking(move || store.usage_stats(days))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    Ok(([("cache-control", "no-store")], Json(stats)))
+}
+
 // Keep this summary independent of pagination and omit transcripts and command output.
 async fn activity(State(s): App) -> Json<Vec<Value>> {
+    let workloads = ace_agents::memory::snapshot();
     let runs = s.chat_runs.lock();
     Json(
         runs.iter()
@@ -286,7 +336,12 @@ async fn activity(State(s): App) -> Json<Vec<Value>> {
                     RunId::Main(_) => None,
                     RunId::Task(id) => Some(id),
                 };
+                let memory = workloads.iter().filter(|sample| matches!(
+                    sample.workload, ace_protocol::Workload::Chat { chat_id, task_id, message_id }
+                    if chat_id == *context && task_id.as_ref() == task && (task.is_some() || message_id == run.message)
+                )).collect::<Vec<_>>();
                 json!({
+                    "memory": memory,
                     "context_id": context, "task_id": task, "message_id": run.message,
                     "checking": run.checking, "stopping": run.cancel.is_none(),
                     "activity": run.activity, "target": run.target
@@ -304,6 +359,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(crate::uploads::routes())
         .merge(crate::handoff::chat_routes())
         .route("/api/activity", get(activity))
+        .route("/api/host/resources", get(crate::resources::get))
+        .route("/api/stats", get(get_stats))
         .route("/api/providers/{provider}/models", get(models))
         .route(
             "/api/chats/assumed-intent-default",
@@ -319,6 +376,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/chats/{id}/orchestrator/query",
             post(orchestrator_query),
         )
+        .route("/api/chats/{id}/tasks/{task}/team", post(team::handle))
         .route(
             "/api/chats/{id}/subagent-approvals",
             get(list_subagent_approvals),
@@ -567,6 +625,19 @@ fn find(s: &AppState, id: Uuid) -> Result<Chat, Error> {
 fn announce(s: &AppState, c: &Chat) {
     let _ = s.events.send(ServerEvent::ChatUpdated(c.clone()));
 }
+
+pub(crate) fn retry_pending_finishes(s: &AppState) {
+    // Serialize with dispatch, read receipts and the original ChatFinished
+    // event. A successful retry only refreshes state, never notifies twice.
+    let _guard = s.chat_runs.lock();
+    for id in s.store.retry_pending_finishes() {
+        if let Ok(chat) = find(s, id) {
+            announce(s, &chat);
+            announce_workspace_unread(s, &chat);
+        }
+    }
+}
+
 // A client may have never opened this workspace, or loaded only its first page.
 fn announce_workspace_unread(s: &AppState, c: &Chat) {
     let path = c.worktree_path.as_deref().unwrap_or(&c.workspace_path);
@@ -1147,6 +1218,9 @@ fn escalate_live_query(
                 ),
             })?;
         run.waiting_approval = Some(created.id);
+        run.routing_question = (!req.approval
+            && !requires_user_escalation("", question, &extract_ace_ui_blocks(question), None))
+        .then(|| (created.id, task_subject(question, 320)));
         let _ = run.idle_paused.send(true);
         let activity = TaskActivity {
             action: TaskAction::WaitApproval,
@@ -1215,6 +1289,12 @@ struct PollSubagentApprovalQuery {
 fn resolution_json(approval_id: Uuid, res: &subagent_approvals::Resolution) -> Option<Value> {
     match res {
         subagent_approvals::Resolution::Pending => None,
+        subagent_approvals::Resolution::Adjusted => Some(json!({
+            "action": "adjusted",
+            "approved": false,
+            "answer": "The user sent an adjustment to this task. Follow the incoming correction before continuing. No permission was granted.",
+            "approval_id": approval_id,
+        })),
         subagent_approvals::Resolution::Returned => Some(json!({
             "action": "returned", "approval_id": approval_id,
         })),
@@ -1493,6 +1573,15 @@ async fn run_orchestrator_consultation(
         limit: std::time::Duration::from_secs(ORCHESTRATOR_TIMEOUT_SECS),
         on_stall: None,
     };
+    let permit = tokio::select! {
+        biased;
+        _ = stop_rx.wait_for(|&stopped| stopped) => return Ok(None),
+        permit = ace_agents::memory::Permit::acquire((&review.source).into()) => permit,
+    };
+    anyhow::ensure!(
+        installed(s, ctx.target).is_ok_and(|now| now.as_ref() == ctx.launcher),
+        "Orchestrator changed or became unavailable."
+    );
     let stop = async {
         let _ = stop_rx.wait_for(|&stopped| stopped).await;
         Ok(())
@@ -1525,6 +1614,7 @@ async fn run_orchestrator_consultation(
     };
     signal(false);
     let result = cli::run_iteration(
+        permit,
         ctx.dir,
         prompt,
         &ro_target,
@@ -1770,6 +1860,7 @@ async fn orchestrator_query(
                         && !run.checking
                         && !run.consulting
                         && !run.pinned_agent()
+                        && run.follow_up.is_none()
                         && run.pending.is_none()
                         && run.in_flight.is_none()
                         && run.orchestrator_hops < MAX_ORCHESTRATOR_HOPS
@@ -3003,7 +3094,13 @@ async fn tool_output(
 async fn wait_for_request(s: &AppState, chat: Uuid, request: Uuid) {
     loop {
         let pending = s.chat_runs.lock().iter().find_map(|((id, _), run)| {
-            (*id == chat && *run.request.borrow() == request).then(|| run.request.subscribe())
+            (*id == chat
+                && (*run.request.borrow() == request
+                    || run
+                        .follow_up
+                        .as_ref()
+                        .is_some_and(|q| q.request_id == request)))
+            .then(|| run.request.subscribe())
         });
         let Some(mut pending) = pending else { return };
         let _ = pending.changed().await;
@@ -3077,35 +3174,60 @@ async fn history(
     drop(runs);
     Ok(Json(messages).into_response())
 }
+#[derive(Deserialize)]
+struct UserSend {
+    #[serde(flatten)]
+    turn: Send,
+    queue_after_message_id: Option<i64>,
+}
+
 async fn send(
     State(s): App,
     Path(id): Path<Uuid>,
-    Json(req): Json<Send>,
+    Json(req): Json<UserSend>,
 ) -> Result<Json<Value>, Error> {
-    let result = dispatch_locked(s.clone(), id, req, Origin::User, &mut s.chat_runs.lock())?;
+    let result = dispatch_locked(
+        s.clone(),
+        id,
+        req.turn,
+        Origin::User(req.queue_after_message_id),
+        &mut s.chat_runs.lock(),
+    )?;
     Ok(Json(result))
 }
 
 async fn voice_turn(
     State(s): App,
     Path(id): Path<Uuid>,
-    Json(mut req): Json<Send>,
+    Json(mut req): Json<UserSend>,
 ) -> Result<Json<Value>, Error> {
-    req.dictated = true;
-    let result = dispatch_locked(s.clone(), id, req, Origin::Voice, &mut s.chat_runs.lock())?;
+    req.turn.dictated = true;
+    let result = dispatch_locked(
+        s.clone(),
+        id,
+        req.turn,
+        Origin::Voice(req.queue_after_message_id),
+        &mut s.chat_runs.lock(),
+    )?;
     Ok(Json(result))
 }
 
 enum Origin<'a> {
-    User,
-    Voice,
+    User(Option<i64>),
+    Voice(Option<i64>),
     Clarification { approved: bool },
     Schedule(&'a ace_core::store::Schedule),
 }
 
 #[cfg(test)]
 fn dispatch_turn(s: Arc<AppState>, id: Uuid, req: Send) -> Result<Value, Error> {
-    dispatch_locked(s.clone(), id, req, Origin::User, &mut s.chat_runs.lock())
+    dispatch_locked(
+        s.clone(),
+        id,
+        req,
+        Origin::User(None),
+        &mut s.chat_runs.lock(),
+    )
 }
 
 fn dispatch_locked(
@@ -3115,7 +3237,11 @@ fn dispatch_locked(
     origin: Origin<'_>,
     runs: &mut Workers,
 ) -> Result<Value, Error> {
-    let user_send = matches!(origin, Origin::User | Origin::Voice);
+    let user_send = matches!(origin, Origin::User(_) | Origin::Voice(_));
+    let queue_after = match origin {
+        Origin::User(after) | Origin::Voice(after) => after,
+        _ => None,
+    };
     let Send {
         workspace_id,
         target,
@@ -3197,6 +3323,13 @@ fn dispatch_locked(
             "Agent changed on another device. Check the selection and resend.",
         ));
     }
+    if queue_after.is_some()
+        && (task_id.is_none() || replace_message_id.is_some() || answer_to.is_some())
+    {
+        return Err(bad(
+            "Queue an update for one running task without replacing it or answering a decision.",
+        ));
+    }
     if new_task && (task_id.is_some() || replace_message_id.is_some()) {
         return Err(bad("Choose a new task or an existing task."));
     }
@@ -3244,7 +3377,7 @@ fn dispatch_locked(
         })
         .unwrap_or_else(|| c.effective_subagent_target())
         .clone();
-    if let Some(message) = replace_message_id
+    if let Some(message) = replace_message_id.or(queue_after)
         && running.is_none_or(|r| r.message != message)
     {
         return Err(err(
@@ -3278,12 +3411,33 @@ fn dispatch_locked(
                 "Combined changes exceed 64 KiB. Shorten this message or try again in a moment.",
             ));
         }
-        if !cli::supports_steering(&subagent_target) && replace_message_id.is_none() {
+        if run.follow_up.is_some() {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "An update is already queued. Cancel it in Tasks before sending another.",
+            ));
+        }
+        // A separate reviewer must never receive an instruction addressed
+        // to the original worker (and a one-shot review must not be killed).
+        let live = cli::supports_steering(&subagent_target)
+            && (!run.checking || run.target == run.orchestrator_target);
+        let can_queue = !live
+            && !run.consulting
+            && run.waiting_approval.is_none()
+            && !run.has_pending_adjustment()
+            && answer_to.is_none();
+        if queue_after.is_some() && !can_queue {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "This task can no longer queue an update. Review its latest status.",
+            ));
+        }
+        if !live && replace_message_id.is_none() && queue_after.is_none() {
             return Err((
                 StatusCode::CONFLICT,
                 Json(json!({
-                    "error":"This agent can only take changes at startup. Restart just this task with your adjustment?",
-                    "replace_message_id":run.message,"task_id":task_id,"subject":truncate_chars(&run.subject,96)
+                    "error":"This task cannot take a live update. Choose how to send the change.",
+                    "replace_message_id":run.message,"can_queue":can_queue,"task_id":task_id,"subject":truncate_chars(&run.subject,96)
                 })),
             ));
         }
@@ -3293,7 +3447,9 @@ fn dispatch_locked(
             "Eight tasks are running. Stop a task before starting another.",
         ));
     }
-    let adjusts = running.map(|run| run.message);
+    let adjusts = running
+        .filter(|_| queue_after.is_none())
+        .map(|run| run.message);
     let running_dynamic = running.is_some_and(|run| run.dynamic_target);
     let path = c.worktree_path.as_ref().unwrap_or(&c.workspace_path);
     if !s.store.workspace_active(path).map_err(internal)? {
@@ -3307,9 +3463,10 @@ fn dispatch_locked(
     }
     // A specifically addressed adjustment must not cancel a sibling's question.
     let main_reply = user_send && !new_task && task_id.is_none() && answer_to.is_none();
-    let mut answers_input = (user_send || clarification) && !new_task;
+    let mut answers_input = (user_send || clarification) && !new_task && queue_after.is_none();
     let mut answer_to = answer_to;
     if let Some(pending) = &c.pending_clarification
+        && queue_after.is_none()
         && !new_task
         && answer_to.is_none_or(|message| message == pending.message_id)
         && (task_id.is_none()
@@ -3346,7 +3503,7 @@ fn dispatch_locked(
     let assumed_intent = c.assumed_intent.as_ref().filter(|ai| ai.enabled);
     if let Some(ai) = assumed_intent {
         match origin {
-            Origin::User | Origin::Voice => instructions.push_str(&format_assumed_intent_prompt(ai)),
+            Origin::User(_) | Origin::Voice(_) => instructions.push_str(&format_assumed_intent_prompt(ai)),
             Origin::Clarification { approved: true } => turn_instructions.push_str(
                 "[ACE Assumed Intent — approved]\nUser proceeded or let the timeout elapse on the displayed approval choice below. Verify the action, target, conditions, and permissions still apply (ignore hidden button prompts). If anything changed or needs more permission, stop and ask; otherwise execute once, verify, and report without starting another countdown.",
             ),
@@ -3484,15 +3641,21 @@ fn dispatch_locked(
         && c.pending_clarification.is_none()
         && c.attention != Some(ace_protocol::ChatAttention::NeedsInput)
         && c.loop_config.is_none();
-    let voice_chat = matches!(origin, Origin::Voice) && routable && c.pending_inputs.is_empty();
+    let voice_chat = matches!(origin, Origin::Voice(_)) && routable && c.pending_inputs.is_empty();
     let fast_task = routable
         && !voice_chat
         && !runs.keys().any(|(chat, _)| *chat == id)
         && routing::single_workflow(text);
     let existing_task = task_id;
+    // Swarm controls how a worker does its job. Once a worker is running,
+    // the main chat still needs to distinguish answers from independent work.
+    let route_to_active = routable
+        && runs.iter().any(|((chat, key), run)| {
+            *chat == id && matches!(key, RunId::Task(_)) && run.cancel.is_some()
+        });
     let delegate = new_task
         || fast_task
-        || scheduled_agent.unwrap_or(&target).options.swarm
+        || (scheduled_agent.unwrap_or(&target).options.swarm && !route_to_active)
         || (c.loop_config.is_some() && !approved);
     let task_id = task_id.or_else(|| delegate.then(Uuid::new_v4));
     // A heartbeat runs in the main thread. It can use a different agent for
@@ -3505,7 +3668,13 @@ fn dispatch_locked(
         };
         (subagent_target.clone(), l)
     } else {
-        (target.clone(), orch_launcher.clone())
+        // Do not ask the provider to spawn its own helpers while the main
+        // chat is deciding where this message belongs. Workers keep Swarm.
+        let mut main_target = target.clone();
+        if route_to_active {
+            main_target.options.swarm = false;
+        }
+        (main_target, orch_launcher.clone())
     };
     let reply = s
         .store
@@ -3518,6 +3687,7 @@ fn dispatch_locked(
                 task_id,
                 new_task: existing_task.is_none() && task_id.is_some(),
                 adjusts,
+                queue_after,
                 dictated,
                 answers_input,
                 answer_to,
@@ -3539,7 +3709,7 @@ fn dispatch_locked(
     // Decisions, possible adjustments, explicit tasks and loops retain
     // the full routing prompt even when captured by the microphone.
     routes.voice_chat = voice_chat && task_id.is_none() && routes.active.is_empty();
-    routes.announce_handoff = matches!(origin, Origin::Voice);
+    routes.announce_handoff = matches!(origin, Origin::Voice(_));
     let task = Task {
         request_id,
         routes,
@@ -3561,11 +3731,16 @@ fn dispatch_locked(
         adjustment: adjusts.is_some(),
     };
     if let Some(run) = runs.get_mut(&(id, RunId::for_reply(task_id, reply))) {
-        if let Some(tid) = task_id {
-            s.subagent_approvals
-                .cancel_for_task(id, tid, "Task was adjusted by the user.");
+        if queue_after.is_some() {
+            let mut queued = task;
+            queued.turn_instructions.push_str("This follow-up was queued before the previous reply arrived. Use the completed work, avoid repeating actions, and do not treat it as an answer or approval for a later question.");
+            run.follow_up = Some(queued);
+        } else {
+            if let Some(tid) = task_id {
+                run.close_user_query(&s, id, tid);
+            }
+            run.adjust(task, false);
         }
-        run.adjust(task, false);
     } else {
         let schedule = match origin {
             Origin::Schedule(job) => Some(ScheduledRun {
@@ -3581,7 +3756,9 @@ fn dispatch_locked(
     }
     let mut result = json!({"message_id":reply});
     if let Some(task) = task_id {
-        if matches!(origin, Origin::Voice) {
+        if queue_after.is_some() {
+            result["queued"] = json!(true);
+        } else if matches!(origin, Origin::Voice(_)) {
             announce_voice_plan(&s, id, request_id, reply, None, adjusts.is_some());
         }
         result["task_id"] = json!(task);
@@ -3611,6 +3788,44 @@ fn announce_voice_plan(
         message_id,
         text,
     });
+}
+
+// A queued message and its predecessor share one task. Refresh both clients
+// without issuing a second completion notification or clearing the active pass.
+fn announce_pass(
+    s: &AppState,
+    id: Uuid,
+    task: &Task,
+    message_id: i64,
+    status: ReplyStatus,
+    is_check: bool,
+) {
+    let _ = s.events.send(ServerEvent::ChatFinished {
+        chat_id: id,
+        task_id: task.id,
+        message_id,
+        status,
+        is_check,
+        turn_done: false,
+        needs_input: false,
+        requires_approval: false,
+        title: None,
+        summary: None,
+        failure_verdict: None,
+    });
+    if let Ok(chat) = find(s, id) {
+        announce(s, &chat);
+    }
+}
+
+fn skip_follow_up(s: &AppState, id: Uuid, task: &Task, reason: &str) {
+    if let Err(e) = s
+        .store
+        .finish_reply(task.reply, ReplyStatus::Skipped, Some(reason))
+    {
+        tracing::error!("Cannot save skipped update: {e}");
+    }
+    announce_pass(s, id, task, task.reply, ReplyStatus::Skipped, false);
 }
 
 fn start_task(
@@ -3654,6 +3869,8 @@ fn start_task(
             checking: false,
             consulting: false,
             waiting_approval: None,
+            routing_question: None,
+            team: Default::default(),
             #[cfg(unix)]
             browser: None,
             target: task.target.clone(),
@@ -3678,6 +3895,7 @@ fn start_task(
             updates,
             pending: None,
             in_flight: None,
+            follow_up: None,
         },
     );
     spawn_task(s.clone(), id, dir, task, rx, input);
@@ -3754,6 +3972,10 @@ fn route_reply(
                     .filter(|r| {
                         r.message == expected
                             && r.cancel.is_some()
+                            && !r.checking
+                            && r.waiting_approval.is_none_or(|question| {
+                                task.routes.questions.get(&worker) == Some(&question)
+                            })
                             && (!r.updates.is_closed() || r.consulting)
                             && r.orchestrator_target == task.orchestrator_target
                             && r.pending.is_none()
@@ -3813,8 +4035,7 @@ fn route_reply(
             if task.routes.announce_handoff {
                 announce_voice_plan(s, id, task.request_id, task.reply, None, true);
             }
-            s.subagent_approvals
-                .cancel_for_task(id, worker, "Task was adjusted by the user.");
+            run.close_user_query(s, id, worker);
             run.adjust(task, countdown_cancelled);
             runs.remove(&main);
             return Ok(());
@@ -3968,6 +4189,9 @@ fn should_check_failure(error: Option<&str>, had_progress: bool) -> bool {
     let Some(raw) = error.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
+    if ace_agents::memory::memory_error(raw) {
+        return false;
+    }
     let lower = raw.to_ascii_lowercase();
 
     // Never auto-check explicit permission, sandbox, policy, security,
@@ -4237,7 +4461,7 @@ fn spawn_task(
         let mut latest_assume_intent = assume_intent;
         let mut failure_checks: u8 = 0;
         let mut next = Some((reply, PassKind::Initial, rx, input));
-        while let Some((mut message, kind, rx, updates)) = next.take() {
+        while let Some((mut message, kind, mut rx, mut updates)) = next.take() {
             // Different profiles can have different privileges. Recompute on each
             // pass so target switches keep reviewer isolation accurate.
             let separate_reviewer = orchestrator_target != target;
@@ -4293,22 +4517,38 @@ fn spawn_task(
             let mut check_prefix = String::new();
             let mut check_header_done = false;
             let mut resolved_verdict: Option<FailureVerdict> = None;
+            let mut reported_tokens = None;
             let result = async {
-                anyhow::ensure!(
-                    installed(&s, pass_target).is_ok_and(|now| now.as_ref() == pass_launcher),
-                    "Agent changed or became unavailable. Check the selection and retry."
-                );
-                let (idle_paused, restart_rx, pinned_agent) = {
+                let (idle_paused, mut restart_rx, pinned_agent, team_session) = {
                     let runs = s.chat_runs.lock();
                     match runs.get(&key) {
                         Some(run) => (
                             Some(run.idle_paused.subscribe()),
                             Some(run.restart_signal.subscribe()),
                             run.pinned_agent(),
+                            task_id.filter(|_| !is_check).map(|_| run.team.session),
                         ),
-                        None => (None, None, false),
+                        None => (None, None, false, None),
                     }
                 };
+                // Queue before loading history or resolving the provider. A
+                // launcher may be disabled or replaced while memory is low.
+                let workload = ace_protocol::Workload::Chat { chat_id: id, task_id, message_id: message };
+                let permit = tokio::select! {
+                    biased;
+                    _ = &mut rx => return Ok(ReplyStatus::Stopped),
+                    Some(()) = updates.recv(), if !cli::supports_steering(pass_target) => return Ok(ReplyStatus::Stopped),
+                    _ = async {
+                        if let Some(signal) = &mut restart_rx {
+                            let _ = signal.wait_for(|&restart| restart).await;
+                        }
+                    } => return Ok(ReplyStatus::Stopped),
+                    permit = ace_agents::memory::Permit::acquire(workload) => permit,
+                };
+                anyhow::ensure!(
+                    installed(&s, pass_target).is_ok_and(|now| now.as_ref() == pass_launcher),
+                    "Agent changed or became unavailable. Check the selection and retry."
+                );
                 prompt = match kind {
                     PassKind::Check { prompt: p, .. } | PassKind::Continuation { prompt: p } => p,
                     PassKind::Initial => {
@@ -4391,6 +4631,7 @@ fn spawn_task(
                     None
                 };
                 cli::run(
+                    permit,
                     cli::Session {
                         port: s.port,
                         permissions: if is_check && separate_reviewer {
@@ -4404,6 +4645,7 @@ fn spawn_task(
                         },
                         context: id,
                         task: task_id,
+                        team_session,
                         updates,
                         idle_paused,
                         fallback_target: voice_target.is_some().then(|| pass_target.clone()),
@@ -4426,6 +4668,10 @@ fn spawn_task(
                             .ok_or_else(|| anyhow::anyhow!("Task stopped"))?;
                         let mut response = None;
                         let text = match event {
+                            cli::Output::Tokens(total) => {
+                                reported_tokens = u32::try_from(total).ok();
+                                return Ok(());
+                            }
                             cli::Output::Response(separator) => {
                                 if task_id.is_some() && run.message == message && offset > 0 {
                                     let snapshot = activity_history.response(offset);
@@ -4634,11 +4880,25 @@ fn spawn_task(
                 .await
             }
             .await;
+            // Statistics are best-effort and must never fail a chat turn.
+            if let Some(total) = reported_tokens
+                && let Err(e) =
+                    s.store
+                        .record_chat_tokens(message, &pass_target.provider, total.into())
+            {
+                tracing::warn!("Could not save chat token count: {e}");
+            }
+            // An OOM can surface as an abrupt transport close with a partial
+            // reply. Neither provider fallback nor failure checks should retry it.
+            let exhausted = result.as_ref().is_err_and(|e| {
+                e.is::<ace_agents::memory::Exhausted>()
+                    || ace_agents::memory::memory_error(&e.to_string())
+            });
             let (mut status, mut error) = match result {
                 Ok(status) => (status, None),
                 Err(e) => (ReplyStatus::Failed, Some(e.to_string())),
             };
-            let limit_info = if status == ReplyStatus::Failed {
+            let limit_info = if status == ReplyStatus::Failed && !exhausted {
                 let info = limits::classify_limit_error(
                     error.as_deref(),
                     (!reply_buf.is_empty()).then_some(reply_buf.as_str()),
@@ -4724,6 +4984,7 @@ fn spawn_task(
                     // A one-shot CLI has been cancelled and reaped, a live worker is
                     // switching targets, or a turn ended before acknowledging new input.
                     if run.cancel.is_some()
+                        && !exhausted
                         && (!cli::supports_steering(pass_target)
                             || replacement.target != *pass_target
                             || status == ReplyStatus::Completed)
@@ -4751,6 +5012,7 @@ fn spawn_task(
                         .cancel_for_task(id, Uuid::nil(), "Main chat pass ended.");
                 }
                 run.invalidate_consultations();
+                run.team = Default::default();
                 if let Some(latest) = latest_adjustment.take() {
                     latest_request_text = latest.text;
                     latest_history_before = latest.history_before;
@@ -5017,6 +5279,55 @@ fn spawn_task(
                     status = ReplyStatus::Failed;
                     error =
                         Some("Agent exited without an answer. Check its login and model.".into());
+                }
+                // Only the original, successfully completed worker can release
+                // its follow-up. Earlier text cannot answer a later decision.
+                if let Some(mut queued) = run.follow_up.take() {
+                    let reason = if status != ReplyStatus::Completed || is_failure_check {
+                        "Update skipped because the task stopped or failed."
+                    } else if next.is_some() {
+                        "Update skipped because the review returned the task for more work."
+                    } else if needs_user_response(&reply_buf)
+                        || (reply_truncated
+                            && !s
+                                .store
+                                .reply_tail(message)
+                                .is_ok_and(|tail| !needs_user_response(&tail)))
+                        || (has_ace_ui
+                            && (reply_truncated
+                                || extract_ace_ui_blocks(&reply_buf).iter().any(|card| {
+                                    matches!(
+                                        card["kind"].as_str(),
+                                        Some("decision" | "clarify" | "loop_launch")
+                                    ) || card_requires_approval(card)
+                                })))
+                    {
+                        "Update skipped. Review the task’s question before sending it again."
+                    } else if current_chat.as_ref().is_none_or(|c| {
+                        c.archived
+                            || c.target != queued.orchestrator_target
+                            || (!run.dynamic_target
+                                && !run.pinned_agent()
+                                && c.effective_subagent_target() != &queued.target)
+                            || (queued.assume_intent
+                                && !c.assumed_intent.as_ref().is_some_and(|a| a.enabled))
+                    }) {
+                        "Update skipped because the task settings changed."
+                    } else if let Err(e) = s.store.start_queued_turn(message, queued.reply) {
+                        tracing::error!("Cannot start queued update: {e}");
+                        "Could not start the queued update. Check the task before retrying."
+                    } else {
+                        let (schedule, cancelled) = (run.schedule, run.countdown_cancelled);
+                        queued.parallel_context = latest_parallel_context;
+                        announce_pass(&s, id, &queued, message, ReplyStatus::Completed, is_check);
+                        start_task(&s, id, dir, queued, &mut runs, schedule, cancelled);
+                        return;
+                    };
+                    // A later user instruction must also suppress any automatic
+                    // countdown the earlier answer might otherwise start.
+                    run.countdown_cancelled = true;
+                    skip_follow_up(&s, id, &queued, reason);
+                    run.request.send_modify(|_| {});
                 }
                 if !is_check
                     && status == ReplyStatus::Completed
@@ -5607,6 +5918,7 @@ fn spawn_task(
                 && installed(&s, &orchestrator_target)
                     .is_ok_and(|now| now == orchestrator_launcher);
             let failure_check = !normal_check
+                && !exhausted
                 && next.is_none()
                 && !is_check
                 && status == ReplyStatus::Failed
@@ -5766,7 +6078,7 @@ fn spawn_task(
                     needs_input,
                     final_verdict,
                 ) {
-                    tracing::error!("Cannot finish turn: {e}");
+                    tracing::error!(%id, message_id = message, "Cannot save turn outcome: {e}");
                 }
                 if runs.remove(&key).is_some_and(|run| run.schedule.is_some()) {
                     schedules::changed(&s);
@@ -6113,6 +6425,17 @@ mod tests {
                         .unwrap();
                 // The fixture receives the entire prompt as a single positional argument.
                 let script = r#"case "$1" in
+                    *"queue gate"*"ACE failure check:"*) echo "Confirmed failure." ;;
+                    *"queue gate"*)
+                        echo "waiting for gate"
+                        i=0
+                        while [ ! -f release ] && [ "$i" -lt 300 ]; do sleep .02; i=$((i+1)); done
+                        test -f release || exit 1
+                        case "$1" in
+                            *"ask first") printf '```ace-ui\n{"kind":"decision","title":"Install?","requires_approval":true,"options":[{"name":"Install"},{"name":"Skip"}]}\n```\n' ;;
+                            *"fail") exit 1 ;;
+                            *) echo "unexpected follow-up" ;;
+                        esac ;;
                     *"Do not install"*|*"separate work"*) echo "Understood." ;;
                     *"main ACE chat"*"Prepare proposal"*)
                         printf '%s\n' "$1" | sed -n 's/.*\(\[\[ACE_DELEGATE_[a-f0-9]*\]\]\).*/\1/p' ;;
@@ -7619,6 +7942,94 @@ esac
             assert_eq!(check_msg.text.trim(), "gated-check:model-a");
             assert_eq!(check_msg.target, gated);
             assert_eq!(find(&f.state, f.chat.id).unwrap().target, alt);
+        }
+
+        #[tokio::test]
+        async fn queued_updates_never_replace_a_worker_or_answer_a_later_approval() {
+            for outcome in ["stop", "fail", "ask first"] {
+                let f = Fixture::new().await;
+                let db = &f.state.store;
+                db.set_completion_check(f.chat.id, false).unwrap();
+                let active = f
+                    .submit(&format!("new task queue gate {outcome}"), Uuid::new_v4())
+                    .unwrap();
+                f.wait_for(|h| h[1].text.contains("waiting for gate")).await;
+                let message = active["message_id"].as_i64().unwrap();
+                let rejected = f.submit("Use blue instead", Uuid::new_v4()).unwrap_err();
+                assert_eq!(rejected.1.0["can_queue"], true);
+                let queue = |request_id: Uuid, after: i64| {
+                    let body = json!({
+                        "provider":"custom", "launcher":"fixture", "text":"Use blue instead",
+                        "task_id":active["task_id"], "request_id":request_id, "queue_after_message_id":after
+                    });
+                    send(
+                        State(f.state.clone()),
+                        Path(f.chat.id),
+                        Json(serde_json::from_value(body).unwrap()),
+                    )
+                };
+                assert_eq!(
+                    queue(Uuid::new_v4(), message + 1).await.unwrap_err().0,
+                    StatusCode::CONFLICT
+                );
+                let request = Uuid::new_v4();
+                let saved = queue(request, message).await.unwrap().0;
+                assert_eq!(saved["queued"], true);
+                assert_eq!(
+                    queue(request, message).await.unwrap().0["message_id"],
+                    saved["message_id"]
+                );
+                assert_eq!(
+                    queue(Uuid::new_v4(), message).await.unwrap_err().0,
+                    StatusCode::CONFLICT
+                );
+                let mut pending = std::pin::pin!(wait_for_request(&f.state, f.chat.id, request));
+                assert!(futures_util::poll!(&mut pending).is_pending());
+                assert_eq!(
+                    db.chat(f.chat.id).unwrap().unwrap().active_messages,
+                    [message]
+                );
+                if outcome == "stop" {
+                    f.stop(message, false).await.unwrap();
+                } else {
+                    std::fs::write(PathBuf::from(&f.chat.workspace_path).join("release"), "")
+                        .unwrap();
+                }
+                tokio::time::timeout(Duration::from_secs(5), &mut pending)
+                    .await
+                    .unwrap();
+                let h = f
+                    .wait_for(|h| h.iter().all(|m| m.status != ReplyStatus::Running))
+                    .await;
+                // The original run can still get its own failure review.
+                assert_eq!(h.len(), if outcome == "fail" { 5 } else { 4 }, "{outcome}");
+                let last_pass = if outcome == "fail" {
+                    assert_eq!(h[4].role, "check");
+                    h[4].id
+                } else {
+                    message
+                };
+                assert_eq!(h[3].status, ReplyStatus::Skipped);
+                assert!(h[3].text.is_empty());
+                assert_eq!(h[1].needs_input, outcome == "ask first");
+                if outcome == "ask first" {
+                    let approval = db
+                        .card_reply(f.chat.id, message, h[1].task_id)
+                        .unwrap()
+                        .unwrap();
+                    assert!(approval.1);
+                    assert!(!db.chat(f.chat.id).unwrap().unwrap().pending_inputs[0].superseded);
+                }
+                assert_eq!(
+                    db.context_tasks(f.chat.id, None, None, 10).unwrap()[0].id,
+                    last_pass
+                );
+                assert!(
+                    !db.task_context(f.chat.id, h[1].task_id)
+                        .unwrap()
+                        .contains("Use blue instead")
+                );
+            }
         }
 
         #[tokio::test]
@@ -10558,6 +10969,8 @@ esac"#;
                         checking: false,
                         consulting: false,
                         waiting_approval: None,
+                        routing_question: None,
+                        team: Default::default(),
                         #[cfg(unix)]
                         browser: None,
                         target: orch_target.clone(),
@@ -10576,6 +10989,7 @@ esac"#;
                         updates: upd_tx,
                         pending: None,
                         in_flight: None,
+                        follow_up: None,
                     },
                 );
                 let main_task = Task {
@@ -11010,6 +11424,10 @@ esac"#;
                 "The agent stopped before accepting this adjustment.",
                 "HTTP 401 Unauthorized: invalid credentials",
                 "Pinned scheduled turns cannot override the agent.",
+                "Codex: out of memory after command timeout",
+                "Agent exited (1). java.lang.OutOfMemoryError",
+                "Agent memory limit exceeded (128 MiB).",
+                "Agent exited (1). Cannot allocate memory",
             ] {
                 assert!(
                     !should_check_failure(Some(err), false),
@@ -11606,10 +12024,27 @@ async fn stop(
     Json(req): Json<Stop>,
 ) -> Result<StatusCode, Error> {
     let mut runs = s.chat_runs.lock();
+    if req.queued_only {
+        let run = runs
+            .iter_mut()
+            .find_map(|((chat, _), run)| {
+                (*chat == id
+                    && run
+                        .follow_up
+                        .as_ref()
+                        .is_some_and(|q| q.reply == req.message_id))
+                .then_some(run)
+            })
+            .ok_or_else(|| err(StatusCode::CONFLICT, "This update is no longer queued."))?;
+        let queued = run.follow_up.take().unwrap();
+        skip_follow_up(&s, id, &queued, "Queued update cancelled.");
+        run.request.send_modify(|_| {});
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let active = runs
         .iter_mut()
         .find(|((chat, _), run)| *chat == id && run.message == req.message_id);
-    if req.queued_only || active.is_none() && req.active_only {
+    if active.is_none() && req.active_only {
         return Err(err(StatusCode::CONFLICT, "That task is no longer running"));
     }
     let mut stopped_key = None;

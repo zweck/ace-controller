@@ -33,6 +33,10 @@ Ask for a performance review, a keyboard audit and release notes in the same cha
   <img src="docs/screenshots/mobile-chat.png" width="31%" alt="Assumed Intent recommending a short changelog with a countdown and cancel control">
 </p>
 
+## Dictate a message
+
+Tap the mic and speak English. The Linux and Mac packages include **Parakeet**. Android and supported browsers send audio to your computer over Direct, HTTPS or localhost and automatically fall back to on-device Whisper if needed. [Voice and dictation](docs/guide.md#voice-and-dictation)
+
 ## Bring your favourite harness
 
 ACE supports the major coding harnesses through their own CLIs. Sign in on the host, then switch agents mid-chat without repeating the brief.
@@ -97,7 +101,7 @@ cargo build --locked --profile release-min --bin ace
 ./target/release-min/ace daemon --workspace "$PWD"
 ```
 
-Open [the dashboard](http://127.0.0.1:7070/). For a Linux walkthrough without an AI account, build **ACE Practice** with `deploy/package.sh --practice` and follow the [practice guide](docs/practice.md).
+Open [the dashboard](http://127.0.0.1:7070/). For the full host package with Parakeet, run [deploy/package.sh](docs/releases.md). For a Linux walkthrough without an AI account, build **ACE Practice** with `deploy/package.sh --practice` and follow the [practice guide](docs/practice.md).
 
 ## Security
 
@@ -105,6 +109,8 @@ ACE runs on a trusted single-user computer, trusts loopback (`127.0.0.1:7070`) w
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
+ACE is source-available under the [MIT + No Capture License (MITNC-1.1)](LICENSE). Bundled third-party components retain their own licenses.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
 
 [Host setup](deploy/START.md) · [Agent commands](docs/guide.md#agent-commands) · [Provider examples](deploy/providers.example.json) · [Build and test](docs/development.md) · [Release pipeline](docs/releases.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)

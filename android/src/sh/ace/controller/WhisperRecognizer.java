@@ -8,6 +8,7 @@ import android.media.MediaRecorder;
 import android.os.Handler;
 import android.os.Looper;
 import android.speech.SpeechRecognizer;
+import android.util.Base64;
 import android.util.Log;
 
 import java.io.IOException;
@@ -17,6 +18,8 @@ import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -78,8 +81,9 @@ final class WhisperRecognizer {
     interface Listener {
         void onRms(int sessionId, float normalizedRms);
         void onPartial(int sessionId, String text);
-        void onSegment(int sessionId, String text);
-        void onResult(int sessionId, String text, int errorCode);
+        void onHostAudio(int sessionId, int job, String pcm16);
+        void onSegment(int sessionId, String text, float seconds);
+        void onResult(int sessionId, String text, int errorCode, float seconds);
     }
 
     private final Context appContext;
@@ -224,20 +228,20 @@ final class WhisperRecognizer {
         }
     }
 
-    synchronized void start(int sessionId, boolean draft, Listener listener) {
+    synchronized void start(int sessionId, boolean draft, boolean host, Listener listener) {
         Thread priorThread = lastCaptureThread;
         cancel();
         if (!isAvailable(appContext)) {
-            mainHandler.post(() -> listener.onResult(sessionId, "", SpeechRecognizer.ERROR_CLIENT));
+            mainHandler.post(() -> listener.onResult(sessionId, "", SpeechRecognizer.ERROR_CLIENT, 0));
             return;
         }
         mainHandler.removeCallbacks(idleEvictTask);
         final int gen = generation.incrementAndGet();
-        CaptureSession session = new CaptureSession(gen, sessionId, draft, listener, priorThread);
+        CaptureSession session = new CaptureSession(gen, sessionId, draft, host, listener, priorThread);
         activeSession = session;
 
         // Warm the bundled model on the worker thread while audio capture starts.
-        whisperExec.execute(() -> ensureModelLoaded());
+        if (!host) whisperExec.execute(() -> ensureModelLoaded());
         session.start();
         lastCaptureThread = session.thread;
     }
@@ -247,6 +251,22 @@ final class WhisperRecognizer {
         if (session != null && session.sessionId == sessionId) {
             session.requestStop();
         }
+    }
+
+    synchronized void finishLocally(int sessionId) {
+        CaptureSession session = activeSession;
+        if (session == null || session.sessionId != sessionId) return;
+        session.hostFailed = true;
+        session.requestStop();
+        HostRequest request = session.pending;
+        if (request != null) request.complete(null);
+    }
+
+    void completeHostTranscription(int sessionId, int job, String text) {
+        CaptureSession session = activeSession;
+        if (session == null || session.sessionId != sessionId) return;
+        HostRequest request = session.pending;
+        if (request != null && request.job == job) request.complete(text);
     }
 
     synchronized void cancel() {
@@ -311,10 +331,44 @@ final class WhisperRecognizer {
         }
     }
 
+    static byte[] pcm16(float[] audio) {
+        byte[] bytes = new byte[audio.length * 2];
+        for (int i = 0; i < audio.length; i++) {
+            int value = Math.max(-32768, Math.min(32767, Math.round(audio[i] * 32768f)));
+            bytes[2 * i] = (byte) value;
+            bytes[2 * i + 1] = (byte) (value >> 8);
+        }
+        return bytes;
+    }
+
+    static final class HostRequest {
+        final int job;
+        final CountDownLatch done = new CountDownLatch(1);
+        private String result;
+
+        HostRequest(int job) { this.job = job; }
+
+        synchronized void complete(String text) {
+            if (done.getCount() == 0) return;
+            result = text;
+            done.countDown();
+        }
+
+        String await(long timeoutMs) {
+            try {
+                return done.await(timeoutMs, TimeUnit.MILLISECONDS) ? result : null;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+        }
+    }
+
     private final class CaptureSession {
         final int gen;
         final int sessionId;
         final boolean draft;
+        final boolean host;
         final Listener listener;
         final Thread priorThread;
 
@@ -322,12 +376,16 @@ final class WhisperRecognizer {
         private final AtomicBoolean cancelled = new AtomicBoolean(false);
         private final AtomicBoolean partialInFlight = new AtomicBoolean(false);
         private volatile AudioRecord recorder;
+        private volatile HostRequest pending;
+        private int nextJob;
+        private volatile boolean hostFailed;
         private Thread thread;
 
-        CaptureSession(int gen, int sessionId, boolean draft, Listener listener, Thread priorThread) {
+        CaptureSession(int gen, int sessionId, boolean draft, boolean host, Listener listener, Thread priorThread) {
             this.gen = gen;
             this.sessionId = sessionId;
             this.draft = draft;
+            this.host = host;
             this.listener = listener;
             this.priorThread = priorThread;
         }
@@ -344,6 +402,8 @@ final class WhisperRecognizer {
 
         void cancel() {
             cancelled.set(true);
+            HostRequest request = pending;
+            if (request != null) request.complete(null);
             running.set(false);
             stopRecorderQuietly();
             if (thread != null) thread.interrupt();
@@ -432,7 +492,7 @@ final class WhisperRecognizer {
             if (opened == null) {
                 Log.w(LOG_TAG, "session=" + sessionId + " AudioRecord initialization failed");
                 if (!cancelled.get() && isCurrent(gen)) {
-                    mainHandler.post(() -> listener.onResult(sessionId, "", SpeechRecognizer.ERROR_AUDIO));
+                    mainHandler.post(() -> listener.onResult(sessionId, "", SpeechRecognizer.ERROR_AUDIO, 0));
                 }
                 return;
             }
@@ -444,7 +504,7 @@ final class WhisperRecognizer {
                 recorder = null;
                 Log.w(LOG_TAG, "session=" + sessionId + " AudioRecord startRecording failed (source=" + activeSource + ")");
                 if (!cancelled.get() && isCurrent(gen)) {
-                    mainHandler.post(() -> listener.onResult(sessionId, "", SpeechRecognizer.ERROR_AUDIO));
+                    mainHandler.post(() -> listener.onResult(sessionId, "", SpeechRecognizer.ERROR_AUDIO, 0));
                 }
                 return;
             }
@@ -592,7 +652,7 @@ final class WhisperRecognizer {
                                 fallbackFrames.clear();
                                 fallbackSamples = 0;
                                 submitSegmentDecode(snap);
-                            } else {
+                            } else if (!host) {
                                 long now = System.currentTimeMillis();
                                 if (segmentLen >= MIN_SPEECH_SAMPLES
                                         && now - lastPartialAt >= PARTIAL_INTERVAL_MS
@@ -608,16 +668,7 @@ final class WhisperRecognizer {
                             if (vad.silenceMs >= TURN_ENDPOINT_MS || segmentLen >= MAX_SEGMENT_SAMPLES) {
                                 break;
                             }
-                            long now = System.currentTimeMillis();
-                            if (segmentLen >= MIN_SPEECH_SAMPLES
-                                    && now - lastPartialAt >= PARTIAL_INTERVAL_MS
-                                    && segmentLen - lastPartialSamples >= PARTIAL_MIN_NEW_SAMPLES
-                                    && partialInFlight.compareAndSet(false, true)) {
-                                lastPartialSamples = segmentLen;
-                                lastPartialAt = now;
-                                final float[] snap = normalizeForWhisper(Arrays.copyOf(segment, segmentLen));
-                                submitPartialDecode(snap);
-                            }
+                            // Hands-free turns use only the final result.
                         }
                     } else if (!draft && vad.idleMs >= TURN_NO_SPEECH_MS) {
                         endError = SpeechRecognizer.ERROR_SPEECH_TIMEOUT;
@@ -675,16 +726,11 @@ final class WhisperRecognizer {
                 int err = finalErr;
                 long decodeMs = 0;
                 if (finalAudio != null) {
-                    long handle = ensureModelLoaded();
-                    if (handle == 0) {
-                        err = SpeechRecognizer.ERROR_CLIENT;
-                    } else {
-                        long t0 = System.currentTimeMillis();
-                        String raw = nativeTranscribe(handle, finalAudio, finalAudio.length, numThreads, false);
-                        decodeMs = System.currentTimeMillis() - t0;
-                        text = raw != null ? raw.trim() : "";
-                        err = 0;
-                    }
+                    long t0 = System.currentTimeMillis();
+                    String raw = decode(finalAudio);
+                    decodeMs = System.currentTimeMillis() - t0;
+                    text = raw != null ? raw.trim() : "";
+                    if (raw == null) err = SpeechRecognizer.ERROR_CLIENT;
                 }
                 Log.i(LOG_TAG, String.format(
                         Locale.US,
@@ -704,10 +750,36 @@ final class WhisperRecognizer {
                 final int deliveredErr = err;
                 mainHandler.post(() -> {
                     if (!cancelled.get() && isCurrent(gen)) {
-                        listener.onResult(sessionId, delivered, deliveredErr);
+                        listener.onResult(sessionId, delivered, deliveredErr,
+                                finalAudio == null ? 0f : (float) finalAudio.length / SAMPLE_RATE);
                     }
                 });
             });
+        }
+
+        // Runs only on the serial decoder executor. Capture continues through
+        // a pause, and a failed request reuses this exact clip for local JNI.
+        private String decode(float[] audio) {
+            if (host && !hostFailed) {
+                HostRequest request = new HostRequest(++nextJob);
+                pending = request;
+                if (cancelled.get() || !isCurrent(gen)) return null;
+                if (hostFailed) request.complete(null);
+                String encoded = Base64.encodeToString(pcm16(audio), Base64.NO_WRAP);
+                mainHandler.post(() -> {
+                    if (!hostFailed && pending == request && !cancelled.get() && isCurrent(gen)) {
+                        listener.onHostAudio(sessionId, request.job, encoded);
+                    }
+                });
+                String result = request.await(8500);
+                pending = null;
+                if (result != null) return result;
+                hostFailed = true;
+            }
+            if (cancelled.get() || !isCurrent(gen)) return null;
+            long handle = ensureModelLoaded();
+            if (handle == 0) return null;
+            return nativeTranscribe(handle, audio, audio.length, numThreads, false);
         }
 
         private void submitPartialDecode(final float[] snap) {
@@ -734,14 +806,12 @@ final class WhisperRecognizer {
         private void submitSegmentDecode(final float[] snap) {
             whisperExec.execute(() -> {
                 if (cancelled.get() || !isCurrent(gen)) return;
-                long handle = ensureModelLoaded();
-                if (handle == 0) return;
-                String raw = nativeTranscribe(handle, snap, snap.length, numThreads, false);
+                String raw = decode(snap);
                 String text = raw != null ? raw.trim() : "";
                 if (!text.isEmpty() && !cancelled.get() && isCurrent(gen)) {
                     mainHandler.post(() -> {
                         if (!cancelled.get() && isCurrent(gen)) {
-                            listener.onSegment(sessionId, text);
+                            listener.onSegment(sessionId, text, (float) snap.length / SAMPLE_RATE);
                         }
                     });
                 }

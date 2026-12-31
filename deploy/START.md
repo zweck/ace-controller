@@ -46,6 +46,8 @@ ACE follows your device’s light or dark appearance. The top gear opens **Setti
 
 Independent requests start immediately. The chip in the top bar lists running subagents. Tap it to view a request, **Adjust**, **Stop**, or **Start a separate task**. Use **Follow up** under an earlier answer to continue that task. Built-in Codex in **Workspace only**, **Don’t ask** or **Auto-review** accepts live corrections. For other modes and providers ACE asks before restarting a running task. Concurrent tasks share the workspace, so use separate worktrees for overlapping edits.
 
+Tap the microphone to dictate in English. ACE includes Parakeet and transcribes on your computer automatically over Direct, HTTPS and localhost. Android and supported browsers fall back to Whisper on the device if the host is unavailable. To keep audio on this device, choose **Whisper Tiny** under **Hosts → current host → Voice & Speech**. ACE respects saved choices.
+
 Mic dictation keeps your line breaks. Tap the mic again to review, or tap Send to finish and send. ACE tells the agent when a message contains speech so it can account for possible transcription errors. Voice Mode still sends automatically when you pause.
 
 New installations prefer **Emma** (`bf_emma`), a British English female voice, when a local Kokoro server is available on port 8880. Otherwise ACE requests an English female voice from the device where available. Installed voices vary. Select **Hosts → current host → Voice & Speech** to detect local servers, choose Qwen3-TTS or save another speaker. Saved choices take precedence.

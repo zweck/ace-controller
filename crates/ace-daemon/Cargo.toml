@@ -3,7 +3,7 @@ name = "ace-daemon"
 description = "Host daemon, embedded web UI, Direct TLS, and WebRTC server for ACE Controller"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 default-run = "ace-daemon"
 

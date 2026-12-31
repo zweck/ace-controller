@@ -3,7 +3,7 @@ name = "ace-loops"
 description = "Perpetual verification loops and repository memory engine for ACE Controller"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 
 [dependencies]

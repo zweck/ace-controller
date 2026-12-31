@@ -128,6 +128,7 @@ impl ModelCache {
 
 pub struct AppState {
     pub hardware: HardwareProfile,
+    pub(crate) resources: crate::resources::Monitor,
     pub launchers: Mutex<ace_agents::chat::Launchers>,
     pub providers: Mutex<Vec<ProviderDiagnostic>>,
     pub model_cache: ModelCache,
@@ -244,6 +245,7 @@ impl AppState {
             ));
             Self {
                 hardware,
+                resources: crate::resources::Monitor::new(db_path),
                 providers,
                 launchers,
                 model_cache: ModelCache::default(),
@@ -332,6 +334,7 @@ impl AppState {
         };
         let active_agents = self.agents.active_count() + self.chat_runs.lock().len();
         ResourceTelemetry {
+            workloads: ace_agents::memory::snapshot(),
             rss_bytes,
             rss_mb: (rss_bytes as f64) / (1024.0 * 1024.0),
             ring_bytes_used,

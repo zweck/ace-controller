@@ -437,11 +437,12 @@ pub(crate) struct Call {
 impl Call {
     pub(crate) fn independent_read(&self) -> bool {
         // Keep the resume probe responsive even if every read slot is busy.
-        // Speech synthesis accepts text via POST but doesn't change settings.
+        // Speech synthesis and recognition use POST without changing settings.
         match self.method {
             MethodName::Get => self.path != "metrics",
             MethodName::Post => {
                 self.path == "voice/speak"
+                    || self.path == "voice/transcribe"
                     || self.path.ends_with("/frame")
                     || self.path.ends_with("/linked-file/asset")
             }
@@ -454,8 +455,10 @@ impl Call {
     /// navigation and message loads always have spare capacity.
     pub(crate) fn is_heavy(&self) -> bool {
         self.path.starts_with("media?")
+            || self.path.split('?').next() == Some("stats")
             || self.path.starts_with("providers/")
             || self.path == "voice/speak"
+            || self.path == "voice/transcribe"
             || self.path.starts_with("voice/whisper-model")
             || self.path.starts_with("folders?")
             || self.path.ends_with("/linked-file/asset")
@@ -573,6 +576,7 @@ async fn drive(
         chats::routes()
             .merge(crate::terminals::routes())
             .merge(crate::media::routes())
+            .merge(crate::server::transcription_routes())
     }
     .layer(Extension(access.clone()))
     .with_state(state.clone());

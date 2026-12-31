@@ -9,7 +9,8 @@ module.exports = async function delivery({ admin, origin, api, browser, watch, l
   const issue = async () => (await api("pwa/link", { method: "POST", headers: { Origin: admin } })).json();
   const devicesList = async () => (await api("devices")).json();
   const paths = readFileSync(join(__dirname, "../launcher/assets.txt"), "utf8").trim().split("\n");
-  const expected = Object.fromEntries(paths.map(path => ["/" + path, readFileSync(join(__dirname, "../web", path))]));
+  const expected = { "/ACE.LICENSE": readFileSync(join(__dirname, "../LICENSE")) };
+  for (const path of paths) expected["/" + path] = readFileSync(join(__dirname, "../web", path));
   const shell = ["/", "/boot.js", "/web-link.js", "/peer.js", "/sw.js"];
   let shellBytes = 0;
   for (const path of shell) {
@@ -107,7 +108,7 @@ module.exports = async function delivery({ admin, origin, api, browser, watch, l
     assert.equal(hash(Buffer.from(files[path], "base64")), hash(data), path);
     bytes += data.length;
   }
-  console.log("PASS", paths.length, "individual file hashes,", bytes, "raw bytes,", stored.text.length, "wire JSON bytes, SHA-256", hash(stored.text));
+  console.log("PASS", Object.keys(expected).length, "individual file hashes,", bytes, "raw bytes,", stored.text.length, "wire JSON bytes, SHA-256", hash(stored.text));
   const cdp = await browser.newCDPSession(page);
   const app = await cdp.send("Page.getAppManifest");
   assert.deepEqual(app.errors, []);

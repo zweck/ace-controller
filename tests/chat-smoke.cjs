@@ -602,11 +602,26 @@ async function test() {
       }
     };
   });
+  const dictationStatus = pg.locator("#dictationStatus");
+  const savedNewDraft = () => pg.evaluate(() => localStorage.getItem("ace.draft.new." + localStorage.getItem("ace.workspace")));
+  await pg.click("#prismStage");
+  await pg.waitForFunction(() => window.__rec?.continuous === false);
+  await pg.evaluate(() => window.__rec.emit(["tentative command", false]));
+  assert.equal(await pg.innerText("#transcriptText"), "Listening for an ACE command…");
+  await pg.click("#prismStage");
+  assert.equal(await pg.getAttribute("#transcript", "data-open"), "false");
   await pg.click("#voiceToggleBtn");
   await pg.waitForFunction(() => window.__rec?.continuous);
-  assert.equal(await pg.getAttribute("#draft", "placeholder"), "Listening…");
+  await pg.click("#send"); // Silence must not submit an empty message.
+  assert.ok(await dictationStatus.isHidden());
+  assert.ok(await pg.isDisabled("#send"));
+  await pg.click("#voiceToggleBtn");
+  await pg.waitForFunction(() => window.__rec?.continuous);
+  assert.ok(await dictationStatus.isVisible());
+  assert.equal(await dictationStatus.innerText(), "Listening…");
   await pg.evaluate(() => window.__rec.emit(["first", true], ["se", false]));
-  assert.equal(await pg.inputValue("#draft"), "first se");
+  assert.equal(await pg.inputValue("#draft"), "");
+  assert.ok(await pg.isEnabled("#send"));
   assert.equal(await pg.getAttribute("#notice", "data-open"), "false");
   await pg.evaluate(() => {
     const rec = window.__oldRec = window.__rec;
@@ -619,24 +634,29 @@ async function test() {
     window.__oldRec.emit(["stale", true], ["stale", true], ["stale", true]);
     window.__rec.emit(["last words", false]);
   });
-  assert.equal(await pg.inputValue("#draft"), "first second last words");
+  assert.equal(await pg.inputValue("#draft"), "");
+  assert.equal(await dictationStatus.innerText(), "Listening…");
+  assert.equal(await savedNewDraft(), null);
   assert.ok(await pg.isEnabled("#send"));
   await pg.click("#voiceToggleBtn");
+  assert.ok(await dictationStatus.isHidden());
   assert.equal(await pg.inputValue("#draft"), "first second last words");
   assert.ok(await pg.isEnabled("#send"));
   await pg.fill("#draft", "First paragraph\n\n  ");
   await pg.click("#voiceToggleBtn");
   await pg.evaluate(() => window.__rec.emit(["Second paragraph", true]));
+  assert.equal(await pg.inputValue("#draft"), "First paragraph\n\n  ");
   await pg.click("#voiceToggleBtn");
   assert.equal(await pg.inputValue("#draft"), "First paragraph\n\n  Second paragraph");
 
-  // An edit to provisional text must survive even if a late result arrives.
+  // A manual edit takes precedence over the hidden hypothesis and a late final.
   await pg.click("#voiceToggleBtn");
   await pg.evaluate(() => window.__rec.emit(["notesx", false]));
   await pg.focus("#draft");
-  await pg.keyboard.press("Backspace");
+  await pg.keyboard.insertText(" notes");
   await pg.evaluate(() => window.__rec.emit(["stale correction", true]));
   assert.equal(await pg.inputValue("#draft"), "First paragraph\n\n  Second paragraph notes");
+  assert.ok(await dictationStatus.isHidden());
   assert.equal(await pg.getAttribute("#voiceToggleBtn", "aria-label"), "Dictate message");
   await pg.fill("#draft", "First paragraph\n\n  Second paragraph");
 
@@ -671,7 +691,7 @@ async function test() {
   });
   await pg.click("#voiceToggleBtn");
   await pg.click("#voiceToggleBtn");
-  await pg.waitForFunction(() => !document.querySelector("#voiceToggleBtn").classList.contains("active"));
+  await dictationStatus.waitFor({ state: "hidden" });
   assert.equal(await pg.inputValue("#draft"), "First paragraph\n\n  Second paragraph kept");
   await pg.evaluate(() => { window.AceNative = window.__native; });
 
@@ -692,7 +712,7 @@ async function test() {
   await pg.waitForFunction(() => !document.querySelector("#voiceToggleBtn").style.getPropertyValue("--mic-level"));
   assert.equal(await pg.getAttribute("#voiceToggleBtn", "aria-label"), "Finish dictation");
   await pg.evaluate(() => window.__aceNativePartial("off", window.__request.id));
-  assert.equal(await pg.inputValue("#draft"), "status off");
+  assert.equal(await pg.inputValue("#draft"), "status");
   await pg.evaluate(() => {
     const { id } = window.__request;
     window.__aceNativeSegment("of", id);
@@ -702,12 +722,18 @@ async function test() {
   await pg.evaluate(() => window.__aceNativeResult("this", window.__request.id, 0));
   await pg.waitForFunction(() => window.__listenStarts === 3);
   await pg.evaluate(() => window.__aceNativePartial("pro", window.__request.id));
-  assert.equal(await pg.inputValue("#draft"), "status of this pro");
+  assert.equal(await pg.inputValue("#draft"), "status");
+  assert.equal(await savedNewDraft(), "status");
+  assert.equal(await dictationStatus.innerText(), "Listening…");
   assert.equal(await pg.getAttribute("#notice", "data-open"), "false");
   if (process.env.ACE_CONTROL_SHOTS)
     await pg.screenshot({ path: process.env.ACE_CONTROL_SHOTS + "/dictation.png" });
   assert.ok(await pg.isEnabled("#send"));
   await pg.click("#voiceToggleBtn");
+  assert.equal(await dictationStatus.innerText(), "Transcribing…");
+  assert.ok(await pg.isDisabled("#voiceToggleBtn"));
+  assert.equal(await pg.getAttribute("#prismStatusBadge", "data-state"), "transcribing");
+  assert.equal(await pg.inputValue("#draft"), "status");
   assert.equal(await pg.getAttribute("#notice", "data-open"), "false");
   await pg.evaluate(() => window.__aceNativeRms(10, window.__stopped));
   assert.equal(await micLevel(), 0);
@@ -716,21 +742,26 @@ async function test() {
     window.__aceNativeResult("late", window.__stopped, 0);
   });
   assert.equal(await pg.inputValue("#draft"), "status of this project");
+  assert.ok(await dictationStatus.isHidden());
+  assert.ok(await pg.isEnabled("#voiceToggleBtn"));
   assert.ok(await pg.isEnabled("#send"));
   // Permission errors stop. Hiding the app during a silence retry must not
   // reopen the microphone or lose the draft on return.
   await pg.click("#voiceToggleBtn");
   await pg.evaluate(() => window.__aceNativeResult("", window.__request.id, 9));
+  assert.ok(await dictationStatus.isHidden());
   assert.ok(await pg.isEnabled("#send"));
   assert.match(await pg.innerText("#notice"), /microphone access/);
   await pg.click("#voiceToggleBtn");
   const starts = await pg.evaluate(() => {
+    window.__aceNativePartial("rejected guess", window.__request.id);
     window.__aceNativeResult("", window.__request.id, 7);
     window.dispatchEvent(new Event("pagehide"));
     return window.__listenStarts;
   });
   await pg.waitForTimeout(350);
   assert.equal(await pg.evaluate(() => window.__listenStarts), starts);
+  assert.ok(await dictationStatus.isHidden());
   assert.equal(await pg.inputValue("#draft"), "status of this project");
   assert.ok(await pg.isEnabled("#send"));
   assert.equal((await (await fetch(host + "/api/chats")).json()).length, 0);
@@ -993,6 +1024,8 @@ async function test() {
       document.querySelector("#voiceModeBtn").getAttribute("aria-pressed") === "true",
   );
   await pg.waitForSelector('#voiceModeBar[data-phase="thinking"]');
+  const muteButton = pg.locator("#voiceModeMute");
+  const muteTarget = await muteButton.boundingBox();
   await pg.waitForFunction(() => window.__notes.length >= 2);
   assert.deepEqual(await pg.evaluate(() => window.__notes.map(n => n.phase)), ["thinking", "thinking"]);
   assert.ok(await pg.evaluate(() => window.__notes[1].when > window.__notes[0].when));
@@ -1007,6 +1040,7 @@ async function test() {
   // Pause TTS mid-stream; let the second chunk + code block finish streaming while paused
   assert.doesNotMatch(await pg.evaluate(() => window.__spoken.join(" ")), /ace[- ]controller skill/i);
   assert.equal(await pg.isVisible("#voiceModePause"), true);
+  assert.deepEqual(await muteButton.boundingBox(), muteTarget);
   await pg.click("#voiceModePause");
   await pg.waitForFunction(
     () =>
@@ -1016,6 +1050,7 @@ async function test() {
   // Wait for agent turn to finish streaming while speech stays paused
   await pg.waitForFunction(() => document.querySelector("#stop").hidden);
   assert.equal(await pg.evaluate(() => document.querySelector("#voiceModeBar").dataset.phase), "paused");
+  assert.deepEqual(await muteButton.boundingBox(), muteTarget);
   assert.equal(
     await pg.evaluate(() => window.__spoken.some((s) => s.includes("Second sentence completes"))),
     false,
@@ -1066,6 +1101,7 @@ async function test() {
       document.querySelector("#voiceModeTuneLabel").textContent.includes("1.25") &&
       Math.abs(window.__speechRate - 1.25) < 0.01,
   );
+  assert.deepEqual(await muteButton.boundingBox(), muteTarget);
   await pg.click("#voiceModeClose");
   await pg.waitForFunction(
     () =>
@@ -1604,8 +1640,10 @@ async function test() {
   await pg.fill("#draft", "test microphone\n\n");
   await pg.click("#voiceToggleBtn");
   await pg.evaluate(() => window.__aceNativePartial("while work", window.__request.id));
-  assert.equal(await pg.inputValue("#draft"), "test microphone\n\nwhile work");
+  assert.equal(await pg.inputValue("#draft"), "test microphone\n\n");
   await pg.click("#send");
+  assert.equal(await dictationStatus.innerText(), "Transcribing…");
+  assert.equal(await pg.inputValue("#draft"), "test microphone\n\n");
   await pg.evaluate(() => window.__aceNativeResult("while working", window.__stopped, 0));
   await pg.waitForFunction(() => document.querySelector("#tasksButton").dataset.running === "2");
   assert.equal(await sidebarBadge.textContent(), "Working");

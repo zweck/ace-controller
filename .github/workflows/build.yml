@@ -56,10 +56,10 @@ jobs:
             sha256sum -c "$BUNDLE.tar.gz.sha256"
           fi
           tar -xzf "$BUNDLE.tar.gz"
-          test -s "$BUNDLE/LICENSE-MIT"
-          test -s "$BUNDLE/LICENSE-APACHE"
+          cmp ../../LICENSE "$BUNDLE/LICENSE"
           "./$BUNDLE/ace" --version
           if [[ $RUNNER_OS == macOS ]]; then
+            cmp ../../LICENSE "$BUNDLE/ACE.app/Contents/Resources/LICENSE"
             codesign --verify --deep --strict "$BUNDLE/ACE.app"
             test -x "$BUNDLE/ACE.app/Contents/MacOS/AceLauncher"
             HOME="$RUNNER_TEMP" ACE_DIST_DIR="$PWD" bash ../../install.sh
@@ -122,6 +122,7 @@ jobs:
         run: |
           set -euo pipefail
           unzip -p ace-controller.apk assets/ui/index.html | cmp - ../web/index.html
+          unzip -p ace-controller.apk assets/LICENSE | cmp - ../LICENSE
           sha256sum ace-controller.apk > ace-controller.apk.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

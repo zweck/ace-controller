@@ -44,6 +44,7 @@ function label(host) {
 }
 
 function page(title) {
+  $("hostResources").open = false;
   $("hostMenu").hidden = true;
   $("hostPage").hidden = false;
   $("hostTitle").textContent = title;
@@ -55,6 +56,8 @@ function page(title) {
 }
 
 export function showHostMenu() {
+  $("hostResources").open = false;
+  $("hostMenu").append($("hostResources"));
   $("hostPage").hidden = true;
   $("hostMenu").hidden = false;
   $("hostAddress").value = "";
@@ -87,6 +90,7 @@ export function openCurrentHost() {
   if (!host) return;
   page(label(host));
   $("hostSettings").hidden = false;
+  $("activeHostInfo").after($("hostResources"));
   $("activeHostAddress").textContent = host.address;
   $("hostRename").hidden = sharedWeb || (!!setup && !native) || !!host.pending;
   $("hostRename").onclick = () => edit(host);
@@ -172,4 +176,129 @@ export function configureHosts(loadSettings) {
   window.addEventListener("storage", (event) => {
     if (event.key === key && !$("hostMenu").hidden) showHostMenu();
   });
+}
+
+function resourceSize(bytes) {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) {
+    bytes /= 1024;
+    i++;
+  }
+  return Number(bytes.toFixed(i ? 1 : 0)) + " " + units[i];
+}
+
+function resourceRow(id, percent, detail, fallback = "Unavailable") {
+  const row = $(id);
+  const valid = Number.isFinite(percent) && percent >= 0 && percent <= 100;
+  const suffix = id === "resourceCpu" ? "%" : "% used";
+  row.querySelector("strong").textContent = valid ? Number(percent.toFixed(1)) + suffix : fallback;
+  row.querySelector("small").textContent = valid ? detail : "";
+  row.querySelector("i").hidden = !valid;
+  row.style.setProperty("--used", (valid ? percent : 0) + "%");
+  row.classList.toggle("resource-high", valid && percent >= 90);
+}
+
+function showResources(data) {
+  resourceRow("resourceCpu", data.cpu_percent, "Across all cores", data.cpu_pending ? "Measuring…" : "Unavailable");
+  for (const [id, capacity] of [["resourceRam", data.ram], ["resourceSwap", data.swap], ["resourceDisk", data.disk]]) {
+    const { total, available } = capacity || {};
+    if (total > 0 && Number.isFinite(available)) {
+      resourceRow(id, 100 * (1 - available / total), resourceSize(available) + " of " + resourceSize(total) + " available");
+    } else {
+      resourceRow(id, null, "", id === "resourceSwap" && total === 0 ? "Not in use" : "Unavailable");
+    }
+  }
+}
+
+// Reuse the normal heartbeat, including subprocess memory when ACE can isolate it.
+function showHostMemory(telemetry) {
+  $("resourceAce").hidden = !telemetry?.rss_bytes;
+  if (!telemetry?.rss_bytes) return;
+  $("resourceDaemon").textContent = resourceSize(telemetry.rss_bytes);
+  const workers = $("resourceWorkers");
+  const measured = telemetry.workloads?.filter(w => Number.isFinite(w.current_bytes)) || [];
+  workers.hidden = workers.previousElementSibling.hidden = !measured.length;
+  if (measured.length) workers.textContent = resourceSize(measured.reduce((sum, w) => sum + w.current_bytes, 0));
+}
+
+export function initHostResources(api) {
+  const card = $("hostResources"), meta = $("resourceMeta"), status = $("resourceStatus");
+  const metrics = $("resourceMetrics"), retry = $("resourceRetry");
+  let visible = false, pending, timer;
+
+  function active() {
+    return visible && card.open && !document.hidden && $("controlPanel").dataset.open === "true";
+  }
+
+  function pause() {
+    clearTimeout(timer);
+    timer = null;
+    pending?.abort();
+    pending = null;
+    // Keep the card's height when it scrolls out of view.
+    meta.textContent = "Paused";
+  }
+
+  function reset() {
+    pause();
+    meta.textContent = "On demand";
+    $("resourceAce").hidden = true;
+    metrics.hidden = retry.hidden = true;
+    status.hidden = false;
+    status.textContent = "Reading host counters…";
+  }
+
+  async function read() {
+    if (!active() || pending || timer) return;
+    const controller = pending = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      const data = await api("host/resources", undefined, "GET", { signal: controller.signal });
+      if (controller !== pending || !active()) return;
+      if (!data?.ram && !data?.disk && !data?.swap && !data?.cpu_pending && !Number.isFinite(data?.cpu_percent)) {
+        throw Error("No host counters");
+      }
+      showResources(data);
+      meta.textContent = "Live · 5s";
+      retry.hidden = true;
+      metrics.hidden = false;
+      status.hidden = true;
+      // A cold CPU reading needs two snapshots. Never overlap requests.
+      timer = setTimeout(() => {
+        timer = null;
+        read();
+      }, data.cpu_pending ? 1200 : 5000);
+    } catch {
+      if (controller !== pending || !active()) return;
+      meta.textContent = "Paused";
+      metrics.hidden = true;
+      retry.hidden = status.hidden = false;
+      status.textContent = "Host resources unavailable. Check the connection and host version.";
+    } finally {
+      clearTimeout(timeout);
+      if (controller === pending) pending = null;
+    }
+  }
+
+  const observer = new IntersectionObserver(entries => {
+    visible = entries.at(-1).isIntersecting;
+    if (active()) read();
+    else pause();
+  });
+  card.addEventListener("toggle", () => {
+    observer.disconnect();
+    visible = false;
+    reset();
+    if (card.open) observer.observe(card);
+  });
+  retry.onclick = () => { reset(); read(); };
+  document.addEventListener("visibilitychange", () => {
+    if (card.open) document.hidden ? pause() : read();
+  });
+  window.addEventListener("pagehide", () => { if (card.open) pause(); });
+  window.addEventListener("pageshow", () => { if (card.open) read(); });
+  return (event) => {
+    if (active()) showHostMemory(event);
+  };
 }

@@ -7,6 +7,7 @@ use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 /// Don't teach a fresh agent to repeat the stock introduction. Keep the action
@@ -301,6 +302,8 @@ pub struct Assignment {
     /// rather than resuming an existing task.
     pub new_task: bool,
     pub adjusts: Option<i64>,
+    /// Wait for this pass without sealing, interrupting or answering it.
+    pub queue_after: Option<i64>,
     pub dictated: bool,
     /// An ordinary user reply can dismiss a question. Independent tasks and
     /// scheduled runs must leave other tasks' questions alone.
@@ -498,25 +501,25 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
              JOIN chat_assignments cur ON cur.chat_id=m.chat_id AND cur.request_id=m.request_id
              JOIN chat_assignments later
                ON later.chat_id=cur.chat_id AND later.task_id=cur.task_id AND later.reply_id>cur.reply_id
+             JOIN messages reply ON reply.id=later.reply_id AND reply.status NOT IN ('queued','skipped')
              WHERE m.id=chat_attention.message_id AND cur.task_id IS NOT NULL
            )",
         [],
     )?;
     Ok(())
 }
+// Keep each running pass with its task flag and history anchor. A finish
+// waiting on storage must be excluded from all three activity indicators.
 const CHATS: &str = "SELECT chats.id,chats.title,chats.target,chats.workspace_path,chats.worktree_path,chats.updated_at,
-    (SELECT json_group_array(id ORDER BY id) FROM messages WHERE chat_id=chats.id AND status='running'),
-    NOT EXISTS(SELECT 1 FROM disabled_completion_checks WHERE chat_id=chats.id),
-    (SELECT config_json FROM chat_loops WHERE chat_id=chats.id),
-    ai.enabled,ai.timeout_minutes,ai.pending_message_id,ai.pending_answer,ai.pending_summary,ai.proceed_at,
-    (SELECT min(u.id) FROM messages a
+    (SELECT json_group_array(json_array(a.id,t.task_id IS NOT NULL,u.id) ORDER BY a.id) FROM messages a
        LEFT JOIN chat_assignments t USING(chat_id,request_id)
        LEFT JOIN chat_parts p ON p.reply_id=t.reply_id
        LEFT JOIN chat_assignments root ON root.reply_id=p.root_reply
-       JOIN messages u ON u.chat_id=a.chat_id AND u.request_id=coalesce(root.request_id,a.request_id)
-       WHERE a.chat_id=chats.id AND a.status='running' AND u.role='user'),
-    (SELECT count(t.task_id) FROM messages m JOIN chat_assignments t USING(chat_id,request_id)
-       WHERE m.chat_id=chats.id AND m.status='running'),
+       LEFT JOIN messages u ON u.chat_id=a.chat_id AND u.request_id=coalesce(root.request_id,a.request_id) AND u.role='user'
+       WHERE a.chat_id=chats.id AND a.status='running'),
+    NOT EXISTS(SELECT 1 FROM disabled_completion_checks WHERE chat_id=chats.id),
+    (SELECT config_json FROM chat_loops WHERE chat_id=chats.id),
+    ai.enabled,ai.timeout_minutes,ai.pending_message_id,ai.pending_answer,ai.pending_summary,ai.proceed_at,
     (SELECT kind FROM chat_attention WHERE chat_id=chats.id
        ORDER BY CASE kind WHEN 'needs_input' THEN 0 WHEN 'error' THEN 1 ELSE 2 END LIMIT 1),
     coalesce(ai.pending_approved, 0) != 0,
@@ -530,6 +533,8 @@ const CHATS: &str = "SELECT chats.id,chats.title,chats.target,chats.workspace_pa
           'head', CASE WHEN length(m.body)>32768 THEN substr(m.body,1,32768) END,
           'superseded', EXISTS(
               SELECT 1 FROM messages newer
+              JOIN messages reply ON reply.chat_id=newer.chat_id AND reply.request_id=newer.request_id
+                AND reply.role='assistant' AND reply.status NOT IN ('queued','skipped')
               WHERE newer.chat_id=a.chat_id AND newer.id>a.message_id AND newer.role='user'
           )
       ))
@@ -720,7 +725,7 @@ fn parse_pending_inputs(raw: Option<String>) -> rusqlite::Result<Vec<PendingInpu
 fn decode<E: std::error::Error + Send + Sync + 'static>(e: E) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e))
 }
-fn chat(r: &Row<'_>) -> rusqlite::Result<Chat> {
+fn chat(r: &Row<'_>, pending: &HashMap<i64, ReplyFinish>) -> rusqlite::Result<Chat> {
     let loop_json: Option<String> = r.get(8)?;
     let loop_config = match loop_json {
         Some(raw) => serde_json::from_str(&raw).ok(),
@@ -742,7 +747,7 @@ fn chat(r: &Row<'_>) -> rusqlite::Result<Chat> {
         r.get::<_, Option<String>>(14)?,
     ) {
         (Some(message_id), Some(recommended_answer), Some(summary), Some(proceed_raw)) => {
-            let approved = r.get(18)?;
+            let approved = r.get(16)?;
             proceed_raw
                 .parse::<DateTime<Utc>>()
                 .ok()
@@ -756,14 +761,18 @@ fn chat(r: &Row<'_>) -> rusqlite::Result<Chat> {
         }
         _ => None,
     };
-    let active_messages: Vec<i64> =
+    let mut passes: Vec<(i64, usize, Option<i64>)> =
         serde_json::from_str(&r.get::<_, String>(6)?).map_err(decode)?;
+    passes.retain(|(id, _, _)| !pending.contains_key(id));
+    let active_from = passes.iter().filter_map(|p| p.2).min();
+    let active_subagents = passes.iter().map(|p| p.1).sum();
+    let active_messages: Vec<_> = passes.into_iter().map(|p| p.0).collect();
     let unread_marker = r
-        .get::<_, Option<String>>(19)?
+        .get::<_, Option<String>>(17)?
         .map(|v| v.parse().map_err(decode))
         .transpose()?;
     let subagent_target = r
-        .get::<_, Option<String>>(22)?
+        .get::<_, Option<String>>(20)?
         .map(|raw| serde_json::from_str(&raw).map_err(decode))
         .transpose()?;
     Ok(Chat {
@@ -776,23 +785,23 @@ fn chat(r: &Row<'_>) -> rusqlite::Result<Chat> {
         updated_at: r.get::<_, String>(5)?.parse().map_err(decode)?,
         active_message: active_messages.first().copied(),
         active_messages,
-        active_subagents: r.get(16)?,
-        active_from: r.get(15)?,
+        active_subagents,
+        active_from,
         completion_check: r.get(7)?,
         loop_config,
         assumed_intent,
         pending_clarification,
-        pending_inputs: parse_pending_inputs(r.get(21)?)?,
+        pending_inputs: parse_pending_inputs(r.get(19)?)?,
         subagent_approvals: Vec::new(),
         attention: r
-            .get::<_, Option<String>>(17)?
+            .get::<_, Option<String>>(15)?
             .map(|kind| serde_json::from_value(kind.into()).map_err(decode))
             .transpose()?
             .or(unread_marker.map(|_| ChatAttention::Unread)),
-        unread: unread_marker.is_some() || r.get::<_, bool>(20)?,
+        unread: unread_marker.is_some() || r.get::<_, bool>(18)?,
         unread_marker,
-        archived: r.get(23)?,
-        last_message_id: r.get(24)?,
+        archived: r.get(21)?,
+        last_message_id: r.get(22)?,
     })
 }
 fn message(r: &Row<'_>) -> rusqlite::Result<ChatMessage> {
@@ -828,18 +837,84 @@ fn message(r: &Row<'_>) -> rusqlite::Result<ChatMessage> {
             .transpose()?,
     })
 }
+
+pub(super) struct ReplyFinish {
+    status: ReplyStatus,
+    error: Option<String>,
+    needs_input: bool,
+    failure_verdict: Option<FailureVerdict>,
+}
+
+impl ReplyFinish {
+    fn save(&self, db: &mut Connection, id: i64) -> Result<Option<Uuid>> {
+        let Self {
+            status,
+            ref error,
+            needs_input,
+            failure_verdict,
+        } = *self;
+        let value = serde_json::to_value(status)?;
+        let verdict_val = failure_verdict.map(serde_json::to_value).transpose()?;
+        let tx = db.transaction()?;
+        let expected = if status == ReplyStatus::Skipped {
+            "queued"
+        } else {
+            "running"
+        };
+        let Some(chat_id) = tx
+            .query_row(
+                "UPDATE messages SET status=?,error=? WHERE id=? AND status=? RETURNING chat_id",
+                params![value.as_str(), error, id, expected],
+                |r| r.get::<_, String>(0)?.parse::<Uuid>().map_err(decode),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if let Some(ref v) = verdict_val {
+            tx.execute(
+                "INSERT INTO chat_failure_checks(message_id, verdict) VALUES(?1, ?2)
+                 ON CONFLICT(message_id) DO UPDATE SET verdict=excluded.verdict",
+                params![id, v.as_str()],
+            )?;
+        }
+        let kind = match status {
+            ReplyStatus::Completed if needs_input => Some("needs_input"),
+            ReplyStatus::Completed if failure_verdict == Some(FailureVerdict::ConfirmedFailure) => {
+                Some("error")
+            }
+            ReplyStatus::Completed => Some("unread"),
+            ReplyStatus::Interrupted | ReplyStatus::Failed => Some("error"),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            tx.execute(
+                "INSERT INTO chat_attention SELECT id,chat_id,? FROM messages WHERE id=?",
+                params![kind, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(chat_id))
+    }
+}
+
 impl AceStore {
     pub fn recover_chats(&self) -> Result<()> {
         let mut db = self.conn.lock();
         let tx = db.transaction()?;
+        // A queued instruction did not run. Never replay it after a restart.
+        tx.execute(
+            "UPDATE messages SET status='skipped',error='Update skipped because the host restarted.' WHERE status='queued'",
+            [],
+        )?;
         tx.execute(
             "INSERT INTO chat_attention SELECT id,chat_id,'error' FROM messages
-             WHERE status IN ('running','queued')",
+             WHERE status='running'",
             [],
         )?;
         tx.execute(
             "UPDATE messages SET status='interrupted',error='Daemon restarted'
-             WHERE status IN ('running','queued')",
+             WHERE status='running'",
             [],
         )?;
         tx.commit()?;
@@ -1148,6 +1223,7 @@ impl AceStore {
              WHERE c.id=? AND m.id=? AND m.role IN ('assistant','check')
                AND m.status='completed' AND t.task_id IS ?
                AND NOT EXISTS (SELECT 1 FROM chat_assignments newer
+                 JOIN messages reply ON reply.id=newer.reply_id AND reply.status NOT IN ('queued','skipped')
                  WHERE newer.chat_id=t.chat_id AND newer.task_id=t.task_id AND newer.reply_id>t.reply_id)",
                 params![chat.to_string(), reply, task.map(|id| id.to_string())],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -1764,8 +1840,11 @@ impl AceStore {
              {archive_clause}
              ORDER BY chats.updated_at DESC,chats.id LIMIT 50 OFFSET ?2"
         ))?;
-        Ok(q.query_map(params![workspace_id, offset], chat)?
-            .collect::<rusqlite::Result<_>>()?)
+        let pending = self.pending_finishes.lock();
+        Ok(
+            q.query_map(params![workspace_id, offset], |row| chat(row, &pending))?
+                .collect::<rusqlite::Result<_>>()?,
+        )
     }
     /// Archive or restore a context while keeping its transcript, tasks and files.
     /// Archiving cancels any pending Assumed Intent countdown and pauses attached schedules.
@@ -1851,10 +1930,14 @@ impl AceStore {
         }
     }
     pub fn chat(&self, id: Uuid) -> Result<Option<Chat>> {
-        Ok(self
-            .conn
-            .lock()
-            .query_row(&format!("{CHATS} WHERE chats.id=?"), [id.to_string()], chat)
+        let db = self.conn.lock();
+        let pending = self.pending_finishes.lock();
+        Ok(db
+            .query_row(
+                &format!("{CHATS} WHERE chats.id=?"),
+                [id.to_string()],
+                |row| chat(row, &pending),
+            )
             .optional()?)
     }
     /// Keep the chat ID (including its messages, task assignments and preferences).
@@ -1890,7 +1973,9 @@ impl AceStore {
         if changed != 1 {
             return Ok(None);
         }
-        let moved = tx.query_row(&format!("{CHATS} WHERE chats.id=?"), [key], chat)?;
+        let moved = tx.query_row(&format!("{CHATS} WHERE chats.id=?"), [key], |row| {
+            chat(row, &self.pending_finishes.lock())
+        })?;
         tx.commit()?;
         Ok(Some(moved))
     }
@@ -1955,6 +2040,7 @@ impl AceStore {
                 SELECT t.task_id, min(t.reply_id) first_id, max(m.id) latest_id
                 FROM chat_assignments t JOIN messages m USING(chat_id,request_id)
                 WHERE t.chat_id=?1 AND t.task_id IS NOT NULL AND (?2 IS NULL OR t.task_id=?2)
+                  AND m.role!='user' AND m.status NOT IN ('queued','skipped')
                 GROUP BY t.task_id
             ), recent AS (
                 SELECT latest_id FROM tasks WHERE ?3 IS NULL OR latest_id<?3
@@ -1997,7 +2083,17 @@ impl AceStore {
                 })
             },
         )?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut tasks = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let pending = self.pending_finishes.lock();
+        for task in &mut tasks {
+            if task.status == ReplyStatus::Running
+                && let Some(finish) = pending.get(&task.id)
+            {
+                task.status = finish.status;
+                task.failure_verdict = finish.failure_verdict;
+            }
+        }
+        Ok(tasks)
     }
 
     pub fn message_page(
@@ -2069,6 +2165,16 @@ impl AceStore {
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.reverse();
+        let pending = self.pending_finishes.lock();
+        for msg in &mut rows {
+            if matches!(msg.status, ReplyStatus::Running | ReplyStatus::Queued)
+                && let Some(finish) = pending.get(&msg.id)
+            {
+                msg.status = finish.status;
+                msg.error.clone_from(&finish.error);
+                msg.failure_verdict = finish.failure_verdict;
+            }
+        }
         Ok(rows)
     }
     /// Return the newest completed exchanges, never materialising the entire transcript.
@@ -2469,19 +2575,38 @@ impl AceStore {
         }
         // Main-chat replies are independent. Only a resumable worker has a
         // shared identity that must be limited to one running reply.
-        if let Some(ref task) = task {
-            Self::prepare_task(&tx, &key, task, i64::MAX)?;
-        }
+        let status = if let Some(active) = assignment.queue_after {
+            ensure!(
+                !assignment.answers_input
+                    && assignment.adjusts.is_none()
+                    && !assignment.new_task
+                    && tx.query_row(
+                        "SELECT count(*)=1 AND count(*) FILTER (WHERE m.id=?3 AND m.status='running')=1
+                         FROM messages m JOIN chat_assignments t USING(chat_id,request_id)
+                         WHERE m.chat_id=?1 AND t.task_id=?2 AND m.status IN ('running','queued')",
+                        params![key, task, active],
+                        |r| r.get::<_, bool>(0)
+                    )?,
+                "This task has changed. Review the latest reply before queuing an update."
+            );
+            "queued"
+        } else {
+            if let Some(ref task) = task {
+                Self::prepare_task(&tx, &key, task, i64::MAX)?;
+            }
+            "running"
+        };
         tx.execute(
             "INSERT INTO messages(chat_id,role,target,body,status,created_at,request_id) VALUES
-            (?1,'user',?2,?3,'completed',?4,?5),(?1,'assistant',?6,'','running',?4,?5)",
+            (?1,'user',?2,?3,'completed',?4,?5),(?1,'assistant',?6,'',?7,?4,?5)",
             params![
                 key,
                 chat_target_json,
                 text,
                 now,
                 request.to_string(),
-                reply_target_json
+                reply_target_json,
+                status
             ],
         )?;
         let reply = tx.last_insert_rowid();
@@ -2491,6 +2616,27 @@ impl AceStore {
         )?;
         tx.commit()?;
         Ok(reply)
+    }
+    /// Finish one pass and start its queued follow-up as a single transition.
+    /// The original answer remains available to the follow-up and to all clients.
+    pub fn start_queued_turn(&self, active: i64, queued: i64) -> Result<()> {
+        let mut db = self.conn.lock();
+        let tx = db.transaction()?;
+        ensure!(tx.execute(
+            "UPDATE messages SET status='completed' WHERE id=?1 AND status='running'
+             AND EXISTS (SELECT 1 FROM chat_assignments a JOIN chat_assignments q USING(chat_id,task_id)
+                         WHERE a.chat_id=messages.chat_id AND a.request_id=messages.request_id AND q.reply_id=?2)",
+            params![active, queued],
+        )? == 1, "The original task changed");
+        ensure!(
+            tx.execute(
+                "UPDATE messages SET status='running', created_at=? WHERE id=? AND status='queued'",
+                params![Utc::now().to_rfc3339(), queued],
+            )? == 1,
+            "The queued update changed"
+        );
+        tx.commit()?;
+        Ok(())
     }
     fn prepare_task(
         tx: &rusqlite::Transaction<'_>,
@@ -2698,41 +2844,43 @@ impl AceStore {
         needs_input: bool,
         failure_verdict: Option<FailureVerdict>,
     ) -> Result<()> {
-        let value = serde_json::to_value(status)?;
-        let verdict_val = failure_verdict.map(serde_json::to_value).transpose()?;
-        let mut db = self.conn.lock();
-        let tx = db.transaction()?;
-        ensure!(
-            tx.execute(
-                "UPDATE messages SET status=?,error=? WHERE id=? AND status='running'",
-                params![value.as_str(), error, id],
-            )? == 1,
-            "Reply already ended"
-        );
-        if let Some(ref v) = verdict_val {
-            tx.execute(
-                "INSERT INTO chat_failure_checks(message_id, verdict) VALUES(?1, ?2)
-                 ON CONFLICT(message_id) DO UPDATE SET verdict=excluded.verdict",
-                params![id, v.as_str()],
-            )?;
-        }
-        let kind = match status {
-            ReplyStatus::Completed if needs_input => Some("needs_input"),
-            ReplyStatus::Completed if failure_verdict == Some(FailureVerdict::ConfirmedFailure) => {
-                Some("error")
-            }
-            ReplyStatus::Completed => Some("unread"),
-            ReplyStatus::Interrupted | ReplyStatus::Failed => Some("error"),
-            _ => None,
+        let finish = ReplyFinish {
+            status,
+            error: error.map(str::to_owned),
+            needs_input,
+            failure_verdict,
         };
-        if let Some(kind) = kind {
-            tx.execute(
-                "INSERT INTO chat_attention SELECT id,chat_id,? FROM messages WHERE id=?",
-                params![kind, id],
-            )?;
+        let mut db = self.conn.lock();
+        let mut pending = self.pending_finishes.lock();
+        ensure!(!pending.contains_key(&id), "Reply already ended");
+        match finish.save(&mut db, id) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => anyhow::bail!("Reply already ended"),
+            Err(error) => {
+                // Even a full disk must not turn a finished reply back into a live
+                // worker. Keep just its outcome until the transaction can commit.
+                pending.insert(id, finish);
+                Err(error)
+            }
         }
-        tx.commit()?;
-        Ok(())
+    }
+
+    /// Retry only the failed writes. Never replay an agent, or overwrite a
+    /// pass already closed by another transition. Return chats to refresh.
+    pub fn retry_pending_finishes(&self) -> HashSet<Uuid> {
+        let mut saved = HashSet::new();
+        let mut db = self.conn.lock();
+        self.pending_finishes
+            .lock()
+            .retain(|&id, finish| match finish.save(&mut db, id) {
+                Ok(Some(chat)) => {
+                    saved.insert(chat);
+                    false
+                }
+                Ok(None) => false,
+                Err(_) => true,
+            });
+        saved
     }
 
     /// Only initialized for a host explicitly enrolled with the shared web app.
@@ -3708,6 +3856,126 @@ mod tests {
         assert_eq!(count(), 0);
     }
     #[test]
+    fn disk_full_during_check_finish_preserves_the_verdict_until_retry() {
+        let db = AceStore::open_in_memory().unwrap();
+        let c = thread(&db);
+        let task = Uuid::new_v4();
+        let reply = db
+            .start_turn(c.id, &c.target, Uuid::new_v4(), "build")
+            .unwrap();
+        db.delegate_turn(c.id, reply, &[(task, "build")], None, None)
+            .unwrap();
+        let (check, _) = db
+            .begin_failure_check_with_target(reply, "timeout", None)
+            .unwrap();
+        db.append_reply(check, "Build verified").unwrap();
+
+        // Cap only this SQLite connection. Force a real SQLITE_FULL after
+        // the message and verdict updates, inside the same transaction.
+        db.conn
+            .lock()
+            .execute_batch(
+                "CREATE TABLE filler(data BLOB);
+                 CREATE TRIGGER fill_disk BEFORE INSERT ON chat_attention BEGIN
+                    INSERT INTO filler VALUES(zeroblob(262144));
+                 END;
+                 PRAGMA max_page_count=1;",
+            )
+            .unwrap();
+        let verdict = Some(FailureVerdict::FalseNegative);
+        let err = db
+            .finish_reply_with_failure_verdict(check, ReplyStatus::Completed, None, false, verdict)
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<rusqlite::Error>()
+                .unwrap()
+                .sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DiskFull)
+        );
+        assert!(db.retry_pending_finishes().is_empty());
+        assert!(db.finish_reply(check, ReplyStatus::Stopped, None).is_err());
+        let check_result = || {
+            let chat = db.chat(c.id).unwrap().unwrap();
+            assert_eq!(chat.active_subagents, 0);
+            assert!(chat.active_messages.is_empty());
+            assert!(chat.active_from.is_none());
+            let t = db
+                .context_tasks(c.id, None, Some(task), 1)
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(
+                (t.id, t.status, t.failure_verdict),
+                (check, ReplyStatus::Completed, verdict)
+            );
+            let m = db.messages(c.id, None).unwrap().pop().unwrap();
+            assert_eq!(
+                (m.id, m.status, m.failure_verdict),
+                (check, ReplyStatus::Completed, verdict)
+            );
+            assert_eq!(m.text, "Build verified");
+        };
+        check_result();
+        db.conn
+            .lock()
+            .execute_batch("PRAGMA max_page_count=10000;")
+            .unwrap();
+        assert_eq!(db.retry_pending_finishes(), HashSet::from([c.id]));
+        assert!(db.retry_pending_finishes().is_empty());
+        check_result();
+        assert!(db.mark_read(c.id, &[check]).unwrap());
+    }
+
+    #[test]
+    fn deferred_finishes_keep_errors_and_questions_and_respect_later_repairs() {
+        let db = AceStore::open_in_memory().unwrap();
+        let c = thread(&db);
+        let start = || {
+            db.start_turn(c.id, &c.target, Uuid::new_v4(), "go")
+                .unwrap()
+        };
+        let (failed, question, repaired) = (start(), start(), start());
+        db.append_reply(question, "Which device?").unwrap();
+        db.conn
+            .lock()
+            .execute_batch("PRAGMA query_only=ON;")
+            .unwrap();
+        assert!(
+            db.finish_reply(failed, ReplyStatus::Failed, Some("no space"))
+                .is_err()
+        );
+        assert!(
+            db.finish_reply_with_input(question, ReplyStatus::Completed, None, true)
+                .is_err()
+        );
+        assert!(
+            db.finish_reply(repaired, ReplyStatus::Completed, None)
+                .is_err()
+        );
+        assert_eq!(
+            db.messages(c.id, None).unwrap()[1].error.as_deref(),
+            Some("no space")
+        );
+        {
+            let conn = db.conn.lock();
+            conn.execute_batch("PRAGMA query_only=OFF;").unwrap();
+            conn.execute(
+                "UPDATE messages SET status='interrupted' WHERE id=?",
+                [repaired],
+            )
+            .unwrap();
+        }
+        assert_eq!(db.retry_pending_finishes(), HashSet::from([c.id]));
+        let rows = db.messages(c.id, None).unwrap();
+        assert_eq!(rows[1].status, ReplyStatus::Failed);
+        assert_eq!(rows[1].error.as_deref(), Some("no space"));
+        assert!(rows[3].needs_input);
+        assert_eq!(rows[5].status, ReplyStatus::Interrupted);
+        assert!(!rows[5].unread);
+        assert!(db.pending_finishes.lock().is_empty());
+    }
+
+    #[test]
     fn repeated_skill_openers_stay_in_the_transcript_but_do_not_prime_new_turns() {
         let db = AceStore::open_in_memory().unwrap();
         let chat = thread(&db);
@@ -3804,6 +4072,53 @@ mod tests {
             vec![(1, "next".into())]
         );
     }
+    #[test]
+    fn queued_follow_up_is_scoped_to_one_pass_and_never_replayed_after_recovery() {
+        let db = AceStore::open_in_memory().unwrap();
+        let chat = thread(&db);
+        let task = Uuid::new_v4();
+        let send = |task, queue_after, text: &str| {
+            db.save_turn(
+                chat.id,
+                &chat.target,
+                Uuid::new_v4(),
+                text,
+                Assignment {
+                    task_id: Some(task),
+                    queue_after,
+                    ..Default::default()
+                },
+            )
+        };
+        let active = send(task, None, "Original task").unwrap();
+        let sibling = send(Uuid::new_v4(), None, "Independent work").unwrap();
+        assert!(send(task, Some(sibling), "Wrong pass").is_err());
+        let queued = send(task, Some(active), "Unsent correction").unwrap();
+        assert!(db.start_queued_turn(sibling, queued).is_err());
+        assert!(db.start_queued_turn(active, sibling).is_err());
+        assert_eq!(
+            db.chat(chat.id).unwrap().unwrap().active_messages,
+            [active, sibling]
+        );
+        db.recover_chats().unwrap();
+        let history = db.messages(chat.id, None).unwrap();
+        assert_eq!(history[1].status, ReplyStatus::Interrupted);
+        assert_eq!(history[5].status, ReplyStatus::Skipped);
+        assert!(
+            !db.task_context(chat.id, Some(task))
+                .unwrap()
+                .contains("Unsent correction")
+        );
+        assert!(db.start_queued_turn(active, queued).is_err());
+        assert!(
+            db.chat(chat.id)
+                .unwrap()
+                .unwrap()
+                .active_messages
+                .is_empty()
+        );
+    }
+
     #[test]
     fn parallel_turns_are_scoped_atomic_and_interrupted_on_restart() {
         let db = AceStore::open_in_memory().unwrap();

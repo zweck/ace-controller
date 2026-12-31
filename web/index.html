@@ -19,6 +19,7 @@
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/browser-handoff.css" />
     <link rel="stylesheet" href="/screen-handoff.css" />
+    <link rel="stylesheet" href="/stats.css" />
   </head>
   <body>
     <div class="app-shell">
@@ -188,6 +189,16 @@
                 <span data-icon="settings"></span>Settings
                 <span id="activityBadge" class="activity-badge" hidden></span>
               </button>
+              <button
+                class="icon-button"
+                id="statsButton"
+                type="button"
+                aria-label="Usage stats"
+                aria-haspopup="dialog"
+                aria-controls="statsDialog"
+                title="Usage stats"
+                data-icon="stats"
+              ></button>
               <button
                 class="icon-button panel-trigger"
                 id="terminalButton"
@@ -750,41 +761,43 @@
                   <strong id="voiceModeLabel">Voice mode</strong>
                   <span id="voiceModeTranscript">Tap to speak</span>
                 </div>
-                <div class="voice-tune-wrap">
-                  <button
-                    type="button"
-                    class="voice-mode-act voice-mode-tune"
-                    id="voiceModeTune"
-                    aria-haspopup="dialog"
-                    aria-expanded="false"
-                    aria-controls="voiceQuickPopover"
-                    title="Voice speaker and speed"
-                  >
-                    <span id="voiceModeTuneLabel">Emma · 1.0×</span>
-                  </button>
-                  <div id="voiceQuickPopover" class="voice-quick-popover" hidden>
-                    <label class="vq-field">
-                      <span>Speaker</span>
-                      <select id="voiceQuickSpeaker" aria-label="Voice speaker"></select>
-                    </label>
-                    <div class="vq-field">
-                      <span>Speed</span>
-                      <div class="vq-speeds" id="voiceQuickSpeeds">
-                        <button type="button" class="vq-speed" data-speed="0.85">0.85×</button>
-                        <button type="button" class="vq-speed" data-speed="1">1.0×</button>
-                        <button type="button" class="vq-speed" data-speed="1.15">1.15×</button>
-                        <button type="button" class="vq-speed" data-speed="1.25">1.25×</button>
-                        <button type="button" class="vq-speed" data-speed="1.5">1.5×</button>
+                <div class="voice-mode-controls">
+                  <div class="voice-tune-wrap">
+                    <button
+                      type="button"
+                      class="voice-mode-act voice-mode-tune"
+                      id="voiceModeTune"
+                      aria-haspopup="dialog"
+                      aria-expanded="false"
+                      aria-controls="voiceQuickPopover"
+                      title="Voice speaker and speed"
+                    >
+                      <span id="voiceModeTuneLabel">Emma · 1.0×</span>
+                    </button>
+                    <div id="voiceQuickPopover" class="voice-quick-popover" hidden>
+                      <label class="vq-field">
+                        <span>Speaker</span>
+                        <select id="voiceQuickSpeaker" aria-label="Voice speaker"></select>
+                      </label>
+                      <div class="vq-field">
+                        <span>Speed</span>
+                        <div class="vq-speeds" id="voiceQuickSpeeds">
+                          <button type="button" class="vq-speed" data-speed="0.85">0.85×</button>
+                          <button type="button" class="vq-speed" data-speed="1">1.0×</button>
+                          <button type="button" class="vq-speed" data-speed="1.15">1.15×</button>
+                          <button type="button" class="vq-speed" data-speed="1.25">1.25×</button>
+                          <button type="button" class="vq-speed" data-speed="1.5">1.5×</button>
+                        </div>
                       </div>
                     </div>
                   </div>
+                  <button type="button" class="voice-mode-act voice-mode-pause" id="voiceModePause" hidden>Pause</button>
+                  <button type="button" class="voice-mode-act" id="voiceModeAction">Speak</button>
+                  <button type="button" class="voice-mode-act" id="voiceModeMute" aria-pressed="false" aria-label="Mute microphone">
+                    <span data-icon="mic"></span><span data-icon="micOff"></span>
+                    <span id="voiceMuteLabel">Mute</span>
+                  </button>
                 </div>
-                <button type="button" class="voice-mode-act" id="voiceModeMute" aria-pressed="false" aria-label="Mute microphone">
-                  <span data-icon="mic"></span><span data-icon="micOff"></span>
-                  <span id="voiceMuteLabel">Mute</span>
-                </button>
-                <button type="button" class="voice-mode-act voice-mode-pause" id="voiceModePause" hidden>Pause</button>
-                <button type="button" class="voice-mode-act" id="voiceModeAction">Speak</button>
                 <button
                   type="button"
                   class="icon-button voice-mode-close"
@@ -819,13 +832,16 @@
                 </button>
                 <div id="attachmentBar" class="attachment-bar" hidden></div>
                 <input type="file" id="fileUploadInput" multiple hidden />
-                <textarea
-                  id="draft"
-                  rows="1"
-                  autocomplete="off"
-                  aria-label="Message agent"
-                  placeholder="Message your agent…"
-                ></textarea>
+                <div class="draft-field">
+                  <textarea
+                    id="draft"
+                    rows="1"
+                    autocomplete="off"
+                    aria-label="Message agent"
+                    placeholder="Message your agent…"
+                  ></textarea>
+                  <div id="dictationStatus" role="status" hidden></div>
+                </div>
                 <div class="tools">
                   <div class="pickers">
                     <select aria-label="Agent" id="chatAgent" hidden></select>
@@ -967,6 +983,7 @@
               <div class="task-summary">
                 <strong id="taskStatus" role="status"></strong>
                 <span id="taskAgent"></span>
+                <span id="taskMemory" hidden></span>
                 <span id="taskElapsed"></span>
               </div>
               <div id="taskActivity" role="status" hidden></div>
@@ -1042,6 +1059,35 @@
                 <div class="card-stack" id="hostList"></div>
                 <button type="button" class="btn" id="switchHost" hidden>Manage saved hosts</button>
                 <p class="card-sub" id="hostHint"></p>
+                <details class="glass-card settings-disclosure" id="hostResources">
+                  <summary>
+                    <span class="disc-title"><span data-icon="pulse"></span>Host resources</span>
+                    <span class="disc-meta" id="resourceMeta">On demand</span>
+                    <span class="disc-chev" data-icon="down"></span>
+                  </summary>
+                  <div class="disc-body">
+                    <p class="card-sub" id="resourceStatus" role="status">Reading host counters…</p>
+                    <button type="button" class="btn" id="resourceRetry" hidden>Retry</button>
+                    <div id="resourceMetrics" hidden>
+                      <div class="resource-row" id="resourceCpu">
+                        <b>CPU</b><strong></strong><i aria-hidden="true"></i><small></small>
+                      </div>
+                      <div class="resource-row" id="resourceRam">
+                        <b>RAM</b><strong></strong><i aria-hidden="true"></i><small></small>
+                      </div>
+                      <div class="resource-row" id="resourceSwap">
+                        <b>Swap</b><strong></strong><i aria-hidden="true"></i><small></small>
+                      </div>
+                      <div class="resource-row" id="resourceDisk">
+                        <b>Disk · ACE volume</b><strong></strong><i aria-hidden="true"></i><small></small>
+                      </div>
+                      <dl id="resourceAce" hidden>
+                        <dt>ACE daemon RAM</dt><dd id="resourceDaemon"></dd>
+                        <dt hidden>Monitored workloads</dt><dd hidden id="resourceWorkers"></dd>
+                      </dl>
+                    </div>
+                  </div>
+                </details>
               </div>
               <div class="panel-stack" id="hostPage" hidden>
                 <div class="host-heading">
@@ -1400,11 +1446,12 @@
                     <div class="field">
                       <label for="sttEngineInput">Speech-to-Text (Dictation &amp; Voice Mode)</label>
                       <select id="sttEngineInput" aria-label="Speech-to-text engine">
-                        <option value="whisper" selected>Whisper Tiny (bundled, offline)</option>
+                        <option value="parakeet" selected>Parakeet (automatic)</option>
+                        <option value="whisper">Whisper Tiny (on this device)</option>
                         <option value="system">Device / Browser speech</option>
                       </select>
                       <p class="card-sub" id="sttStatusText" style="margin-top: 6px">
-                        Bundled <code>whisper.cpp</code> (<code>tiny.en-q5_1</code>) runs locally on this device.
+                        ACE transcribes on your host and uses Whisper on this device if the host is unavailable.
                       </p>
                     </div>
                     <div class="btn-row">
@@ -1703,13 +1750,14 @@
     </dialog>
     <dialog id="adjustDialog" aria-labelledby="adjustTitle">
       <form method="dialog">
-        <h2 id="adjustTitle">Restart this task?</h2>
+        <h2 id="adjustTitle">Update this task?</h2>
         <p id="adjustSubject"></p>
-        <p class="card-sub">This agent only reads messages at startup. Restarting stops this run and passes its progress and your change to a new run. Other tasks keep working.</p>
+        <p class="card-sub" id="adjustHint"></p>
         <div class="btn-row">
           <button class="btn" value="cancel" autofocus>Cancel</button>
           <button class="btn" value="new">New task</button>
-          <button class="btn primary" value="restart">Restart</button>
+          <button class="btn" value="restart">Restart</button>
+          <button class="btn primary" value="queue" id="queueUpdate" hidden>Queue update</button>
         </div>
       </form>
     </dialog>
@@ -2013,6 +2061,67 @@
           <button type="submit" id="scheduleSave" class="btn primary">Save</button>
         </div>
       </form>
+    </dialog>
+    <dialog id="statsDialog" aria-labelledby="statsTitle">
+      <div class="stats-page">
+        <header class="stats-header">
+          <img src="/mark.svg" width="48" height="48" alt="" />
+          <div class="stats-heading">
+            <h2 id="statsTitle">Usage stats</h2>
+            <span id="statsDates"></span>
+          </div>
+          <div id="statsRange" class="stats-switch" role="group" aria-label="Date range">
+            <button type="button" data-days="7">7 days</button>
+            <button type="button" data-days="30">30 days</button>
+            <button type="button" data-days="90">90 days</button>
+            <button type="button" data-days="0">All time</button>
+          </div>
+          <button type="button" class="icon-button" id="statsRefresh" data-icon="refresh"
+            aria-label="Refresh stats" title="Refresh stats"></button>
+          <button type="button" class="icon-button" data-close data-icon="close" autofocus
+            aria-label="Close stats" title="Close stats"></button>
+        </header>
+        <div id="statsStatus" role="status" hidden></div>
+        <div id="statsContent" hidden>
+          <div id="statsOverview" class="stats-panel"></div>
+          <div class="stats-analytics">
+            <section class="stats-panel stats-chart">
+              <div class="stats-panel-head">
+                <h3>Activity</h3>
+                <div id="statsMetric" class="stats-switch" role="group" aria-label="Chart metric">
+                  <button type="button" data-metric="runs">Runs</button>
+                  <button type="button" data-metric="tokens">Tokens</button>
+                </div>
+              </div>
+              <div id="statsPlot"></div>
+              <div id="statsCaption"></div>
+            </section>
+            <section class="stats-panel stats-mix">
+              <div class="stats-panel-head">
+                <h3>Providers</h3>
+                <button type="button" id="statsReset" hidden>Show all</button>
+                <span id="statsUnit"></span>
+              </div>
+              <div id="statsShare" aria-hidden="true"></div>
+              <div id="statsProviders"></div>
+            </section>
+          </div>
+          <section class="stats-panel stats-details">
+            <h3>ACE activity</h3>
+            <div id="statsBreakdown"></div>
+          </section>
+          <details class="stats-notes">
+            <summary>How ACE counts usage</summary>
+            <p>Each saved reply, completion check, standalone agent and loop iteration counts as one run.
+              Runs include unfinished attempts. Completed runs include passed loop iterations.
+              Days follow this computer’s clock and include archived chats.</p>
+            <p>Prompts include scheduled messages. Split tasks and checks don’t multiply the prompt count.
+              Scheduled runs count while their schedule is saved. Workspaces reflect where chats are saved today.</p>
+            <p>Tokens come from supported chat providers when they report usage, including routing and retries.
+              Older chats and providers without reports leave gaps. Account activity outside ACE and billing are excluded.</p>
+          </details>
+        </div>
+      </div>
     </dialog>
     <dialog id="profileDialog">
       <form id="profileForm">

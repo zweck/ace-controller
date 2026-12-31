@@ -1,6 +1,7 @@
 pub mod dsp;
 pub mod engine;
 pub mod lifecycle;
+pub mod stt;
 pub mod tts;
 
 pub use dsp::{AudioFrameMetrics, VoiceActivityDetector};

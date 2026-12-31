@@ -6,9 +6,19 @@
 
 Each workspace has its own **Contexts** list. A context is a saved chat with its own transcript, draft and agent selection. Tap any workspace to show or hide its contexts and terminals without leaving your chat. You can keep several workspaces expanded. ACE remembers each choice on the device. Select a context or use the new context or terminal button under a workspace to work in that folder. On phones, swipe right to open the sidebar and left to close it. The sidebar stays open on wide screens.
 
+The badge on a workspace folder counts **unread chats**, even when the folder is collapsed. Several unread replies in one chat count once. The badge clears across devices when you read the last unread chat or mark it as read. The number on the right shows the total active chats in that workspace.
+
 **Web updates.** After a host update, the desktop tab or HTTPS web app checks whether the interface files changed. It refreshes once visible and idle for 12 seconds. It waits for tasks, running loops, terminals, voice sessions, open editors and unsent attachments. Your context, draft and follow-up recipient are restored without sending anything. If another tab has changed the saved context or draft, the first tab stays open. Tabs from before this feature need one manual reload after installation.
 
 Open **Tasks** with the list icon at the top right or swipe left from the right half of the chat. On a phone the panel fills the screen. Unfold the phone or use a desktop to see the chat and selected task together. Swipe right on the panel to close it. **Settings** is at the bottom of the workspace sidebar. Ctrl+, or ⌘, also opens settings. Model settings under the draft open in place.
+
+### Usage stats
+
+Select the bar chart beside **Settings** in the workspace sidebar. Choose **7 days**, **30 days**, **90 days** or **All time**. Select a provider to isolate its history on the chart. Tap a bar, hover or use the arrow keys to inspect a date. **Show all** restores the comparison. Refresh to include recent activity.
+
+Stats cover the connected computer across paired devices, including archived contexts. Each saved assistant reply, completion check, standalone agent and recorded loop iteration counts as a run. ACE uses the saved provider for each run and the host’s calendar days. A split prompt counts once, and continuing a task keeps its original task ID. Scheduled prompts are included. The scheduled run count covers schedules still on file.
+
+**Tokens** shows counts reported by supported chat sessions in Codex, Claude Code, Gemini CLI and OpenCode. Reporting starts with this host update. A dash means the provider supplied no count for that period. Routing and retry calls can report tokens separately. The totals exclude usage outside ACE and may cover only part of a provider’s activity. ACE reads local history without contacting billing services.
 
 ### Switch hosts
 
@@ -17,6 +27,14 @@ Open **Tasks** with the list icon at the top right or swipe left from the right 
 One computer is active at a time in the app. Switching leaves work running on the previous computer. Each host keeps its own chats, workspaces, loops and drafts. Rename a host for easier identification. Removing a shortcut leaves the pairing intact. To revoke access, open **Paired devices** on that computer.
 
 In a browser, **Add host** saves a private HTTP or HTTPS shortcut for this dashboard in the current browser. Open it in a new tab to keep the original dashboard available. A one-time pairing code is used only when opening the link. Use the app for Direct links.
+
+### Monitor host resources
+
+Expand **Settings → Hosts → Host resources** to see CPU, RAM, swap and disk usage for the connected computer. Disk space refers to the volume containing ACE’s data. CPU usage covers all cores and needs two readings. Available RAM includes reclaimable memory on Linux. On macOS, ACE estimates it from free and inactive pages.
+
+The monitor lists the ACE daemon’s RAM separately. **Monitored workloads** adds up memory for running agents and commands with process group readings, including their subprocesses. Both figures are already part of the host total.
+
+After the initial CPU reading, the monitor refreshes every five seconds while visible. Scrolling it offscreen, closing it or putting the app in the background stops requests. ACE keeps a single recent sample in memory for concurrent viewers and saves no resource history.
 
 ### Loops and verification
 
@@ -46,7 +64,9 @@ Use **Workspaces → +** to browse host folders or start an isolated Git worktre
 
 ### Files, previews and terminals
 
-**Preview HTML** by tapping a linked or uploaded `.html` or `.htm` file in chat, or **Preview** on a completed `html` code block. Switch between **Preview** and **Source** or use **Copy HTML**. For files larger than 256 KiB, tap **Preview** after checking the size. Files over 4 MiB are download-only.
+**Open a generated file** by tapping its name in an agent reply. This also works for `sandbox:/mnt/data/` links in older replies if the file is still available on the host. Images and videos linked this way open in the file viewer when tapped.
+
+**Preview HTML** by tapping a linked or uploaded `.html`, `.htm` or `.xhtml` file in chat, or **Preview** on a completed `html` code block. Switch between **Preview** and **Source** or use **Copy HTML**. For files larger than 256 KiB, tap **Preview** after checking the size. Files over 8 MiB are download-only.
 
 Previews open with scripts off. For an interactive page you trust, tap **Run scripts** to start its inline JavaScript and event handlers. **Stop scripts** resets the preview. In the browser, switching to **Source** or closing the preview also stops it. Android opens a separate viewer with no ACE bridges. Use **Stop scripts** or Back to return. Reopening a file always starts with scripts off.
 
@@ -133,6 +153,18 @@ ace schedule logs "$schedule_id"
 
 For other automatic requests, your selected model estimates how long the work will take, including tool runs and verification. Quick requests (about 90 seconds or less) usually stay in chat. Longer work goes to a subagent. One message can start up to four subagents for substantial independent requests. Each gets its own part of the message and sees the other parts as context. Dependent steps, edits to the same files and verification of a fix belong together. When a split cannot be verified or there are too few slots, one worker gets the full request. Each worker uses a separate model call and has its own progress, follow-up and stop controls. Direct replies skip auto-check.
 
+### Agent memory on Linux
+
+Open **Tasks** for live memory use, including subprocesses. The main reply and loop cards also show usage. `ace status` separates daemon RSS from each worker’s memory, limit and swap. `ace activity` includes the current measurements for each chat turn. A task consulting the main chat can have two workers at once. The task view adds their usage together.
+
+**Waiting for memory** means ACE has accepted the work and is waiting for enough free RAM to launch the provider. You can stop it while it waits. ACE rechecks once a second and starts queued work in order. Waiting counts toward the eight active replies per chat. A queued loop retains its execution time.
+
+On Linux with a delegated systemd user manager and cgroup v2, each provider pass and loop verification command gets a separate memory limit. If the group runs out of memory, ACE reports the failure, skips automatic retries and pauses the affected loop. Reduce the workload before manually continuing. Stopping a pass also stops its remaining descendants in that group, including detached commands. Successful passes can leave intentional background services running. ACE uses Gradle’s own five-minute idle timeout for new builds when `GRADLE_OPTS` is unset. It does not stop shared daemons by name or guess when an emulator is idle.
+
+ACE reserves one eighth of effective RAM, up to 4 GiB, and accounts for other starting workers. The limit at launch is the smaller of one third of effective RAM and three quarters of the remaining available memory. Swap is capped separately at one eighth of that limit, up to 1 GiB. To lower the ceiling, set `ACE_AGENT_MEMORY_MAX_MIB` to a positive whole number of MiB in the daemon environment.
+
+The limits apply to each group individually. Simultaneous workloads can still put the system under pressure. User terminals, services launched in a different scope and processes already running outside ACE are separate. If delegation is unavailable or moving a process would escape an existing service memory ceiling, Linux retains the launch queue and the original process group. In that case `ace status` shows memory accounting as unavailable. Other operating systems retain their existing process controls.
+
 ### Assumed Intent
 
 **Assumed intent.** In **Model settings**, choose the time you want ACE to wait, from 1 to 120 minutes. Choose **Off** to disable it. The host setting applies to new chats. Each chat keeps its own timeout.
@@ -165,11 +197,17 @@ ACE saves up to 16 KiB of result text per call for the latest 96 steps per pass.
 
 Choose **View full task** from a progress update or select a goal in **Tasks**. Type directly in the task to steer the assigned agent or continue a finished task. Each task has a separate local draft. Use the back arrow to switch goals or **Show in chat** to jump to the original request.
 
-An agent can ask the main chat for clarification using its read-only consultation channel. The main chat can answer a routine blocker and send the agent back to work. **Review in chat** opens the original question or approval card. Viewing the task never grants permission. A task notification on a paired phone or supported remote browser opens that task in its own context. Local desktop alerts use the host’s existing notification service.
+An agent can ask the main chat for clarification using its read-only consultation channel. The main chat can answer a routine blocker and send the agent back to work. When an agent with live adjustments is waiting for clarification, the main chat can match your answer to the question, even with **Swarm** on. Use **Adjust** to pick the recipient yourself. A correction never grants permission. **Review in chat** opens the original question or approval card. A task notification on a paired phone or supported remote browser opens that task in its own context. Local desktop alerts use the host’s existing notification service.
+
+**Sharing progress.** Running ACE workers can use `ace team status` to see available peers in this chat and read their own incoming notes. For example, a worker can send the location of a finished model with `ace team update "$task_id" "The car is ready at assets/kart.glb"`. This adds no user message and starts no new work. Notes are for coordination only and cannot approve an action. A provider’s own Swarm helpers still coordinate through their provider.
+
+ACE keeps up to 16 notes of 2 KiB each per receiving provider pass. Live Codex workers receive a notification through the current turn. Other workers check their inbox with `ace team status` without restarting. Queuing a note does not confirm the worker read it. The inbox expires when the provider pass ends. Keep sensitive information out of notes because tool results can appear in the task timeline.
 
 Built-in Codex in **Workspace only**, **Don’t ask** or **Auto-review** mode accepts adjustments during the current turn using the Codex app server over private standard I/O. ACE sends changes as soon as Codex is ready. While Codex starts or acknowledges a change, ACE combines any further corrections to that task into one update in send order. Each message stays visible in the chat. Pending changes share the 64 KiB limit. If a turn finishes before accepting the changes, ACE resumes that task once with the outstanding instructions.
 
-Other modes and providers take input at startup. ACE asks before stopping and restarting that task with its prior request, available progress and your change. Restarting cannot undo actions already performed. Select the same agent settings to adjust a live task.
+When an agent cannot read a change mid-run, choose **Queue update** to let it finish first. ACE saves one follow-up on the host and runs it with the same task’s history and completed result. You can close the app or open **Tasks** and choose **Cancel update** to withdraw the message. Stopping the task also cancels the update. If the task fails, needs a decision, changes agent settings or the host restarts, check the transcript before resending. A skipped update cannot answer a question or grant approval.
+
+For an urgent change, **Restart** stops just this task and passes its earlier request, available progress and your change to a new run. Actions already performed cannot be undone by restarting. **New task** starts independent work. Select the same agent settings to adjust a running task.
 
 Completed, stopped and interrupted tasks stay in **Tasks**. Use **Earlier tasks** for older goals or **Earlier activity** in a long task. **Follow up** under a completed reply also continues its history. A subagent gets recent completed exchanges when it starts and its own work thereafter. A host restart leaves interrupted messages in history for manual retry.
 
@@ -179,9 +217,17 @@ Host-only account launchers can be configured in `$ACE_HOME/providers.json` (def
 
 ### Voice and dictation
 
-Tap the **microphone** to dictate into the draft. Pause as long as you need. Tap the microphone again to review the text or tap **Send** to finish dictating and send in one step. Resuming dictation keeps line breaks and indentation. Leaving the app or hiding the tab ends dictation and keeps the draft.
+Tap the **microphone** to dictate. ACE shows **Listening…** while you speak and **Transcribing…** while it finishes. Pause as long as you need. Your draft stays unchanged until you tap the microphone again to review the full text or tap **Send** to finish and send in one step. Resuming dictation keeps line breaks and indentation. Leaving the app or hiding the tab ends dictation and keeps the draft.
+
+**Parakeet** comes with the Linux and Mac host packages. On Android and supported browsers, tap the mic and speak English. Dictation, Voice Mode and Prism commands use Parakeet automatically over Direct, HTTPS and localhost. ACE sends each phrase to your connected computer, where it processes the audio in memory and keeps no recording. The first phrase can take longer while the model loads. Android can ask for permission to share audio with a host page.
+
+If the host is unavailable, ACE uses **Whisper Tiny** on your device for the same recording and tries Parakeet again next time. Android includes Whisper. To prepare a browser for offline use, select **Save Whisper for offline use** while connected. Remote plain HTTP connections stay on device by default because they carry audio without encryption.
+
+ACE keeps your previous speech choice. To keep microphone audio on your device, choose **Whisper Tiny** under **Settings → Hosts → your host → Voice & Speech → Speech-to-Text**. **Parakeet (automatic)** restores the host preference.
 
 Tap the **waveform** for hands-free **Voice Mode**. ACE sends your words when you pause. The agent can answer aloud as soon as the first sentence is ready. For longer work it can tell you what it plans to do, then pass the original request to a worker. You can keep talking or ask for a progress update while the worker runs. Its detailed output stays in the chat. Use **Listen** to hear a saved reply.
+
+While ACE is **Listening**, say **“Goodbye”**, **“Bye”**, **“See you later”** or **“End voice mode”** on its own to exit. ACE closes the microphone without sending a message. Your draft and any running tasks stay in place. You can still ask a question like “How do you say goodbye in Spanish?”
 
 **Mute** stops the microphone and discards the unfinished phrase. It stays muted between replies until you tap **Unmute** or exit Voice Mode. Muting leaves speech and submitted work running. **Pause** and **Resume** control playback. If you unmute during playback, the mic waits until the reply ends.
 
@@ -211,7 +257,7 @@ ace thread create --workspace scratch --title "Release ideas" --provider codex
 
 Use `ace context tasks "$id"` to list goals, task IDs and latest pass IDs. Supply `--before` with the returned cursor for older tasks. Use `ace context messages "$id" --task "$task_id"` for one task’s transcript. Both commands are read-only.
 
-`ace thread` and `ace context` are equivalent. Creating a context costs no model call. Use `ace context send ID --wait` with stdin to request work. Inspect `ace context messages ID` to read replies. Pass `--task TASK_ID` to follow up, `--new-task` for independent work, or `--dictated` for speech input. With a one-shot provider, `--task TASK_ID --replace-message-id MESSAGE_ID` confirms a restart of that exact pass. Choose a message ID from `active_messages` and use `ace context stop ID --message-id MESSAGE_ID --active-only` to stop only that pass. JSON output keeps IDs and settings usable by scripts. Use `ACE_URL` to select a local host on a different port. Chat processes receive `ACE_CLI`, `ACE_URL` and `ACE_CONTEXT_ID`. Only subagents receive `ACE_TASK_ID`. With `--wait`, the host signals completion when all workers on the request and their optional checks finish. The CLI renews the wait every 20 seconds for longer turns. Older hosts still use polling. Use `--timeout SECONDS` to stop waiting and leave the work running. A `--wait` response includes `task_id` for a single worker or `task_ids` for a split request. Split replies share the original `request_id` and carry their own `task_scope` and `task_id`. Their CLI and sandbox policies still apply.
+`ace thread` and `ace context` are equivalent. Creating a context costs no model call. Use `ace context send ID --wait` with stdin to request work. Inspect `ace context messages ID` to read replies. Pass `--task TASK_ID` to follow up, `--new-task` for independent work, or `--dictated` for speech input. With a one-shot provider, use `--task TASK_ID --queue-after-message-id ACTIVE_ID` to wait for that exact pass to finish. Withdraw the returned update with `ace context stop ID --message-id UPDATE_ID --queued-only` while it is queued. Use `--task TASK_ID --replace-message-id ACTIVE_ID` to confirm an immediate restart instead. Choose a message ID from `active_messages` and use `ace context stop ID --message-id MESSAGE_ID --active-only` to stop only that pass. JSON output keeps IDs and settings usable by scripts. Use `ACE_URL` to select a local host on a different port. Chat processes receive `ACE_CLI`, `ACE_URL` and `ACE_CONTEXT_ID`. Only subagents receive `ACE_TASK_ID`. With `--wait`, the host signals completion when all workers on the request and their optional checks finish. The CLI renews the wait every 20 seconds for longer turns. Older hosts still use polling. Use `--timeout SECONDS` to stop waiting and leave the work running. A `--wait` response includes `task_id` for a single worker or `task_ids` for a split request. Split replies share the original `request_id` and carry their own `task_scope` and `task_id`. Their CLI and sandbox policies still apply.
 
 Register trusted host executables with `ace provider validate ID --file DEFINITION.json` followed by `ace provider add ID --file DEFINITION.json`. The definition is one JSON object. See [setup examples](../deploy/START.md#custom-providers-and-swarm) and the [skill](../skills/ace-controller/SKILL.md#register-a-provider-on-the-host). The CLI updates the file atomically and triggers a rescan. Keep command definitions private and use each CLI's own credential store. Select the result with `--provider '@ID'`.
 

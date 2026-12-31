@@ -332,6 +332,9 @@ pub enum Thread {
         /// Confirm restarting a one-shot provider at this exact active pass
         #[arg(long, requires = "task")]
         replace_message_id: Option<i64>,
+        /// Queue a follow-up after this exact pass without interrupting it
+        #[arg(long, requires = "task", conflicts_with = "replace_message_id")]
+        queue_after_message_id: Option<i64>,
         /// Tell the agent that the message includes speech-to-text
         #[arg(long)]
         dictated: bool,
@@ -350,6 +353,9 @@ pub enum Thread {
         /// Fail if the selected pass has already finished
         #[arg(long)]
         active_only: bool,
+        /// Withdraw a queued update only if it has not started
+        #[arg(long, requires = "message_id", conflicts_with = "active_only")]
+        queued_only: bool,
     },
 }
 
@@ -502,8 +508,13 @@ impl Host<'_> {
                 body["replace_message_id"].as_i64(),
             )
         {
+            let queue = if body["can_queue"] == true {
+                format!("Queue a follow-up with --task {task} --queue-after-message-id {msg}. ")
+            } else {
+                String::new()
+            };
             bail!(
-                "This provider needs a restart to adjust the active task. Confirm with --task {task} --replace-message-id {msg} or use --new-task for independent work."
+                "This task cannot take a live update. {queue}Restart with --task {task} --replace-message-id {msg} or use --new-task for independent work."
             );
         }
         ensure!(
@@ -717,7 +728,18 @@ impl Host<'_> {
                 id,
                 message_id,
                 active_only,
+                queued_only,
             } => {
+                if queued_only {
+                    let queued = message_id.context("Select a queued update with --message-id")?;
+                    self.request(
+                        Method::POST,
+                        &format!("chats/{id}/stop"),
+                        json!({"message_id":queued, "queued_only":true}),
+                    )
+                    .await?;
+                    return Ok(json!({"cancelled_update":queued}));
+                }
                 let chat = self.get(&format!("chats/{id}")).await?;
                 let Some(first) = chat["active_message"].as_i64() else {
                     return Ok(json!({"active_message":null}));
@@ -747,6 +769,7 @@ impl Host<'_> {
                 task,
                 new_task,
                 replace_message_id,
+                queue_after_message_id,
                 dictated,
                 wait,
                 timeout,
@@ -772,6 +795,9 @@ impl Host<'_> {
                 }
                 if let Some(message) = replace_message_id {
                     body["replace_message_id"] = json!(message);
+                }
+                if let Some(message) = queue_after_message_id {
+                    body["queue_after_message_id"] = json!(message);
                 }
                 if dictated {
                     body["dictated"] = json!(true);
@@ -819,6 +845,7 @@ impl Host<'_> {
                                 .filter(|task| seen.insert(*task))
                                 .collect();
                             if let Some(fields) = response.as_object_mut() {
+                                fields.remove("queued");
                                 fields.remove("task_id");
                                 fields.remove("task_ids");
                             }

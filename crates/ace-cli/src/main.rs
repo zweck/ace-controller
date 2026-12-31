@@ -243,6 +243,37 @@ async fn main() -> Result<()> {
             );
             println!("  Active Agents  : {}", tel.active_agents);
             println!("  Active Loops   : {}", tel.active_loops);
+            for sample in tel.workloads {
+                use ace_protocol::Workload;
+                let label = match sample.workload {
+                    Workload::Agent { agent_id } => format!("Agent {agent_id}"),
+                    Workload::Loop { loop_id } => format!("Loop {loop_id}"),
+                    Workload::Chat {
+                        task_id: Some(id), ..
+                    } => format!("Task {id}"),
+                    Workload::Chat {
+                        chat_id,
+                        message_id,
+                        ..
+                    } => format!("Chat {chat_id} reply {message_id}"),
+                };
+                let usage = match (sample.current_bytes, sample.limit_bytes) {
+                    _ if sample.waiting => "waiting for memory".to_owned(),
+                    (Some(current), Some(max)) => {
+                        let mut text = format!(
+                            "{} / {} MiB RAM",
+                            current.div_ceil(1 << 20),
+                            max / (1 << 20)
+                        );
+                        if let Some(bytes) = sample.swap_bytes {
+                            text.push_str(&format!(", {} MiB swap", bytes.div_ceil(1 << 20)));
+                        }
+                        text
+                    }
+                    _ => "memory accounting unavailable".to_owned(),
+                };
+                println!("    {label}  {usage}");
+            }
             println!("  Voice Loaded   : {}", tel.voice_models_loaded);
             println!("  Uptime         : {}s", tel.uptime_secs);
         }

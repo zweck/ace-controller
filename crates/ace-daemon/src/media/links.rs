@@ -25,6 +25,7 @@ const PDF_INFO_MAX_BYTES: usize = 64 * 1024;
 const PDF_TOOL_TIMEOUT: Duration = Duration::from_secs(12);
 const HTML_ASSET_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const HTML_ASSET_SNIFF_BYTES: usize = 2048;
+const SANDBOX_ROOT: &str = "/mnt/data/";
 // Non-final chunks must encode without base64 padding for the Android picker.
 const CHUNK: u64 = 384 * 1024;
 const DOCUMENT_TYPES: &[&str] = &[
@@ -351,6 +352,22 @@ struct LinkScope {
 }
 
 impl LinkScope {
+    fn new(
+        workspace: &Path,
+        ace_dir: Option<&Path>,
+        home: Option<&Path>,
+        upload_only: bool,
+    ) -> Self {
+        Self {
+            workspace: workspace.to_path_buf(),
+            ace_home_raw: ace_dir.map(Path::to_path_buf),
+            ace_home_canon: ace_dir.and_then(|p| p.canonicalize().ok()),
+            home: home.map(Path::to_path_buf),
+            upload_only,
+            roots: Vec::new(),
+        }
+    }
+
     fn push_root(&mut self, root: AllowedRoot) {
         if !self
             .roots
@@ -367,13 +384,33 @@ impl LinkScope {
         }
     }
 
-    fn for_chat(
+    fn for_message(
         state: &App,
-        workspace: &Path,
-        uploads: &Path,
-        upload_only: bool,
-    ) -> Result<Self, Error> {
+        chat: Uuid,
+        message_id: i64,
+        href: String,
+    ) -> Result<(Self, String), Error> {
+        let (workspace, body, upload_only) = state
+            .store
+            .link_context(chat, message_id)
+            .map_err(internal)?
+            .ok_or_else(forbidden)?;
+        // Authorize the original Markdown destination, including its scheme.
+        if !linked(&body, &href) {
+            return Err(forbidden());
+        }
         let ace_dir = ace_home();
+        if let Some((scheme, path)) = href.split_once(':')
+            && scheme.eq_ignore_ascii_case("sandbox")
+        {
+            if upload_only || !path.starts_with(SANDBOX_ROOT) {
+                return Err(forbidden());
+            }
+            return Ok((
+                Self::sandbox(Path::new(SANDBOX_ROOT), &ace_dir),
+                path.to_owned(),
+            ));
+        }
         let home = home_dir();
         let mut extra_workspaces = Vec::new();
         if !upload_only {
@@ -393,16 +430,29 @@ impl LinkScope {
         if !temp_dirs.contains(&env_tmp) {
             temp_dirs.push(env_tmp);
         }
-        Ok(Self::build(
-            workspace,
-            uploads,
+        let scope = Self::build(
+            Path::new(&workspace),
+            &crate::uploads::uploads_root(),
             upload_only,
             Some(&ace_dir),
             home.as_deref(),
             xdg_data_home.as_deref(),
             &extra_workspaces,
             &temp_dirs,
-        ))
+        );
+        Ok((scope, href))
+    }
+
+    // Keep generated files and their HTML assets in a separate scope.
+    // Walk even the root with NOFOLLOW, just like the rest of the path.
+    fn sandbox(root: &Path, ace_dir: &Path) -> Self {
+        let mut scope = Self::new(root, Some(ace_dir), None, false);
+        scope.push_root(AllowedRoot {
+            raw: root.to_path_buf(),
+            canonical: root.to_path_buf(),
+            policy: TEMP_POLICY,
+        });
+        scope
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -416,14 +466,7 @@ impl LinkScope {
         extra_workspaces: &[PathBuf],
         temp_dirs: &[PathBuf],
     ) -> Self {
-        let mut scope = Self {
-            workspace: workspace.to_path_buf(),
-            ace_home_raw: ace_dir.map(Path::to_path_buf),
-            ace_home_canon: ace_dir.and_then(|p| p.canonicalize().ok()),
-            home: home.map(Path::to_path_buf),
-            upload_only,
-            roots: Vec::new(),
-        };
+        let mut scope = Self::new(workspace, ace_dir, home, upload_only);
         scope.push_root(AllowedRoot::new(uploads, UPLOADS_POLICY));
         if upload_only {
             return scope;
@@ -513,25 +556,10 @@ pub(super) async fn read(
     if link.href.is_empty() || link.href.len() > 2048 || link.offset > LIMIT {
         return Err(bad("Invalid file link"));
     }
-    let (workspace, body, upload_only) = state
-        .store
-        .link_context(chat, link.message_id)
+    let (scope, href) = LinkScope::for_message(&state, chat, link.message_id, link.href)?;
+    tokio::task::spawn_blocking(move || chunk_in_scope(&scope, &href, link.offset, link.inspect))
+        .await
         .map_err(internal)?
-        .ok_or_else(forbidden)?;
-    if !linked(&body, &link.href) {
-        return Err(forbidden());
-    }
-    let scope = LinkScope::for_chat(
-        &state,
-        Path::new(&workspace),
-        &crate::uploads::uploads_root(),
-        upload_only,
-    )?;
-    tokio::task::spawn_blocking(move || {
-        chunk_in_scope(&scope, &link.href, link.offset, link.inspect)
-    })
-    .await
-    .map_err(internal)?
 }
 
 pub(super) async fn pdf_page(
@@ -542,22 +570,9 @@ pub(super) async fn pdf_page(
     if req.href.is_empty() || req.href.len() > 2048 || req.page == 0 || req.page > 10_000 {
         return Err(bad("Invalid PDF preview request"));
     }
-    let (workspace, body, upload_only) = state
-        .store
-        .link_context(chat, req.message_id)
-        .map_err(internal)?
-        .ok_or_else(forbidden)?;
-    if !linked(&body, &req.href) {
-        return Err(forbidden());
-    }
-    let scope = LinkScope::for_chat(
-        &state,
-        Path::new(&workspace),
-        &crate::uploads::uploads_root(),
-        upload_only,
-    )?;
+    let (scope, href) = LinkScope::for_message(&state, chat, req.message_id, req.href)?;
     tokio::task::spawn_blocking(move || {
-        render_pdf_page_in_scope(&scope, &req.href, req.page, req.text_only)
+        render_pdf_page_in_scope(&scope, &href, req.page, req.text_only)
     })
     .await
     .map_err(internal)?
@@ -576,21 +591,8 @@ pub(super) async fn html_asset(
     {
         return Err(bad("Invalid HTML asset request"));
     }
-    let (workspace, body, upload_only) = state
-        .store
-        .link_context(chat, req.message_id)
-        .map_err(internal)?
-        .ok_or_else(forbidden)?;
-    if !linked(&body, &req.href) {
-        return Err(forbidden());
-    }
-    let scope = LinkScope::for_chat(
-        &state,
-        Path::new(&workspace),
-        &crate::uploads::uploads_root(),
-        upload_only,
-    )?;
-    tokio::task::spawn_blocking(move || load_html_asset_in_scope(&scope, &req.href, &req.asset))
+    let (scope, href) = LinkScope::for_message(&state, chat, req.message_id, req.href)?;
+    tokio::task::spawn_blocking(move || load_html_asset_in_scope(&scope, &href, &req.asset))
         .await
         .map_err(internal)?
 }
@@ -652,15 +654,11 @@ fn file_revision(m: &std::fs::Metadata) -> String {
 }
 
 fn strip_file_scheme(raw: &str) -> &str {
-    if raw.len() >= 16 && raw[..16].eq_ignore_ascii_case("file://localhost") {
-        let tail = &raw[16..];
-        if tail.starts_with('/') {
-            return tail;
-        }
-    }
-    if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("file://") {
-        let tail = &raw[7..];
-        if tail.starts_with('/') {
+    for scheme in ["file://localhost", "file://"] {
+        if let Some((prefix, tail)) = raw.split_at_checked(scheme.len())
+            && prefix.eq_ignore_ascii_case(scheme)
+            && tail.starts_with('/')
+        {
             return tail;
         }
     }
@@ -1367,6 +1365,44 @@ mod tests {
         assert!(!linked(body, "notes"));
         assert!(!linked("just notes.md", "notes.md"));
         assert!(linked("[Read][n]\n\n[n]: notes.md", "notes.md"));
+        let body = "[Preview](<sandbox:/mnt/data/3D preview.html>)";
+        assert!(linked(body, "sandbox:/mnt/data/3D%20preview.html"));
+        assert!(!linked(body, "/mnt/data/3D%20preview.html"));
+    }
+
+    #[test]
+    fn sandbox_files_and_images_stay_inside_the_output_directory() {
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ace-outputs-{}", Uuid::new_v4()));
+        let root = base.join("outputs");
+        let dir = root.join("model");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("3D preview.html"), b"<img src='photo.png'>").unwrap();
+        fs::write(dir.join("photo.png"), b"\x89PNG\r\n\x1a\nabcdefgh").unwrap();
+        fs::write(dir.join(".hidden.md"), b"hidden").unwrap();
+        fs::write(base.join("other.md"), b"outside").unwrap();
+        symlink(base.join("other.md"), dir.join("alias.md")).unwrap();
+        symlink(&root, base.join("shortcut")).unwrap();
+        let ace_dir = base.join("ace");
+        let scope = LinkScope::sandbox(&root, &ace_dir);
+        let href = format!("{}/3D%20preview.html#view", dir.display());
+        let info = chunk_in_scope(&scope, &href, 0, true).unwrap().0;
+        assert_eq!(info["name"], "3D preview.html");
+        assert_eq!(info["data"], encode_base64(b"<img src='photo.png'>"));
+        let image = load_html_asset_in_scope(&scope, &href, "photo.png")
+            .unwrap()
+            .0;
+        assert_eq!(image["mime"], "image/png");
+        assert!(load_html_asset_in_scope(&scope, &href, "../../outside.png").is_err());
+        for name in ["alias.md", ".hidden.md", "%2e%2e/%2e%2e/other.md"] {
+            let path = format!("{}/{name}", dir.display());
+            assert!(chunk_in_scope(&scope, &path, 0, false).is_err(), "{name}");
+        }
+        let alias = LinkScope::sandbox(&base.join("shortcut"), &ace_dir);
+        assert!(chunk_in_scope(&alias, "model/3D%20preview.html", 0, false).is_err());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

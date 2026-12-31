@@ -26,6 +26,23 @@ if not os.path.samefile(scratch["path"],"."):
     assert pathlib.Path(".git").is_file()
     pathlib.Path("local-run").write_text("only here")
 assert env["ACE_URL"].endswith(":" + env["TEST_PORT"])
+def gate(name):
+    pathlib.Path(name + ".ready").touch()
+    for _ in range(500):
+        if pathlib.Path(name + ".release").exists():
+            return
+        time.sleep(.02)
+    raise TimeoutError(name)
+
+def team(*args, reject=False, **overrides):
+    result = subprocess.run([env["ACE_CLI"], "team", *args], capture_output=True,
+                            text=True, env={**env, **overrides}, timeout=5)
+    if reject:
+        assert result.returncode != 0
+        return
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
 live = sys.argv[1] == "app-server"
 if live:
     def receive(method):
@@ -34,13 +51,6 @@ if live:
         return obj.get("params") or {}
     def reply(id, **result):
         print(json.dumps(dict(id=id, result=result)),flush=True)
-    def gate(name):
-        pathlib.Path(name + ".ready").touch()
-        for _ in range(500):
-            if pathlib.Path(name + ".release").exists():
-                return
-            time.sleep(.02)
-        raise TimeoutError(name)
     receive("initialize")
     reply(1)
     receive("initialized")
@@ -74,6 +84,11 @@ if "ACE completion check:" in prompt:
     assert "ACE_TASK_ID" in env
     assert "ACE completion reviewer" in prompt
     assert "You are the ACE task subagent" not in prompt
+elif "answering a live read-only question" in prompt:
+    import re
+    marker = re.search(r"\[\[ACE_ORCH_ESCALATE_[a-f0-9]+\]\]", prompt)[0]
+    print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":marker + " Please confirm the language."}}))
+    sys.exit()
 elif "ACE_TASK_ID" in env:
     assert env["ACE_TASK_ID"] != env["ACE_CONTEXT_ID"]
     assert "You are the ACE task subagent" in prompt
@@ -115,13 +130,84 @@ if prompt.endswith("Schedule a smoke test"):
                     "--in", "2s", "--name", "Delayed", "Run git status"]))
     assert job["chat_id"] == env["ACE_CONTEXT_ID"]
     answer = job["id"]
+if prompt.endswith("Blood (new from opencode) and bloodshot please"):
+    import re
+    assert "ACE_TASK_ID" not in env and '"adjust":1' in prompt
+    assert "ACE_TEAM_SESSION" not in env and "your native subagent tools" not in prompt
+    assert "Which programming language did you mean?" in prompt and "Build the racing game" in prompt
+    answer = re.search(r"\[\[ACE_DELEGATE_[a-f0-9]+\]\]", prompt)[0] + '{"adjust":1}'
+if prompt.endswith("Share the model path"):
+    assert "team status" in prompt and "team update" in prompt
+    status = team("status")
+    peer, = status["peers"]
+    assert peer["subject"] == "Integrate the model" and peer["live"] == live
+    assert status["task_id"] == env["ACE_TASK_ID"] and not status["updates"]
+    team("update", status["task_id"], "self", reject=True)
+    team("status", ACE_TASK_ID=peer["task_id"], reject=True)
+    team("update", peer["task_id"], "  ", reject=True)
+    team("update", peer["task_id"], "x"*2049, reject=True)
+    other = pathlib.Path("other-task").read_text()
+    team("update", other, "wrong chat", reject=True)
+    sent = team("update", peer["task_id"], "Ready at assets/kart.glb")
+    assert sent["delivery"] == ("queued_live" if live else "inbox_only")
+    answer = "Shared the model path"
+if prompt.endswith("Integrate the model"):
+    if live:
+        print(json.dumps({"method":"item/agentMessage/delta","params":{
+            "threadId":"test","turnId":"live","itemId":"started","delta":"Checking"}}),flush=True)
+        pathlib.Path("model-live.ready").touch()
+        note = receive("turn/steer")["input"][0]["text"]
+        assert "ACE peer updates" in note and "User adjustment" not in note
+        assert "assets/kart.glb" in note
+        reply(4,turnId="live")
+        print(json.dumps({"method":"item/completed","params":{"threadId":"test","turnId":"live",
+              "item":{"type":"agentMessage","id":"started","text":"Checking files"}}}),flush=True)
+    else:
+        gate("model-once")
+    updates = team("status")["updates"]
+    assert len(updates) == 1 and updates[0]["text"] == "Ready at assets/kart.glb"
+    answer = "Integrated"
+if prompt.endswith("Hold in another chat"):
+    pathlib.Path("other-task").write_text(env["ACE_TASK_ID"])
+    gate("other")
+    assert not team("status")["updates"]
+    answer = "Isolated"
+if prompt.endswith("Hold a peer acknowledgement"):
+    pathlib.Path("receiving.ready").touch()
+    first = receive("turn/steer")["input"][0]["text"]
+    assert "First observation" in first
+    gate("receiving-ack")
+    print(json.dumps({"id":4,"error":{"message":"Peer update rejected"}}),flush=True)
+    correction = receive("turn/steer")["input"][0]["text"]
+    assert correction.endswith("Use the revised asset") and "observation" not in correction
+    reply(5,turnId="live")
+    answer = "Applied user correction"
+if prompt.endswith("Send two observations"):
+    peer, = team("status")["peers"]
+    team("update", peer["task_id"], "First observation")
+    for _ in range(250):
+        if pathlib.Path("receiving-ack.ready").exists(): break
+        time.sleep(.02)
+    else:
+        raise TimeoutError("peer delivery")
+    team("update", peer["task_id"], "Second observation")
+    answer = "Queued both"
 if live:
     if answer.startswith("[[ACE_DELEGATE_"):
         for delta in (" " * 150, answer[:2], answer[2:8], answer[8:]):
             print(json.dumps({"method":"item/agentMessage/delta","params":{
                 "threadId":"test","turnId":"live","itemId":"msg","delta":delta}}),flush=True)
         answer = " " * 150 + answer
-    if prompt.endswith("build the menu"):
+    if prompt.endswith("Build the racing game"):
+        assert "your native subagent tools" in prompt
+        result = json.loads(subprocess.check_output([env["ACE_CLI"], "orchestrator", "ask",
+                            "Which programming language did you mean?"]))
+        assert result["action"] == "adjusted" and not result["approved"]
+        update = receive("turn/steer")["input"][0]["text"]
+        assert update.endswith("Blood (new from opencode) and bloodshot please")
+        reply(4,turnId="live")
+        answer = "Received the language correction"
+    elif prompt.endswith("build the menu"):
         assert auto
         steer=receive("turn/steer")
         assert steer["expectedTurnId"]=="live" and steer["threadId"]=="test"
@@ -208,6 +294,8 @@ with tempfile.TemporaryDirectory() as d:
     assert not tools["context rename"]["read_only"]
     assert not tools["context archive"]["read_only"] and not tools["context restore"]["read_only"]
     assert not tools["schedule create"]["read_only"] and not tools["voice set"]["read_only"]
+    assert tools["team status"]["read_only"] and not tools["team update"]["read_only"]
+    assert "running ACE task" in call("team", "status", reject=True)
     assert not any(k.startswith(("provider", "pair", "daemon")) for k in tools)
     server = start()
     try:
@@ -396,6 +484,25 @@ with tempfile.TemporaryDirectory() as d:
         def adjust(text, *args, **kwargs):
             return call("thread", "send", sid, text, "--task", task, *args, **kwargs)
 
+        # Queue during an Antigravity completion check. Do not steer the
+        # reviewer, lose the original answer or start an independent task.
+        agy_id = call("context", "create", "--workspace", "scratch", "--provider", "antigravity",
+                      "--mode", "full-access", "--model", "gemini-4-neon-xhigh")["id"]
+        goal = call("context", "send", agy_id, "--new-task", "Measure the dashboard")
+        ready("review")
+        review = call("context", "messages", agy_id)[-1]
+        assert review["role"] == "check" and review["status"] == "running", review
+        change = ("context", "send", agy_id, "Summarize the measurement", "--task", goal["task_id"],
+                  "--queue-after-message-id", str(review["id"]))
+        follow = call(*change)
+        assert follow["queued"] and follow["task_id"] == goal["task_id"]
+        assert call("context", "show", agy_id)["active_messages"] == [review["id"]]
+        (folder / "review.release").touch()
+        result = call(*change, "--request-id", follow["request_id"], "--wait", "--timeout", "10")
+        assert [m["text"] for m in result["messages"][1:]] == ["Summary of 42", "Verified summary"], result
+        assert len(call("context", "tasks", agy_id)["items"]) == 1
+        print("PASS Antigravity update queued during review with task history and one final check")
+
         # Hold the same turn at startup and then during an acknowledgement.
         # Both bursts should be delivered in order, once each, without a timer.
         task = call("thread", "send", sid, "draw a badge", "--new-task")["task_id"]
@@ -433,6 +540,60 @@ with tempfile.TemporaryDirectory() as d:
         result = adjust("move down", "--request-id", last["request_id"], "--wait")
         assert result["messages"][-1]["status"] == "stopped"
         assert not call("context", "show", sid)["active_messages"]
+
+        # A free-text reply to a live clarification should reach its owner in
+        # Swarm mode even when the answer contains "and" and no shared words.
+        team = call("context", "create", "--workspace", "scratch", "--provider", "codex",
+                    "--swarm", "on", "--no-auto-check")["id"]
+        owner = call("context", "send", team, "Build the racing game")["task_id"]
+        for _ in range(150):
+            if call("context", "show", team).get("subagent_approvals"):
+                break
+            time.sleep(.05)
+        else:
+            raise AssertionError(call("context", "messages", team))
+        corrected = call("context", "send", team, "Blood (new from opencode) and bloodshot please", "--wait")
+        assert corrected.get("task_id") == owner, corrected
+        assert corrected["messages"][-1]["text"] == "Received the language correction"
+        assert len(call("context", "tasks", team)["items"]) == 1
+        assert not call("context", "show", team).get("subagent_approvals")
+        print("PASS Swarm routes a clarification to the original worker")
+
+        # Two real provider processes on a disposable host. The second sends
+        # a note without adding a user message, cancelling or restarting either.
+        held = call("context", "send", sid, "Hold in another chat", "--new-task")
+        ready("other")
+        for mode, name, expected in [("danger-full-access", "model-live", "Checking files\n\nIntegrated"),
+                                     ("read-only", "model-once", "Integrated")]:
+            group_id = call("context", "create", "--workspace", "scratch", "--provider", "codex",
+                            "--mode", mode, "--no-auto-check")["id"]
+            original = call("context", "send", group_id, "Integrate the model", "--new-task")
+            ready(name)
+            sender = call("context", "send", group_id, "Share the model path", "--new-task", "--wait")
+            assert sender["messages"][-1]["text"] == "Shared the model path", sender
+            (folder / (name + ".release")).touch()
+            done = call("context", "send", group_id, "Integrate the model", "--request-id",
+                        original["request_id"], "--new-task", "--wait")
+            assert done["messages"][-1]["text"] == expected, done
+            history = call("context", "messages", group_id)
+            assert len(history) == 4 and all(m["status"] == "completed" for m in history), history
+            assert all("assets/kart.glb" not in m["text"] for m in history)
+        (folder / "other.release").touch()
+        done = call("context", "send", sid, "Hold in another chat", "--new-task",
+                    "--request-id", held["request_id"], "--wait")
+        assert done["messages"][-1]["text"] == "Isolated", done
+        print("PASS peer discovery, live and inbox-only delivery, isolation and stream continuity")
+
+        recipient = call("context", "send", sid, "Hold a peer acknowledgement", "--new-task")["task_id"]
+        ready("receiving")
+        sender = call("context", "send", sid, "Send two observations", "--new-task", "--wait")
+        assert sender["messages"][-1]["text"] == "Queued both", sender
+        change = call("context", "send", sid, "Use the revised asset", "--task", recipient)
+        (folder / "receiving-ack.release").touch()
+        done = call("context", "send", sid, "Use the revised asset", "--task", recipient,
+                    "--request-id", change["request_id"], "--wait")
+        assert done["messages"][-1]["text"] == "Applied user correction", done
+        print("PASS rejected peer updates do not block user corrections or restart the task")
 
         custom_exe = root / "custom-provider"
         custom_exe.write_text("""#!/usr/bin/env python3
@@ -486,19 +647,31 @@ print("Team answer")
         config["swarm_args"] = ["--team"]
         assert register("--replace")["reloaded"]
         call("thread", "set", tid, "--swarm", "on")
-        call("thread", "send", tid, "hold")
+        held = call("thread", "send", tid, "hold")
         for _ in range(100):
             if (folder / "started").exists():
                 break
             time.sleep(.04)
         assert (folder / "started").exists()
+        destination = ("--task", held["task_id"])
+        queue = ("--queue-after-message-id", str(held["message_id"]))
+        hint = call("thread", "send", tid, "Follow up", *destination, reject=True)
+        assert " ".join(queue) in hint, hint
+        queued = call("thread", "send", tid, "Follow up", *destination, *queue)
+        assert queued["queued"] and queued["task_id"] == held["task_id"]
+        cancel = ("thread", "stop", tid, "--message-id", str(queued["message_id"]), "--queued-only")
+        assert call(*cancel)["cancelled_update"] == queued["message_id"]
+        assert "no longer queued" in call(*cancel, reject=True)
+        assert call("thread", "show", tid)["active_messages"] == [held["message_id"]]
         assert call("provider", "remove", "lab")["reloaded"]
         (folder / "release").touch()
         for _ in range(100):
             if not call("context", "show", tid).get("active_message"):
                 break
             time.sleep(.04)
-        last = call("context", "messages", tid)[-1]
+        history = call("context", "messages", tid)
+        assert history[-1]["status"] == "skipped"
+        last = next(m for m in history if m["id"] == held["message_id"])
         assert last["role"] == "assistant" and last["status"] == "completed"
         assert call("provider", "list") == []
         call("context", "send", tid, "fail", reject=True)

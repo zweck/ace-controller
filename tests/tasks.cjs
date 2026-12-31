@@ -37,6 +37,17 @@ if (prompt.includes("answering a live read-only question")) {
   }) + "\n" + fence);
 } else if (current === "Target the outer screen only") {
   console.log("The outer screen passed. No other device was changed.");
+} else if (current === "Check the cover display") {
+  console.log("Checking cover display");
+  const timer = setInterval(() => {
+    if (!require("node:fs").existsSync(__dirname + "/display-ready")) return;
+    clearInterval(timer);
+    console.log("Original work finished on " + process.env.ACE_TASK_ID);
+  }, 40);
+} else if (current === "Summarize the results") {
+  if (!prompt.includes("Original work finished on " + process.env.ACE_TASK_ID) || prompt.includes("Cancelled instruction"))
+    throw Error("Lost task history or replayed cancelled update");
+  console.log("Queued summary ready");
 } else {
   console.log("The message appeared immediately and survived a reconnect.");
 }
@@ -104,8 +115,14 @@ async function run() {
   assert.equal(await page.locator("#taskList h3").first().innerText().then(s => s.toLowerCase()), "needs your input");
   assert.equal(await page.locator("#taskList .task-link").count(), 3);
   assert.equal(await page.locator("#taskList .task-link").first().getAttribute("data-task"), pending.task_id);
+  // Older hosts and hosts without cgroup delegation omit memory usage.
+  const samples = (await api("metrics")).workloads?.filter(w => w.task_id === live.task_id);
+  const measured = samples?.some(w => w.current_bytes != null);
+  if (process.env.ACE_TEST_MEMORY) assert(measured, "Expected a memory-controlled provider");
+  if (measured) await row(live).filter({hasText:/MiB RAM|GiB RAM/}).waitFor();
   await shot("desktop");
   await row(live).click();
+  if (measured) await page.locator("#taskMemory").filter({hasText:/MiB RAM|GiB RAM/}).waitFor();
   await page.fill("#taskDraft", "Leave desktop alone");
   for (const [width, height] of [[384,822],[802,822],[360,405],[1280,820]]) {
     await page.setViewportSize({width,height});
@@ -157,6 +174,7 @@ async function run() {
   assert.equal(await page.inputValue("#taskDraft"), "Leave desktop alone");
   assert.equal(await page.inputValue("#draft"), "Keep this draft in the main chat");
   assert.equal(await page.innerText("#taskStatus"), "Completed");
+  assert.ok(await page.isHidden("#taskMemory"));
   assert.doesNotMatch(await page.innerText("#taskTranscript"), /Verify the Android build/);
   await page.fill("#taskDraft", "Target the outer screen only");
   await page.click("#taskSend");
@@ -195,6 +213,44 @@ async function run() {
   await page.getByRole("button",{name:"Earlier activity"}).click();
   await page.locator("#taskTranscript").filter({hasText:"Check the outer screen first."}).waitFor();
   assert.doesNotMatch(await page.innerText("#taskTranscript"), /Verify the Android build/);
+  // One-shot workers finish their original work before an explicit queued
+  // follow-up runs. Withdrawing the update leaves the worker running.
+  await page.setViewportSize({width:384,height:822});
+  await page.fill("#taskDraft", "Check the cover display");
+  await page.click("#taskSend");
+  await page.locator("#taskTranscript").filter({hasText:"Checking cover display"}).waitFor();
+  const original = (await api(path + "/messages?task_id=" + live.task_id)).at(-1);
+  const queue = async draft => {
+    await page.fill("#taskDraft", draft);
+    await page.click("#taskSend");
+    await page.waitForSelector("#adjustDialog[open] #queueUpdate");
+    await shot("queue-update");
+    assert(await page.locator("#adjustDialog").evaluate(el => el.scrollWidth === el.clientWidth));
+    await page.click("#queueUpdate");
+    await page.locator("#taskTranscript").filter({hasText:"Update queued"}).waitFor();
+    assert.equal((await api(path)).active_subagents, 1);
+    assert.equal((await api(path + "/tasks")).items.find(t => t.task_id === live.task_id).id, original.id);
+    assert.equal((await api(path + "/messages?task_id=" + live.task_id)).at(-1).status, "queued");
+  };
+  await queue("Cancelled instruction");
+  await page.getByRole("button",{name:"Cancel update"}).click();
+  await page.locator("#taskTranscript").filter({hasText:"Queued update cancelled"}).waitFor();
+  assert.deepEqual((await api(path)).active_messages, [original.id]);
+  await queue("Summarize the results");
+  await page.evaluate(r => sessionStorage.setItem("destination", r), route);
+  await page.reload();
+  await page.locator("#taskTranscript").filter({hasText:"Update queued"}).waitFor();
+  await shot("queued-task");
+  await page.waitForSelector("#taskActions .task-stop");
+  writeFileSync(dir + "/display-ready", "");
+  await page.locator("#taskTranscript").filter({hasText:"Queued summary ready"}).waitFor();
+  await page.waitForFunction(() => document.querySelector("#taskStatus").textContent === "Completed");
+  const completed = await api(path + "/messages?task_id=" + live.task_id);
+  assert.equal(completed.find(m => m.id === original.id).status, "completed");
+  assert.equal(completed.filter(m => m.text.includes("Queued summary ready")).length, 1);
+  assert.equal((await api(path)).pending_inputs[0].message_id, pending.message_id);
+  await page.setViewportSize({width:1280,height:820});
+  console.log("PASS same-task queue, cancellation, retained result and reconnect");
   await page.evaluate(() => window.__aceTaskBack());
   await page.evaluate(() => window.__aceTaskBack());
   await page.waitForSelector("#taskDialog",{state:"hidden"});

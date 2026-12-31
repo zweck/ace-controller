@@ -23,7 +23,7 @@ xcrun swiftc -parse-as-library -target "$(uname -m)-apple-macosx13.0" -O \
   -framework UniformTypeIdentifiers -framework ApplicationServices -framework AppKit \
   -framework CoreImage -framework CoreMedia -framework CoreVideo
 install -m755 "$binary" "$contents/MacOS/ace"
-install -m644 LICENSE-MIT LICENSE-APACHE web/vendor/{markdown-it,xterm}.LICENSE "$contents/Resources/"
+install -m644 LICENSE web/vendor/{markdown-it,whisper,xterm}.LICENSE "$contents/Resources/"
 codesign --force --sign - "$contents/MacOS/AceScreenHandoff"
 codesign --force --sign - "$contents/MacOS/ace"
 codesign --force --sign - "$2/ACE.app"

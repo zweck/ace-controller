@@ -23,6 +23,9 @@ pub enum AgentTool {
     /// Consult the parent chat orchestrator read-only from a running subagent
     #[command(subcommand)]
     Orchestrator(Orchestrator),
+    /// Coordinate with active ACE workers in this chat
+    #[command(subcommand)]
+    Team(Team),
     /// Request human control of an isolated browser demo from a running task
     #[command(subcommand)]
     Browser(Browser),
@@ -109,6 +112,19 @@ async fn browser_command(command: Browser) -> Result<Value> {
     })
     .await
     .context("Browser Handoff timed out")?
+}
+
+#[derive(Subcommand)]
+pub enum Team {
+    /// Show active peers in this chat and notes addressed to this worker
+    Status,
+    /// Send a brief factual note to one running peer without assigning work
+    Update {
+        /// Recipient task ID from team status
+        to: Uuid,
+        /// Up to 2 KiB of non-sensitive information (stdin when omitted)
+        text: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -224,9 +240,11 @@ fn manifest() -> Value {
         "voice list",
         "voice show",
         "orchestrator ask",
+        "team status",
         "handoff status",
     ];
     const WRITE: &[&str] = &[
+        "team update",
         "browser handoff",
         "browser finish-demo",
         "handoff screen",
@@ -310,6 +328,38 @@ impl Host<'_> {
                 "task_id": std::env::var("ACE_TASK_ID").ok(),
             })),
             AgentTool::Activity => self.get("activity").await,
+            AgentTool::Team(command) => {
+                let worker_id = |key: &str| {
+                    std::env::var(key)
+                        .ok()
+                        .and_then(|v| v.parse::<Uuid>().ok())
+                        .context("Team commands require a running ACE task")
+                };
+                let chat = worker_id("ACE_CONTEXT_ID")?;
+                let task = worker_id("ACE_TASK_ID")?;
+                let session = worker_id("ACE_TEAM_SESSION")?;
+                let payload = match command {
+                    Team::Status => json!({"action":"status", "session": session}),
+                    Team::Update { to, text } => {
+                        let text = match text {
+                            Some(text) => text,
+                            None => {
+                                let mut buf = String::new();
+                                std::io::stdin().take(2049).read_to_string(&mut buf)?;
+                                buf
+                            }
+                        };
+                        ensure!(text.len() <= 2048, "Peer updates are limited to 2 KiB");
+                        json!({"action":"update", "session":session, "to":to, "text":text})
+                    }
+                };
+                self.request(
+                    Method::POST,
+                    &format!("chats/{chat}/tasks/{task}/team"),
+                    payload,
+                )
+                .await
+            }
             AgentTool::Loops(cmd) => match cmd {
                 Loops::List => self.get("loops").await,
                 Loops::Configs => self.get("loop-configs").await,

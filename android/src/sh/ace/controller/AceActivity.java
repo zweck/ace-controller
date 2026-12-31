@@ -72,6 +72,8 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
     private SpeechRecognizer speechRecognizer;
     private WhisperRecognizer whisperRecognizer;
     private boolean usingWhisper;
+    private boolean hostSpeech;
+    private String audioHost;
     private static final String PREF_STT_ENGINE = "stt_engine";
     private int speechRequest = -1;
     private boolean dictating;
@@ -112,6 +114,11 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
         webView.addJavascriptInterface(nativeBridge, "AceNative");
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                if (speechRequest != -1) cancelRecognition();
+                audioHost = null;
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri target = request.getUrl();
@@ -289,8 +296,13 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
         if (htmlPreview != null) htmlPreview.dismiss();
         if (dictating && speechRequest != -1) {
             int id = speechRequest;
-            cancelRecognition();
-            deliverResult(id, "", SpeechRecognizer.ERROR_CLIENT);
+            if (hostSpeech && usingWhisper && whisperRecognizer != null) {
+                // The WebView may suspend before it can return a host reply.
+                whisperRecognizer.finishLocally(id);
+            } else {
+                cancelRecognition();
+                deliverResult(id, "", SpeechRecognizer.ERROR_CLIENT);
+            }
         }
         super.onStop();
     }
@@ -477,6 +489,7 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
     private void cancelRecognition() {
         speechRequest = -1;
         usingWhisper = false;
+        hostSpeech = false;
         if (whisperRecognizer != null) {
             whisperRecognizer.cancel();
         }
@@ -493,14 +506,22 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
     }
 
     private void deliverResult(int id, String text, int error) {
+        deliverResult(id, text, error, 0);
+    }
+
+    private void deliverResult(int id, String text, int error, float seconds) {
         if (id == 0 && error != 0) evalJs("window.__aceNativeError?.(" + error + ");");
-        evalJs("window.__aceNativeResult?.(" + jsonQuote(text) + "," + id + "," + error + ");");
+        evalJs("window.__aceNativeResult?.(" + jsonQuote(text) + "," + id + "," + error + "," + seconds + ");");
     }
 
     private void finishRecognition(int id, String text, int error) {
+        finishRecognition(id, text, error, 0);
+    }
+
+    private void finishRecognition(int id, String text, int error, float seconds) {
         if (speechRequest != id) return;
         speechRequest = -1;
-        deliverResult(id, text, error);
+        deliverResult(id, text, error, seconds);
     }
 
     private static String bestMatch(Bundle results) {
@@ -509,12 +530,37 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
     }
 
     private void beginRecognition(int id) {
-        if ("whisper".equals(getPreferredSttEngine()) && WhisperRecognizer.isAvailable(this)) {
+        if (speechRequest != id) return;
+        // Direct runs the APK's own UI. A network-loaded page needs separate
+        // permission before it can receive audio, even with mic access granted.
+        if (hostSpeech && !(this instanceof DirectActivity) && !currentHost.equals(audioHost)) {
+            String host = currentHost;
+            String page = webView.getUrl();
+            if (host.isEmpty() || page == null || !host.equals(origin(Uri.parse(page)))) {
+                finishRecognition(id, "", SpeechRecognizer.ERROR_CLIENT);
+                return;
+            }
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("Use host speech recognition?")
+                    .setMessage("Send microphone audio to " + host + " for transcription while this page is open?")
+                    .setPositiveButton("Allow", (dialog, which) -> {
+                        if (speechRequest == id && host.equals(currentHost)) {
+                            audioHost = host;
+                            beginRecognition(id);
+                        }
+                    })
+                    .setNegativeButton("Cancel", (dialog, which) ->
+                            finishRecognition(id, "", SpeechRecognizer.ERROR_CLIENT))
+                    .setOnCancelListener(dialog -> finishRecognition(id, "", SpeechRecognizer.ERROR_CLIENT))
+                    .show();
+            return;
+        }
+        if ((hostSpeech || "whisper".equals(getPreferredSttEngine())) && WhisperRecognizer.isAvailable(this)) {
             usingWhisper = true;
             if (whisperRecognizer == null) {
                 whisperRecognizer = new WhisperRecognizer(this);
             }
-            whisperRecognizer.start(id, dictating, new WhisperRecognizer.Listener() {
+            whisperRecognizer.start(id, dictating, hostSpeech, new WhisperRecognizer.Listener() {
                 @Override
                 public void onRms(int sessionId, float normalizedRms) {
                     if (speechRequest == sessionId && Float.isFinite(normalizedRms)) {
@@ -530,17 +576,28 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
                 }
 
                 @Override
-                public void onSegment(int sessionId, String text) {
-                    if (speechRequest == sessionId) {
-                        evalJs("window.__aceNativeSegment?.(" + jsonQuote(text) + "," + sessionId + ");");
+                public void onHostAudio(int sessionId, int job, String pcm16) {
+                    if (hostSpeech && speechRequest == sessionId) {
+                        evalJs("window.__aceNativeHostAudio?.('" + pcm16 + "'," + sessionId + "," + job + ");");
                     }
                 }
 
                 @Override
-                public void onResult(int sessionId, String text, int errorCode) {
-                    finishRecognition(sessionId, text, errorCode);
+                public void onSegment(int sessionId, String text, float seconds) {
+                    if (speechRequest == sessionId) {
+                        evalJs("window.__aceNativeSegment?.(" + jsonQuote(text) + "," + sessionId + "," + seconds + ");");
+                    }
+                }
+
+                @Override
+                public void onResult(int sessionId, String text, int errorCode, float seconds) {
+                    finishRecognition(sessionId, text, errorCode, seconds);
                 }
             });
+            return;
+        }
+        if (hostSpeech) {
+            finishRecognition(id, "", SpeechRecognizer.ERROR_CLIENT);
             return;
         }
         usingWhisper = false;
@@ -846,10 +903,29 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
 
         @JavascriptInterface
         public void startListeningSession(int id, boolean draft) {
+            startSession(id, draft, false);
+        }
+
+        @JavascriptInterface
+        public void startHostListeningSession(int id, boolean draft) {
+            startSession(id, draft, true);
+        }
+
+        @JavascriptInterface
+        public void completeHostTranscription(int id, int job, String text, boolean success) {
+            runOnUiThread(() -> {
+                if (hostSpeech && speechRequest == id && whisperRecognizer != null) {
+                    whisperRecognizer.completeHostTranscription(id, job, success ? text : null);
+                }
+            });
+        }
+
+        private void startSession(int id, boolean draft, boolean host) {
             runOnUiThread(() -> {
                 if (speechRequest != -1) cancelRecognition();
                 speechRequest = id;
                 dictating = draft;
+                hostSpeech = host;
                 if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                     requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
                     return;
@@ -871,6 +947,11 @@ public class AceActivity extends Activity implements TextToSpeech.OnInitListener
         @JavascriptInterface
         public String getSttEngine() {
             return getPreferredSttEngine();
+        }
+
+        @JavascriptInterface
+        public boolean hasSttEnginePreference() {
+            return prefs != null && prefs.contains(PREF_STT_ENGINE);
         }
 
         @JavascriptInterface

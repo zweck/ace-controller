@@ -44,6 +44,7 @@ export function selectPanelTab(tab, { scrollTop = true } = {}) {
   if (idx < 0) return;
   const dir = idx >= activeIdx ? "forward" : "back";
   activeTab = tab;
+  if (tab !== "host") $("hostResources").open = false;
   activeIdx = idx;
   panel.dataset.tab = tab;
   panelTabs.style.setProperty("--seg-idx", String(idx));
@@ -89,7 +90,10 @@ function settlePanel(open, { duration } = {}) {
   }, (duration || 320) + 40);
 
   if (open && !wasOpen && activeTab === "host") showHostMenu();
-  if (!open) $("hostAddress").value = "";
+  if (!open) {
+    $("hostResources").open = false;
+    $("hostAddress").value = "";
+  }
 }
 
 export function openPanel(tab = activeTab, { trigger = panelButton, scrollTop = true } = {}) {

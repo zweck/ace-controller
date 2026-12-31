@@ -15,6 +15,9 @@ const { chromium } = require("playwright");
 const dir = mkdtempSync(join(tmpdir(), "ace-whisper-"));
 const port = process.env.ACE_TEST_PORT || "17899";
 const origin = "http://127.0.0.1:" + port;
+const peer = Boolean(process.env.ACE_TEST_PEER);
+const bundledHost = Boolean(process.env.ACE_TEST_BUNDLED_STT);
+const realHost = bundledHost || Boolean(process.env.ACE_PARAKEET_MODEL_DIR);
 const wavPath =
   process.env.ACE_WHISPER_TEST_WAV ||
   join(process.env.WHISPER_CPP_DIR || join(homedir(), "Development/personal/whisper.cpp"), "samples/jfk.wav");
@@ -30,6 +33,27 @@ async function api(path, init) {
 async function run() {
   assert.ok(existsSync(wavPath), "Missing sample WAV at " + wavPath);
   mkdirSync(join(dir, "home"), { mode: 0o700 });
+  // No model downloads in tests. Exercise the actual worker protocol even
+  // when a local Parakeet installation isn't available.
+  const stub = join(dir, "stub");
+  mkdirSync(stub);
+  for (const name of ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]) {
+    writeFileSync(join(stub, name), "");
+  }
+  writeFileSync(join(stub, "package.json"), "{}");
+  writeFileSync(join(stub, "index.js"), `
+    exports.OfflineRecognizer = class {
+      createStream() {
+        return { acceptWaveform({ samples, sampleRate }) {
+          if (sampleRate !== 16000 || samples.length > 192000 + 5120 || !(samples instanceof Float32Array)) throw Error();
+          if (!samples.slice(-5120).every(n => n === 0)) throw Error("No end padding");
+          this.count = samples.length - 5120;
+        }};
+      }
+      decode() {}
+      getResult(stream) { return { text: "Heard " + stream.count + " samples." }; }
+    };
+  `);
   writeFileSync(join(dir, "fixture"), "#!/bin/sh\necho ok\n", { mode: 0o700 });
   writeFileSync(
     join(dir, "home/providers.json"),
@@ -41,12 +65,17 @@ async function run() {
     ["daemon", "--host", "127.0.0.1", "--port", port, "--workspace", dir, "--no-qr"],
     {
       env: {
-        ...process.env,
+        // Keep the fixture on loopback, even when launched by a paired host.
+        ...(!bundledHost && {
+          ACE_PARAKEET_MODEL_DIR: process.env.ACE_PARAKEET_MODEL_DIR,
+          ACE_SHERPA_ONNX_DIR: process.env.ACE_SHERPA_ONNX_DIR,
+          ACE_NO_VOICE_DISCOVERY: "1",
+        }),
         HOME: dir,
         ACE_HOME: join(dir, "home"),
         PATH: dir + ":" + process.env.PATH,
         ACE_NO_DESKTOP_NOTIFY: "1",
-        ACE_NO_VOICE_DISCOVERY: "1",
+        ...(!realHost && { ACE_PARAKEET_MODEL_DIR: stub, ACE_SHERPA_ONNX_DIR: stub }),
       },
       stdio: ["ignore", "ignore", "inherit"],
     },
@@ -109,6 +138,11 @@ async function run() {
     console.error("PAGEERROR:", e.message);
   });
 
+  let hostPosts = 0;
+  page.on("request", (req) => {
+    if (req.url().endsWith("/api/voice/transcribe") && req.method() === "POST") hostPosts++;
+  });
+  if (peer) await page.addInitScript(() => localStorage.setItem("ace.transport", "peer"));
   await page.goto(origin);
   await page.waitForSelector("#connection[data-state='live']");
 
@@ -123,10 +157,39 @@ async function run() {
     await page.click("#hostList [aria-current]");
   };
 
+  const post = (pcm16) => fetch(origin + "/api/voice/transcribe", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pcm16 }),
+  });
+  for (const data of ["", "not-base64", "AA==", Buffer.alloc(384002).toString("base64")]) {
+    assert.equal((await post(data)).status, 400);
+  }
+  assert.equal((await post(Buffer.alloc(400000).toString("base64"))).status, 413);
+  assert.deepEqual(await (await post(Buffer.alloc(64000).toString("base64"))).json(), { text: "" });
+  assert.equal((await api("metrics")).voice_models_loaded, false);
+
+  // The very first mic tap must reach Parakeet without ever opening Settings.
+  assert.equal(await page.evaluate(() => localStorage.getItem("ace.hostParakeet")), null);
+  await page.fill("#draft", "");
+  await page.click("#voiceToggleBtn");
+  await pause(4300);
+  assert.equal(await page.inputValue("#draft"), "");
+  await page.click("#voiceToggleBtn");
+  await page.waitForSelector("#dictationStatus", { state: "hidden" });
+  const hosted = await page.inputValue("#draft");
+  assert.match(hosted, realHost ? /fellow|american|ask|country/i : /Heard \d+ samples\./);
+  assert.equal(hostPosts, peer ? 0 : 1);
+  assert.equal((await api("metrics")).voice_models_loaded, true);
+  assert.equal(await page.evaluate(async () => (await import("/whisper-stt.js")).getWhisperStatus().state), "idle");
+  console.log("PASS fresh install defaults to host dictation", peer ? "WebRTC" : "HTTP", hosted);
+  await page.fill("#draft", "");
+  hostPosts = 0;
+
   // Open Settings -> Host -> Voice & Speech and verify defaults + preload + cache.
   await openHostSettings();
   await page.click("#voiceDisclosure summary");
-  assert.equal(await page.inputValue("#sttEngineInput"), "whisper");
+  assert.equal(await page.inputValue("#sttEngineInput"), "parakeet");
+  assert.match(await page.innerText("#sttStatusText"), /send audio to this ACE host/);
+  await page.selectOption("#sttEngineInput", "whisper");
   await page.click("#preloadWhisperBtn");
   await page.waitForFunction(
     () => (document.getElementById("sttStatusText")?.textContent || "").includes("ready"),
@@ -147,9 +210,10 @@ async function run() {
 
   // 3. Direct browser Web Worker transcription on real JFK audio, quiet (-42 dBFS) speech, and silence.
   const wavBuf = readFileSync(wavPath);
+  const pcm = wavBuf.subarray(wavBuf.indexOf("data") + 8);
   const pcm16 = [];
-  for (let i = 44; i + 1 < wavBuf.length; i += 2) {
-    pcm16.push(wavBuf.readInt16LE(i) / 32768);
+  for (let i = 0; i + 1 < pcm.length; i += 2) {
+    pcm16.push(pcm.readInt16LE(i) / 32768);
   }
   const directRes = await page.evaluate(async (samples) => {
     const mod = await import("/whisper-stt.js");
@@ -206,6 +270,35 @@ async function run() {
   assert.match(quietCaptureText.toLowerCase(), /fellow|american|ask|country/);
   console.log("PASS quiet (-42 dBFS) startWhisperCapture low-floor VAD + normalization");
 
+  // Stop just as a pause closes the phrase. Feed one batch through the
+  // ScriptProcessor fallback so the worker cannot finish between frames.
+  const paused = await page.evaluate(async (samples) => {
+    const { startWhisperCapture } = await import("/whisper-stt.js");
+    const node = { connect() {}, disconnect() {}, gain: {} };
+    const ctx = {
+      sampleRate: 16000,
+      createMediaStreamSource: () => node,
+      createGain: () => node,
+      createScriptProcessor: () => node,
+    };
+    const audio = new Float32Array(16000 * 6);
+    audio.set(samples.slice(0, 16000 * 4.2));
+    const phrases = [];
+    return new Promise((resolve) => {
+      const capture = startWhisperCapture({
+        audioCtx: ctx,
+        onSegment: (text) => phrases.push(text),
+        onResult: (text) => resolve({ phrases, text }),
+      });
+      node.onaudioprocess({ inputBuffer: { getChannelData: () => audio } });
+      capture.stop();
+    });
+  }, pcm16);
+  assert.equal(paused.phrases.length, 1, JSON.stringify(paused));
+  assert.match(paused.phrases[0], /fellow|american|ask|country/i);
+  assert.equal(paused.text, "");
+  console.log("PASS stop during pause waits for the decoded phrase");
+
   // 3c. Verify dB-normalized native RMS levels animate #voiceToggleBtn's --mic-level cleanly.
   const nativePulse = await page.evaluate(() => {
     const orig = window.AceNative;
@@ -251,13 +344,12 @@ async function run() {
   await page.waitForSelector("#voiceToggleBtn.active");
   // Let fake audio capture feed ~4.5 seconds of jfk.wav through AudioWorklet.
   await pause(4500);
+  assert.equal(await page.innerText("#dictationStatus"), "Listening…");
+  assert.equal(await page.inputValue("#draft"), "");
   await page.click("#voiceToggleBtn");
-  await page.waitForFunction(
-    () => !document.getElementById("voiceToggleBtn").classList.contains("active"),
-    null,
-    { timeout: 15000 },
-  );
+  await page.waitForSelector("#dictationStatus", { state: "hidden", timeout: 15000 });
   const dictated = (await page.inputValue("#draft")).trim();
+  assert.ok(await page.isEnabled("#voiceToggleBtn"));
   console.log("Live mic dictated draft:", JSON.stringify(dictated));
   assert.ok(dictated.length >= 10, "Expected non-empty dictated transcript in #draft, got: " + dictated);
   assert.match(dictated.toLowerCase(), /fellow|american|ask|country/);
@@ -269,6 +361,137 @@ async function run() {
   assert.equal(await page.evaluate(() => localStorage.getItem("ace.sttEngine")), "system");
   await page.selectOption("#sttEngineInput", "whisper");
   assert.equal(await page.evaluate(() => localStorage.getItem("ace.sttEngine")), "whisper");
+  assert.equal(hostPosts, 0, "Bundled dictation must never upload audio");
+
+  await page.selectOption("#sttEngineInput", "parakeet");
+  assert.match(await page.innerText("#sttStatusText"), /send audio to this ACE host/);
+  await page.click("#closePanel");
+  await page.reload();
+  await page.waitForSelector("#connection[data-state='live']");
+  assert.equal(await page.inputValue("#sttEngineInput"), "parakeet");
+  const cut = pcm.subarray(0, 4320 * 32);
+  const stopped = await (await post(cut.toString("base64"))).json();
+  if (realHost) assert.match(stopped.text, /ask not[.!?]?$/i);
+  else assert.equal(stopped.text, "Heard " + cut.length / 2 + " samples.");
+
+  const split = await page.evaluate(async () => {
+    const { transcribeOnHost } = await import("/whisper-stt.js");
+    const { api } = await import("/chat.js");
+    const audio = new Float32Array(22 * 16000);
+    for (let i = 0; i < audio.length; i++) audio[i] = ((i % 511) - 255) / 32768;
+    const packets = [];
+    const result = await transcribeOnHost(audio, async (pcm16) => {
+      const packet = atob(pcm16);
+      // Submit the maximum sized frames over the selected transport, without
+      // waking the recognizer for this artificial sub-threshold signal.
+      if ((await api("voice/transcribe", { pcm16 })).text !== "") throw Error("Unexpected speech");
+      packets.push(packet);
+      return "Part " + packets.length + ".";
+    });
+    const view = new DataView(Uint8Array.from(packets.join(""), (c) => c.charCodeAt(0)).buffer);
+    const exact = view.byteLength === audio.length * 2 &&
+      audio.every((sample, i) => sample * 32768 === view.getInt16(2 * i, true));
+    return { result, exact, sizes: packets.map((p) => p.length) };
+  });
+  assert.equal(split.result, "Part 1. Part 2.");
+  assert.ok(split.exact && split.sizes.every((n) => n <= 384000));
+  assert.equal(hostPosts, peer ? 0 : 2);
+  console.log("PASS complete 22 s turn within transport limits", split.sizes);
+
+  // Android's legacy getter returns "whisper" even on a fresh device.
+  // Only a saved preference should override automatic host recognition.
+  const nativePreferences = await page.evaluate(async () => {
+    const { getSttEnginePreference } = await import("/whisper-stt.js");
+    localStorage.removeItem("ace.hostParakeet");
+    localStorage.removeItem("ace.sttEngine");
+    let saved;
+    window.AceNative = {
+      getSttEngine: () => saved || "whisper",
+      hasSttEnginePreference: () => Boolean(saved),
+    };
+    const choices = [undefined, "whisper", "system"].map((preference) => {
+      saved = preference;
+      return getSttEnginePreference();
+    });
+    delete window.AceNative;
+    return choices;
+  });
+  assert.deepEqual(nativePreferences, ["parakeet", "whisper", "system"]);
+
+  // Exercise the APK's interface through the same transport, with no saved
+  // engine. Stale request IDs are discarded before any upload or callback.
+  await page.fill("#draft", "");
+  const bridge = await page.evaluate(async (pcm16) => {
+    let id, replies = [];
+    window.AceNative = {
+      startListening() {}, startListeningSession() {}, stopListening() {}, cancelListening() {},
+      getSttEngine: () => "whisper", hasSttEnginePreference: () => false,
+      isWhisperAvailable: () => true,
+      startHostListeningSession(sessionId) { id = sessionId; },
+      completeHostTranscription(sessionId, job, text, success) { replies.push({ sessionId, job, text, success }); },
+    };
+    const btn = document.getElementById("voiceToggleBtn");
+    btn.click();
+    await window.__aceNativeHostAudio(pcm16, id - 1, 1);
+    btn.click();
+    await window.__aceNativeHostAudio(pcm16, id, 2);
+    window.__aceNativeResult(replies[0]?.text || "", id, 0, 11);
+    await window.__aceNativeHostAudio(pcm16, id, 3);
+    btn.click();
+    window.dispatchEvent(new Event("pagehide"));
+    await window.__aceNativeHostAudio(pcm16, id, 4);
+    window.__aceNativeResult("Saved locally.", id, 0, 1);
+    delete window.AceNative;
+    return replies;
+  }, pcm.toString("base64"));
+  assert.deepEqual(bridge.map(({ job, success }) => [job, success]), [[2, true], [4, false]]);
+  assert.match(bridge[0].text, realHost ? /fellow americans.*country/i : /Heard \d+ samples\./);
+  assert.equal(await page.inputValue("#draft"), bridge[0].text + " Saved locally.");
+  assert.equal(hostPosts, peer ? 0 : 3);
+  console.log("PASS native bridge, background draft and stale callbacks", bridge[0].text);
+
+  if (!peer) {
+    // No recording goes to an old host. On the next tap, let the probe
+    // succeed but fail the decode and verify the same audio still reaches Whisper.
+    let oldHost = true;
+    await page.route("**/api/voice/transcribe", (route) => {
+      if (oldHost) return route.fulfill({ status: 404 });
+      if (route.request().method() === "GET") return route.continue();
+      return route.fulfill({ status: 503 });
+    });
+    await page.fill("#draft", "");
+    await page.click("#voiceToggleBtn");
+    await pause(4300);
+    await page.click("#voiceToggleBtn");
+    await page.waitForSelector("#dictationStatus", { state: "hidden" });
+    assert.match(await page.inputValue("#draft"), /fellow|american|ask|country/i);
+    assert.equal(hostPosts, 3);
+    oldHost = false;
+    await page.fill("#draft", "");
+    await page.click("#voiceToggleBtn");
+    await pause(4300);
+    await page.click("#voiceToggleBtn");
+    await page.waitForSelector("#dictationStatus", { state: "hidden" });
+    assert.match(await page.inputValue("#draft"), /fellow|american|ask|country/i);
+    assert.equal(hostPosts, 4);
+    await page.unroute("**/api/voice/transcribe");
+    console.log("PASS failed host decode falls back to Whisper on the original recording");
+  }
+  const repeats = await page.evaluate(async () => {
+    const { cleanWhisperTranscript } = await import("/whisper-stt.js");
+    const phrase = "What happened to the last message I sent from my phone?";
+    const loop = Array(7).fill(phrase).join(" ");
+    return [
+      cleanWhisperTranscript(loop, 3) === phrase,
+      cleanWhisperTranscript(loop.replace("?", "."), 3) === phrase,
+      cleanWhisperTranscript(loop + " I sent from my phone? " + phrase, 3) === phrase,
+      cleanWhisperTranscript(loop, 22) === loop,
+      cleanWhisperTranscript(loop + " Keep the draft.", 3) === loop + " Keep the draft.",
+      cleanWhisperTranscript(loop + " I sent the message.", 3) === loop + " I sent the message.",
+      cleanWhisperTranscript("No, no, no.", 1) === "No, no, no.",
+    ];
+  });
+  assert.ok(repeats.every(Boolean));
 
   assert.deepEqual(errors, []);
   console.log("PASS all bundled Web Whisper STT E2E checks");

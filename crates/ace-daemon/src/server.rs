@@ -85,6 +85,7 @@ pub(crate) fn user_routes() -> Router<Arc<AppState>> {
         .route("/api/voice/voices", get(get_voice_voices))
         .route("/api/voice/command", post(post_voice_command))
         .route("/api/voice/speak", post(post_voice_speak))
+        .merge(transcription_routes())
         .route("/api/voice/discover", post(post_voice_discover))
         .route("/api/voice/whisper-model", get(get_voice_whisper_model))
 }
@@ -173,6 +174,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         loop {
             interval.tick().await;
             bg_state.voice.evict_if_idle();
+            chats::retry_pending_finishes(&bg_state);
             chats::process_due_clarifications(&bg_state).await;
             chats::expire_subagent_approvals(&bg_state);
             bg_state.handoff.expire_due(&bg_state);
@@ -557,6 +559,44 @@ async fn post_voice_speak(
         audio_wav_base64,
         engine,
     })
+}
+
+pub(crate) fn transcription_routes() -> Router<Arc<AppState>> {
+    Router::new().route(
+        "/api/voice/transcribe",
+        get(get_voice_stt)
+            .post(post_voice_transcribe)
+            .layer(axum::extract::DefaultBodyLimit::max(512 * 1024)),
+    )
+}
+
+async fn get_voice_stt(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(serde_json::json!({ "available": state.voice.stt.available() }))
+}
+
+#[derive(Deserialize)]
+struct TranscribeRequest {
+    pcm16: String,
+}
+
+async fn post_voice_transcribe(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TranscribeRequest>,
+) -> Result<impl IntoResponse, chats::Error> {
+    use base64::Engine as _;
+    let pcm = base64::engine::general_purpose::STANDARD
+        .decode(req.pcm16)
+        .map_err(|_| chats::bad("Expected base64 PCM16"))?;
+    if pcm.is_empty() || !pcm.len().is_multiple_of(2) || pcm.len() > ace_voice::stt::MAX_PCM_BYTES {
+        return Err(chats::bad("Expected up to 12 seconds of mono 16 kHz PCM16"));
+    }
+    let text = state.voice.stt.transcribe(&pcm).await.map_err(|_| {
+        chats::err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Host recognition unavailable",
+        )
+    })?;
+    Ok(Json(serde_json::json!({ "text": text })))
 }
 
 #[derive(Deserialize, Default)]
