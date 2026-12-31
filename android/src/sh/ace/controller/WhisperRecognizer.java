@@ -771,7 +771,9 @@ final class WhisperRecognizer {
                         listener.onHostAudio(sessionId, request.job, encoded);
                     }
                 });
-                String result = request.await(8500);
+                // The web bridge sets the decode deadline. Its initial probe
+                // can take 3 s, followed by up to 16.5 s for a cold worker.
+                String result = request.await(20000);
                 pending = null;
                 if (result != null) return result;
                 hostFailed = true;

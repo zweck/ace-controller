@@ -160,7 +160,7 @@ impl HostStt {
         Installation::discover().is_some()
     }
 
-    pub(crate) fn loaded(&self) -> bool {
+    pub fn loaded(&self) -> bool {
         self.worker
             .try_lock()
             .map_or(true, |worker| worker.is_some())
@@ -200,13 +200,16 @@ impl HostStt {
         {
             slot.take();
         }
-        let mut worker = match slot.take() {
-            Some(worker) => worker,
-            None => Installation::discover()
-                .context("Parakeet unavailable")?
-                .spawn()?,
+        // A cold request also loads the ONNX weights. Intel Macs can take
+        // ten seconds for the first transcript but only two for the next.
+        let (mut worker, deadline) = match slot.take() {
+            Some(worker) => (worker, Duration::from_secs(6)),
+            None => {
+                let installation = Installation::discover().context("Parakeet unavailable")?;
+                (installation.spawn()?, Duration::from_secs(15))
+            }
         };
-        let text = timeout(Duration::from_secs(6), worker.decode(pcm)).await??;
+        let text = timeout(deadline, worker.decode(pcm)).await??;
         worker.last_used = Instant::now();
         *slot = Some(worker);
         Ok(text)

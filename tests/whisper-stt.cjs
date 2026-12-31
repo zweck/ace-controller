@@ -43,6 +43,8 @@ async function run() {
   writeFileSync(join(stub, "package.json"), "{}");
   writeFileSync(join(stub, "index.js"), `
     exports.OfflineRecognizer = class {
+      // Simulate the Intel Mac's first load, beyond both old deadlines.
+      constructor() { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 9000); }
       createStream() {
         return { acceptWaveform({ samples, sampleRate }) {
           if (sampleRate !== 16000 || samples.length > 192000 + 5120 || !(samples instanceof Float32Array)) throw Error();

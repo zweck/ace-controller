@@ -891,7 +891,9 @@ function toggleVoiceListening(mode) {
     const nativeWhisper = Boolean(
       session.nativeId && window.AceNative?.isWhisperAvailable?.() && currentSttMode() === "whisper",
     );
-    const waitMs = session.hostStt ? 20000 : session.whisper || nativeWhisper ? 10000 : 1500;
+    // Leave time for local Whisper if the host times out loading the model.
+    const hostWaitMs = session.hostCold === false ? 20000 : 30000;
+    const waitMs = session.hostStt ? hostWaitMs : session.whisper || nativeWhisper ? 10000 : 1500;
     session.finishTimer = setTimeout(() => stopVoiceListening(true), waitMs);
     try {
       if (session.whisper) session.whisper.stop();
@@ -915,12 +917,14 @@ async function decodeHostSpeech(session, audio) {
   if (!(await session.hostReady) || session.background || state.listening !== session) return null;
   const controller = new AbortController();
   session.hostRequest = controller;
-  const timer = setTimeout(() => controller.abort(), 7500);
+  // Allow 1.5 s beyond the host's cold (15 s) or warm (6 s) deadline.
+  const timer = setTimeout(() => controller.abort(), session.hostCold ? 16500 : 7500);
   try {
     return await transcribeOnHost(audio, async (pcm16) => {
       if (state.listening !== session || currentSttMode() !== "parakeet") throw Error("Stopped");
       const result = await api("voice/transcribe", { pcm16 }, "POST", { signal: controller.signal });
       if (typeof result?.text !== "string") throw Error("Invalid transcript");
+      if (result.text) session.hostCold = false;
       return result.text.trim();
     });
   } catch {
@@ -954,7 +958,7 @@ async function startVoiceListening(mode) {
   state.listening = session;
   // Probe during capture so a missing model or an older host gets no audio.
   // Retry on each new recording, including after a reconnect or host update.
-  if (session.hostStt) session.hostReady = checkHostStt();
+  if (session.hostStt) session.hostReady = checkHostStt(session);
   $("voiceToggleBtn").classList.add("active");
   if (mode !== "thread") $("voiceToggleBtn").setAttribute("aria-label", mode === "draft" ? "Finish dictation" : "Stop listening");
   setPrismUIState("listening");
@@ -1605,11 +1609,12 @@ function activeSttDescription(hw) {
 }
 
 let hostSttAvailable = null;
-async function checkHostStt() {
+async function checkHostStt(session) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3000);
   try {
     const info = await api("voice/transcribe", undefined, "GET", { signal: controller.signal });
+    if (session) session.hostCold = info?.cold_start === true;
     hostSttAvailable = info?.available === true;
   } catch {
     hostSttAvailable = false;

@@ -571,7 +571,8 @@ pub(crate) fn transcription_routes() -> Router<Arc<AppState>> {
 }
 
 async fn get_voice_stt(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(serde_json::json!({ "available": state.voice.stt.available() }))
+    let stt = &state.voice.stt;
+    Json(serde_json::json!({ "available": stt.available(), "cold_start": !stt.loaded() }))
 }
 
 #[derive(Deserialize)]
